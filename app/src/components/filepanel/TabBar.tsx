@@ -60,6 +60,7 @@ export function TabBar({
   openSecond,
   compareWith,
   download,
+  nativeItems,
   copyRef,
 }: {
   hostId: string;
@@ -99,6 +100,7 @@ export function TabBar({
   openSecond: (path: string) => void;
   compareWith: (path: string) => void;
   download: (path: string) => void;
+  nativeItems: (path: string) => MenuItem[];
   copyRef: (path: string, isDir: boolean) => void;
 }) {
   const copy = async (text: string, ok: string = tx('pathCopied')) => toast((await writeClipboard(text)) ? ok : tx('couldNotCopy'));
@@ -341,7 +343,7 @@ export function TabBar({
                     { label: tx('close'), icon: 'x', run: () => closeTab(t) },
                     ...closeItems(t),
                     '-',
-                    ...(!isDel ? [{ label: tx('download'), icon: 'download', run: () => download(diskPath) }] : []),
+                    ...(!isDel ? [{ label: tx('download'), icon: 'download', run: () => download(diskPath) }, ...nativeItems(diskPath)] : []),
                     { label: tx('copyPasteInInputTo'), icon: 'copy', run: () => copyRef(diskPath, false) },
                     { label: tx('copyRelativePath'), run: () => copy(rel(diskPath)) },
                   ])
@@ -397,6 +399,7 @@ export function TabBar({
                   ...closeItems(t),
                   '-',
                   { label: tx('download'), icon: 'download', run: () => download(t) },
+                  ...nativeItems(t),
                   { label: tx('copyPasteInInputTo'), icon: 'copy', run: () => copyRef(t, false) },
                   { label: tx('copyRelativePath'), run: () => copy(rel(t)) },
                 ])

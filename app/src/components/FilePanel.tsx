@@ -5704,14 +5704,19 @@ export function FilePanel({
     <div className="wp-empty">
       <div className="wp-empty-title">{tx('cannotPreviewThisFile')}</div>
       <div className="muted small">{tx('formatEncodingOrSizeIs', { v: fmtSize(file.size) })}</div>
-      <div className="row wp-empty-acts">
-        <button className="btn small" onClick={() => download(file.path)}>
+      <div className="row wrap wp-empty-acts">
+        <button className="btn small" onClick={() => download(stripDiffTabPrefix(file.path))}>
           <Icon name="download" size={13} /> {tx('download')}
         </button>
         {isLocal && (
-          <button className="btn small" onClick={() => openNative(file.path, false)}>
-            {tx('openWithSystemApp')}
-          </button>
+          <>
+            <button className="btn small" onClick={() => openNative(stripDiffTabPrefix(file.path), false)}>
+              <Icon name="external" size={13} /> {tx('openWithSystemApp')}
+            </button>
+            <button className="btn small" onClick={() => openNative(stripDiffTabPrefix(file.path), true)}>
+              <Icon name="folder" size={13} /> {tx('showInFileManager')}
+            </button>
+          </>
         )}
       </div>
     </div>
@@ -5889,6 +5894,7 @@ export function FilePanel({
           openSecond={openSecond}
           compareWith={compareWith}
           download={download}
+          nativeItems={nativeItems}
           copyRef={copyRef}
         />
       )}

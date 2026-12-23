@@ -1970,6 +1970,34 @@ fn strip_windows_verbatim(s: &str) -> String {
     }
 }
 
+fn normalize_windows_shell_path(s: &str) -> String {
+    strip_windows_verbatim(s).replace('/', "\\")
+}
+
+fn windows_reveal_fallback_parent(clean: &str) -> Option<String> {
+    let is_drive = |s: &str| s.len() == 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':';
+    let trimmed = clean.trim_end_matches('\\');
+    if trimmed.is_empty() || is_drive(trimmed) {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix(r"\\") {
+        let parts: Vec<&str> = rest.split('\\').filter(|p| !p.is_empty()).collect();
+        if parts.len() <= 2 {
+            return None;
+        }
+    }
+    let idx = trimmed.rfind('\\')?;
+    let parent = &trimmed[..idx];
+    if parent.is_empty() {
+        return None;
+    }
+    if is_drive(parent) {
+        Some(format!("{parent}\\"))
+    } else {
+        Some(parent.to_string())
+    }
+}
+
 #[tauri::command]
 pub async fn webtab_open_path(path: String, reveal: bool) -> WtResult<()> {
     let raw = path.trim();
@@ -1988,46 +2016,126 @@ pub async fn webtab_open_path(path: String, reveal: bool) -> WtResult<()> {
         use windows::core::{w, PCWSTR};
         use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
         use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
-        use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems, ShellExecuteW};
+        use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+        use windows::Win32::UI::Shell::{
+            ILClone, ILCreateFromPathW, ILFindLastID, ILFree, ILRemoveLastID, SHOpenFolderAndSelectItems, ShellExecuteW,
+        };
         use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-        struct ComGuard(bool);
+        struct ComGuard;
         impl Drop for ComGuard {
             fn drop(&mut self) {
-                if self.0 {
-                    unsafe { CoUninitialize() };
+                unsafe { CoUninitialize() };
+            }
+        }
+
+        struct PidlGuard(*mut ITEMIDLIST);
+        impl Drop for PidlGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe { ILFree(Some(self.0 as *const _)) };
                 }
             }
         }
 
-        let resolved = std::fs::canonicalize(&p).unwrap_or(p);
-        let clean = strip_windows_verbatim(&resolved.to_string_lossy());
-        let wide: Vec<u16> = std::ffi::OsStr::new(&clean).encode_wide().chain(Some(0)).collect();
-        unsafe {
-            let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            if hr != S_OK && hr != S_FALSE && hr != RPC_E_CHANGED_MODE {
-                return Err(wt_err_detail(
-                    ErrorDetail::new("webtab.comInitFailed").param("cause", format!("{hr:?}")),
-                    format!("COM initialization failed: {hr:?}"),
-                ));
+        fn run_in_sta<F>(f: F) -> WtResult<()>
+        where
+            F: FnOnce() -> WtResult<()> + Send + 'static,
+        {
+            unsafe {
+                let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                if hr == RPC_E_CHANGED_MODE {
+                    return std::thread::spawn(move || {
+                        let hr_sta = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                        if hr_sta != S_OK && hr_sta != S_FALSE {
+                            return Err(wt_err_detail(
+                                ErrorDetail::new("webtab.comInitFailed").param("cause", format!("{hr_sta:?}")),
+                                format!("COM initialization failed: {hr_sta:?}"),
+                            ));
+                        }
+                        let _com = ComGuard;
+                        f()
+                    })
+                    .join()
+                    .map_err(|_| {
+                        wt_err_detail(
+                            ErrorDetail::new("webtab.comInitFailed").param("cause", "STA worker thread panicked"),
+                            "COM initialization failed: STA worker thread panicked",
+                        )
+                    })?;
+                }
+                if hr != S_OK && hr != S_FALSE {
+                    return Err(wt_err_detail(
+                        ErrorDetail::new("webtab.comInitFailed").param("cause", format!("{hr:?}")),
+                        format!("COM initialization failed: {hr:?}"),
+                    ));
+                }
+                let _com = ComGuard;
+                f()
             }
-            let _com = ComGuard(hr == S_OK || hr == S_FALSE);
+        }
+
+        unsafe fn try_open_parent_dir(clean: &str) -> bool {
+            let Some(parent_dir) = windows_reveal_fallback_parent(clean) else {
+                return false;
+            };
+            if !Path::new(&parent_dir).is_dir() {
+                return false;
+            }
+            let parent_w: Vec<u16> = std::ffi::OsStr::new(&parent_dir).encode_wide().chain(Some(0)).collect();
+            let rc = ShellExecuteW(
+                None,
+                w!("open"),
+                PCWSTR(parent_w.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+            (rc.0 as isize) > 32
+        }
+
+        let resolved = std::fs::canonicalize(&p).unwrap_or(p);
+        let clean = normalize_windows_shell_path(&resolved.to_string_lossy());
+        run_in_sta(move || unsafe {
+            let wide: Vec<u16> = std::ffi::OsStr::new(&clean).encode_wide().chain(Some(0)).collect();
             if reveal {
-                let pidl = ILCreateFromPathW(PCWSTR(wide.as_ptr()));
-                if pidl.is_null() {
+                let full_pidl = ILCreateFromPathW(PCWSTR(wide.as_ptr()));
+                if full_pidl.is_null() {
+                    if try_open_parent_dir(&clean) {
+                        return Ok(());
+                    }
                     return Err(wt_err_detail(
                         ErrorDetail::new("webtab.locatePathFailed").param("path", clean.clone()),
                         format!("Unable to locate path: {clean}"),
                     ));
                 }
-                let res = SHOpenFolderAndSelectItems(pidl, None, 0);
-                ILFree(Some(pidl));
-                res.map_err(|e| {
-                    wt_err_detail(
+                // Keep `full_pidl` alive past `SHOpenFolderAndSelectItems`: `ILFindLastID` returns a pointer inside it.
+                let _full_guard = PidlGuard(full_pidl);
+                let parent_pidl = ILClone(full_pidl as *const _);
+                let _parent_guard = PidlGuard(parent_pidl);
+
+                let res = if !parent_pidl.is_null() && ILRemoveLastID(Some(parent_pidl)).as_bool() {
+                    let child_pidl = ILFindLastID(full_pidl as *const _);
+                    if !child_pidl.is_null() && (*child_pidl).mkid.cb != 0 {
+                        // Explicit `(parent, [child])` avoids `cidl=0` ambiguity on SFGAO_FOLDER archives (`.zip`/`.7z`/`.rar`) and directories.
+                        let child_ptr = child_pidl as *const ITEMIDLIST;
+                        SHOpenFolderAndSelectItems(parent_pidl as *const _, Some(&[child_ptr]), 0)
+                    } else {
+                        SHOpenFolderAndSelectItems(full_pidl as *const _, None, 0)
+                    }
+                } else {
+                    SHOpenFolderAndSelectItems(full_pidl as *const _, None, 0)
+                };
+
+                if let Err(e) = res {
+                    if try_open_parent_dir(&clean) {
+                        return Ok(());
+                    }
+                    return Err(wt_err_detail(
                         ErrorDetail::new("webtab.openFolderFailed").param("cause", e.to_string()),
                         format!("Failed to open containing folder: {e}"),
-                    )
-                })?;
+                    ));
+                }
                 return Ok(());
             }
             let rc = ShellExecuteW(
@@ -2044,8 +2152,8 @@ pub async fn webtab_open_path(path: String, reveal: bool) -> WtResult<()> {
                     format!("Failed to open file (code {})", rc.0 as isize),
                 ));
             }
-        }
-        Ok(())
+            Ok(())
+        })
     })
     .await
     .map_err(|e| e.to_string())?
@@ -3269,5 +3377,33 @@ mod tests {
         // Removing the label before UI executes (e.g. webtab_close / webtab_profile_delete) is a no-op
         map.remove("webtab-1");
         assert_eq!(take_mem_target_on_ui(&mut map, "webtab-1"), None);
+    }
+
+    #[test]
+    fn normalize_shell_path_and_reveal_fallback_parent() {
+        assert_eq!(
+            normalize_windows_shell_path(r"\\?\C:\Users\windows\Downloads\a.zip"),
+            r"C:\Users\windows\Downloads\a.zip"
+        );
+        assert_eq!(
+            normalize_windows_shell_path("C:/Users/windows/Downloads/a.zip"),
+            r"C:\Users\windows\Downloads\a.zip"
+        );
+        assert_eq!(
+            normalize_windows_shell_path(r"\\?\UNC\srv\share\dir/a.zip"),
+            r"\\srv\share\dir\a.zip"
+        );
+
+        assert_eq!(
+            windows_reveal_fallback_parent(r"C:\Users\windows\Downloads\a.zip").as_deref(),
+            Some(r"C:\Users\windows\Downloads")
+        );
+        assert_eq!(windows_reveal_fallback_parent(r"D:\a.zip").as_deref(), Some(r"D:\"));
+        assert_eq!(windows_reveal_fallback_parent(r"D:\"), None);
+        assert_eq!(
+            windows_reveal_fallback_parent(r"\\srv\share\dir\a.zip").as_deref(),
+            Some(r"\\srv\share\dir")
+        );
+        assert_eq!(windows_reveal_fallback_parent(r"\\srv\share"), None);
     }
 }

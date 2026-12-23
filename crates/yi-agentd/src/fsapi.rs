@@ -548,47 +548,138 @@ pub fn upload(path: &str, data: &str, overwrite: bool) -> Result<Value> {
     Ok(json!({ "path": p.display().to_string(), "size": m.len(), "modified": mtime(&m) }))
 }
 
+/// Strip Windows `\\?\` verbatim prefixes and normalize `/` to `\` for Win32 Shell APIs (`ILCreateFromPathW`, `ShellExecuteW`).
+#[cfg(any(windows, test))]
+fn normalize_windows_shell_path(s: &str) -> String {
+    strip_verbatim(s).replace('/', "\\")
+}
+
+/// Return the parent directory of a normalized Windows path for `ShellExecuteW` reveal fallback,
+/// or `None` for filesystem roots (`C:\`, `\\server\share`) that have no physical parent folder.
+#[cfg(any(windows, test))]
+fn windows_reveal_fallback_parent(clean: &str) -> Option<String> {
+    let is_drive = |s: &str| s.len() == 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':';
+    let trimmed = clean.trim_end_matches('\\');
+    if trimmed.is_empty() || is_drive(trimmed) {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix(r"\\") {
+        let parts: Vec<&str> = rest.split('\\').filter(|p| !p.is_empty()).collect();
+        if parts.len() <= 2 {
+            return None;
+        }
+    }
+    let idx = trimmed.rfind('\\')?;
+    let parent = &trimmed[..idx];
+    if parent.is_empty() {
+        return None;
+    }
+    if is_drive(parent) {
+        Some(format!("{parent}\\"))
+    } else {
+        Some(parent.to_string())
+    }
+}
+
 #[cfg(windows)]
 fn open_native_windows(path: &Path, reveal: bool) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
     use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
-    use windows_sys::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems, ShellExecuteW};
+    use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
+    use windows_sys::Win32::UI::Shell::{
+        ILClone, ILCreateFromPathW, ILFindLastID, ILFree, ILRemoveLastID, SHOpenFolderAndSelectItems, ShellExecuteW,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-    struct ComGuard(bool);
+    struct ComGuard;
     impl Drop for ComGuard {
         fn drop(&mut self) {
-            if self.0 {
-                unsafe { CoUninitialize() };
+            unsafe { CoUninitialize() };
+        }
+    }
+
+    struct PidlGuard(*mut ITEMIDLIST);
+    impl Drop for PidlGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { ILFree(self.0 as *const _) };
             }
         }
     }
 
-    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let clean = strip_verbatim(&resolved.to_string_lossy());
-    let wide: Vec<u16> = std::ffi::OsStr::new(&clean).encode_wide().chain(Some(0)).collect();
+    fn com_init_err(reveal: bool, cause: String) -> anyhow::Error {
+        AppError::i18n(
+            if reveal { "fs.revealFailed" } else { "fs.openFailed" },
+            if reveal {
+                format!("Failed to reveal in file manager: {cause}")
+            } else {
+                format!("Failed to open path: {cause}")
+            },
+        )
+        .param("cause", cause)
+        .into()
+    }
 
-    unsafe {
-        let hr = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
-        if hr != S_OK && hr != S_FALSE && hr != RPC_E_CHANGED_MODE {
-            let cause = format!("COM initialization failed: 0x{:08x}", hr as u32);
-            return Err(AppError::i18n(
-                if reveal { "fs.revealFailed" } else { "fs.openFailed" },
-                if reveal {
-                    format!("Failed to reveal in file manager: {cause}")
-                } else {
-                    format!("Failed to open path: {cause}")
-                },
-            )
-            .param("cause", cause)
-            .into());
+    fn run_in_sta<F>(reveal: bool, f: F) -> Result<()>
+    where
+        F: FnOnce() -> Result<()> + Send + 'static,
+    {
+        unsafe {
+            let hr = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
+            if hr == RPC_E_CHANGED_MODE {
+                // Reused worker thread is already MTA; Shell APIs require STA, so run on a short-lived STA thread.
+                return std::thread::spawn(move || {
+                    let hr_sta = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
+                    if hr_sta != S_OK && hr_sta != S_FALSE {
+                        return Err(com_init_err(reveal, format!("COM initialization failed: 0x{:08x}", hr_sta as u32)));
+                    }
+                    let _com = ComGuard;
+                    f()
+                })
+                .join()
+                .map_err(|_| com_init_err(reveal, "STA worker thread panicked".to_string()))?;
+            }
+            if hr != S_OK && hr != S_FALSE {
+                return Err(com_init_err(reveal, format!("COM initialization failed: 0x{:08x}", hr as u32)));
+            }
+            let _com = ComGuard;
+            f()
         }
-        let _com = ComGuard(hr == S_OK || hr == S_FALSE);
+    }
+
+    unsafe fn try_open_parent_dir(clean: &str, open_w: &[u16]) -> bool {
+        let Some(parent_dir) = windows_reveal_fallback_parent(clean) else {
+            return false;
+        };
+        if !Path::new(&parent_dir).is_dir() {
+            return false;
+        }
+        let parent_w: Vec<u16> = std::ffi::OsStr::new(&parent_dir).encode_wide().chain(Some(0)).collect();
+        let rc = ShellExecuteW(
+            std::ptr::null_mut(),
+            open_w.as_ptr(),
+            parent_w.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        ) as isize;
+        rc > 32
+    }
+
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let clean = normalize_windows_shell_path(&resolved.to_string_lossy());
+
+    run_in_sta(reveal, move || unsafe {
+        let wide: Vec<u16> = std::ffi::OsStr::new(&clean).encode_wide().chain(Some(0)).collect();
+        let open_w: Vec<u16> = "open\0".encode_utf16().collect();
 
         if reveal {
-            let pidl = ILCreateFromPathW(wide.as_ptr());
-            if pidl.is_null() {
+            let full_pidl = ILCreateFromPathW(wide.as_ptr());
+            if full_pidl.is_null() {
+                if try_open_parent_dir(&clean, &open_w) {
+                    return Ok(());
+                }
                 let cause = format!("unable to locate {clean}");
                 return Err(AppError::i18n(
                     "fs.revealFailed",
@@ -597,9 +688,29 @@ fn open_native_windows(path: &Path, reveal: bool) -> Result<()> {
                 .param("cause", cause)
                 .into());
             }
-            let hr_sel = SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0);
-            ILFree(pidl);
+            // Keep `full_pidl` alive past `SHOpenFolderAndSelectItems`: `ILFindLastID` returns a pointer inside it.
+            let _full_guard = PidlGuard(full_pidl);
+            let parent_pidl = ILClone(full_pidl as *const _);
+            let _parent_guard = PidlGuard(parent_pidl);
+
+            let hr_sel = if !parent_pidl.is_null() && ILRemoveLastID(parent_pidl) != 0 {
+                let child_pidl = ILFindLastID(full_pidl as *const _);
+                if !child_pidl.is_null() && (*child_pidl).mkid.cb != 0 {
+                    // Explicit `(parent, cidl=1, [child])` avoids `cidl=0` ambiguity on SFGAO_FOLDER archives (`.zip`/`.7z`/`.rar`) and directories.
+                    let child_ptr = child_pidl as *const ITEMIDLIST;
+                    SHOpenFolderAndSelectItems(parent_pidl as *const _, 1, &child_ptr, 0)
+                } else {
+                    SHOpenFolderAndSelectItems(full_pidl as *const _, 0, std::ptr::null(), 0)
+                }
+            } else {
+                SHOpenFolderAndSelectItems(full_pidl as *const _, 0, std::ptr::null(), 0)
+            };
+
             if hr_sel < 0 {
+                // Fallback: open the containing folder directly if item selection fails, preserving original HRESULT on failure.
+                if try_open_parent_dir(&clean, &open_w) {
+                    return Ok(());
+                }
                 let cause = format!("0x{:08x}", hr_sel as u32);
                 return Err(AppError::i18n(
                     "fs.revealFailed",
@@ -611,7 +722,6 @@ fn open_native_windows(path: &Path, reveal: bool) -> Result<()> {
             return Ok(());
         }
 
-        let open_w: Vec<u16> = "open\0".encode_utf16().collect();
         let rc = ShellExecuteW(
             std::ptr::null_mut(),
             open_w.as_ptr(),
@@ -629,8 +739,8 @@ fn open_native_windows(path: &Path, reveal: bool) -> Result<()> {
             .param("cause", cause)
             .into());
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Open with the system default program, or reveal in the file manager (local clients only)
@@ -2535,5 +2645,42 @@ mod verbatim_tests {
         assert_eq!(super::strip_verbatim(r"\\?\C:\foo&bar\a.txt"), r"C:\foo&bar\a.txt");
         assert_eq!(super::strip_verbatim(r"\\?\UNC\srv\share\x"), r"\\srv\share\x");
         assert_eq!(super::strip_verbatim("/home/a"), "/home/a");
+    }
+
+    #[test]
+    fn normalize_shell_path_and_fallback_parent() {
+        assert_eq!(
+            super::normalize_windows_shell_path(r"\\?\C:\Users\windows\Downloads\a.zip"),
+            r"C:\Users\windows\Downloads\a.zip"
+        );
+        assert_eq!(
+            super::normalize_windows_shell_path("C:/Users/windows/Downloads/a.zip"),
+            r"C:\Users\windows\Downloads\a.zip"
+        );
+        assert_eq!(
+            super::normalize_windows_shell_path(r"\\?\UNC\srv\share\dir/a.zip"),
+            r"\\srv\share\dir\a.zip"
+        );
+
+        assert_eq!(
+            super::windows_reveal_fallback_parent(r"C:\Users\windows\Downloads\a.zip").as_deref(),
+            Some(r"C:\Users\windows\Downloads")
+        );
+        assert_eq!(
+            super::windows_reveal_fallback_parent(r"D:\a.zip").as_deref(),
+            Some(r"D:\")
+        );
+        assert_eq!(super::windows_reveal_fallback_parent(r"D:\"), None);
+        assert_eq!(super::windows_reveal_fallback_parent(r"D:"), None);
+        assert_eq!(
+            super::windows_reveal_fallback_parent(r"\\srv\share\sub\a.zip").as_deref(),
+            Some(r"\\srv\share\sub")
+        );
+        assert_eq!(
+            super::windows_reveal_fallback_parent(r"\\srv\share\a.zip").as_deref(),
+            Some(r"\\srv\share")
+        );
+        assert_eq!(super::windows_reveal_fallback_parent(r"\\srv\share"), None);
+        assert_eq!(super::windows_reveal_fallback_parent(r"\\srv\share\"), None);
     }
 }

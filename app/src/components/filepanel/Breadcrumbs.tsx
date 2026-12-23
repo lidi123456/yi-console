@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useBack } from '../../back';
+import { buildBreadcrumbItems } from '../../breadcrumbPaths';
 import { getT } from '../../i18n';
 import { errorToast } from '../../store';
 import { rpc } from '../../transport';
@@ -7,7 +8,7 @@ import type { DirEntry } from '../../types';
 import { useAiBrowserBusy } from '../AiBrowser';
 import { Icon } from '../Icon';
 import { Rows } from './TreeRows';
-import { baseName, flatten, join, norm, sepOf, type GitInfo } from './utils';
+import { flatten, type GitInfo } from './utils';
 
 const tx = getT('filePanel');
 
@@ -37,18 +38,12 @@ export function Breadcrumbs({
   useEffect(() => {
     if (!visible) setPop(null);
   }, [visible]);
-  const nr = norm(root);
-  const np = norm(path);
-  const inRoot = np === nr || np.startsWith(nr + '/');
-  const rootClean = root.replace(/[\\/]+$/, '');
-  const segs = (inRoot ? path.slice(rootClean.length) : path).split(/[\\/]/).filter(Boolean);
-  const rootLabel = inRoot ? baseName(root) || root : '';
+  const items = buildBreadcrumbItems(root, path);
   // When the path is too long, scroll to the far right so the file name stays visible
   useLayoutEffect(() => {
     if (box.current) box.current.scrollLeft = box.current.scrollWidth;
   }, [path]);
 
-  const dirAt = (i: number) => (i < 0 ? root : join(root, segs.slice(0, i + 1).join(sepOf(root))));
   const openPop = (e: React.MouseEvent<HTMLElement>, dir: string) => {
     const r = e.currentTarget.getBoundingClientRect();
     const maxW = Math.min(400, Math.max(200, window.innerWidth - 16));
@@ -57,37 +52,31 @@ export function Breadcrumbs({
 
   return (
     <div className="wp-crumbs" ref={box} title={path} aria-label={tx('filePath')}>
-      {inRoot && (
-        <button className="wp-crumb" onClick={(e) => openPop(e, root)}>
-          {rootLabel}
-        </button>
-      )}
-      {segs.map((s, i) => {
-        const last = i === segs.length - 1;
-        return (
-          <span key={i} className="wp-crumb-item">
-            {(i > 0 || inRoot) && (
-              <span className="wp-crumb-sep">
-                <Icon name="chevron" size={12} />
-              </span>
-            )}
-            {last ? (
-              <span className="wp-crumb cur">
-                {s}
-                {dirty && (
-                  <span className="wp-dot" title={tx('unsavedChanges')}>
-                    •
-                  </span>
-                )}
-              </span>
-            ) : (
-              <button className="wp-crumb" onClick={(e) => (inRoot ? openPop(e, dirAt(i)) : undefined)}>
-                {s}
-              </button>
-            )}
-          </span>
-        );
-      })}
+      {items.map((item, i) => (
+        <span key={i} className="wp-crumb-item">
+          {i > 0 && (
+            <span className="wp-crumb-sep">
+              <Icon name="chevron" size={12} />
+            </span>
+          )}
+          {item.isCurrent ? (
+            <span className="wp-crumb cur">
+              {item.label}
+              {dirty && (
+                <span className="wp-dot" title={tx('unsavedChanges')}>
+                  •
+                </span>
+              )}
+            </span>
+          ) : item.dir ? (
+            <button className="wp-crumb" onClick={(e) => openPop(e, item.dir!)}>
+              {item.label}
+            </button>
+          ) : (
+            <span className="wp-crumb">{item.label}</span>
+          )}
+        </span>
+      ))}
       {pop && (
         <DirPopover
           hostId={hostId}
