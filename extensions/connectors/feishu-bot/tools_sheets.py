@@ -42,6 +42,7 @@ def register_sheets_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthMana
     # #41 read — B2: ZERO arbitrary output_path; export writes to sandbox download dir with <=40s budget!
     @conn.mcp_tool(
         name="feishu_sheet_read",
+        domain="sheet",
         description="Inspect sheet metadata, read cells, find values, or export to sandbox directory (`info`|`read`|`find`|`export`).",
         read_only=True,
         destructive=False,
@@ -197,6 +198,7 @@ def register_sheets_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthMana
     # #42 write
     @conn.mcp_tool(
         name="feishu_sheet_write",
+        domain="sheet",
         description="Create a spreadsheet, write cell range, or append rows (`create`|`write`|`append`, max 5000x100).",
         read_only=False,
         destructive=False,

@@ -95,6 +95,7 @@ def register_common_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthMana
 
     @conn.mcp_tool(
         name="feishu_get_user",
+        domain="user",
         description="Get Feishu user profile(s) by openId/user_id, batch user_ids, or current UAT user.",
         read_only=True,
         destructive=False,
@@ -182,6 +183,7 @@ def register_common_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthMana
 
     @conn.mcp_tool(
         name="feishu_search_user",
+        domain="user",
         description="Search Feishu directory users by keyword (UAT).",
         read_only=True,
         destructive=False,
@@ -223,6 +225,7 @@ def register_common_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthMana
 
     @conn.mcp_tool(
         name="feishu_oauth_status",
+        domain="oauth",
         description="Check current Feishu UAT user authorization status and granted scopes (no raw tokens).",
         read_only=True,
         destructive=False,
@@ -257,6 +260,7 @@ def register_common_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthMana
 
     @conn.mcp_tool(
         name="feishu_oauth_authorize",
+        domain="oauth",
         description="Start non-blocking Feishu UAT OAuth Device Flow (`authorize` or `batch_auth`, excludes sensitive scopes).",
         read_only=False,
         destructive=False,
@@ -304,6 +308,7 @@ def register_common_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthMana
 
     @conn.mcp_tool(
         name="feishu_oauth_revoke",
+        domain="oauth",
         description="Revoke and permanently delete stored Feishu UAT user credentials.",
         read_only=False,
         destructive=True,
@@ -321,6 +326,7 @@ def register_common_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthMana
 
     @conn.mcp_tool(
         name="feishu_ask_user_question",
+        domain="im",
         description="Send a Feishu CardKit v2 interactive form card to collect structured answers.",
         read_only=False,
         destructive=False,

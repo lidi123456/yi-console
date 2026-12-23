@@ -2575,6 +2575,7 @@ async def handle_outbox(env: Dict[str, Any]) -> str:
 
 @conn.mcp_tool(
     name="webhook_status",
+    domain="webhook",
     description="Return inbound listener state, path, counters, and outbound configuration flags (never exposes secrets).",
     read_only=True,
     destructive=False,
@@ -2610,6 +2611,7 @@ async def tool_webhook_status(_inp: Dict[str, Any]) -> Dict[str, Any]:
 
 @conn.mcp_tool(
     name="webhook_send",
+    domain="webhook",
     description="Send a text or raw JSON message to the configured outboundUrl or an explicit URL (subject to SSRF and no-redirect protection).",
     read_only=False,
     destructive=False,

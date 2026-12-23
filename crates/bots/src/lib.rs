@@ -6,6 +6,7 @@ pub mod builtin;
 pub mod config;
 pub mod engine;
 pub mod guides;
+pub mod mcp_domains;
 pub mod memory_files;
 pub mod prompt;
 pub mod rules;

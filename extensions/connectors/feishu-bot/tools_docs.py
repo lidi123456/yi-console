@@ -87,6 +87,7 @@ def register_docs_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthManage
     # #12 read
     @conn.mcp_tool(
         name="feishu_fetch_doc",
+        domain="doc",
         description="Read a Feishu Docx/Wiki document as Markdown (Hosted MCP with OAPI fallback).",
         read_only=True,
         destructive=False,
@@ -106,6 +107,7 @@ def register_docs_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthManage
     # #12b [compat alias] read
     @conn.mcp_tool(
         name="feishu_read_doc",
+        domain="doc",
         description="Read a Feishu Docx document (backward-compatible alias for feishu_fetch_doc).",
         read_only=True,
         destructive=False,
@@ -126,6 +128,7 @@ def register_docs_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthManage
     # #13 write (<=40s async budget)
     @conn.mcp_tool(
         name="feishu_create_doc",
+        domain="doc",
         description="Create a Feishu Docx from Markdown (Hosted MCP with OAPI fallback, <=40s async budget).",
         read_only=False,
         destructive=False,
@@ -260,6 +263,7 @@ def register_docs_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthManage
     # #14 write — B5: strictly non-destructive modes only!
     @conn.mcp_tool(
         name="feishu_update_doc",
+        domain="doc",
         description="Non-destructively update a Feishu Docx (`append`|`insert_before`|`insert_after`|`replace_range`|`replace_all`).",
         read_only=False,
         destructive=False,
@@ -292,6 +296,7 @@ def register_docs_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthManage
     # #15 destructive — B5: split out overwrite & delete_range
     @conn.mcp_tool(
         name="feishu_doc_overwrite_or_delete",
+        domain="doc",
         description="Destructively overwrite an entire Feishu Docx or delete a selected range (`overwrite`|`delete_range`).",
         read_only=False,
         destructive=True,
@@ -317,6 +322,7 @@ def register_docs_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthManage
     # #16 read
     @conn.mcp_tool(
         name="feishu_doc_comments_read",
+        domain="doc",
         description="List comments or comment replies on a Feishu document (`list`|`list_replies`).",
         read_only=True,
         destructive=False,
@@ -373,6 +379,7 @@ def register_docs_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthManage
     # #17 write
     @conn.mcp_tool(
         name="feishu_doc_comments_write",
+        domain="doc",
         description="Create, reply to, or resolve/reopen comments on a Feishu document (`create`|`reply`|`patch`).",
         read_only=False,
         destructive=False,
@@ -441,6 +448,7 @@ def register_docs_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthManage
     # #18 read — B2: ZERO arbitrary output_path; sandbox download only!
     @conn.mcp_tool(
         name="feishu_doc_media_download",
+        domain="doc",
         description="Download a Feishu document image, file, or whiteboard snapshot into the sandbox download directory.",
         read_only=True,
         destructive=False,
@@ -483,6 +491,7 @@ def register_docs_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthManage
     # #19 write — B3: local file path validated by engine media_guard + Python media.py
     @conn.mcp_tool(
         name="feishu_doc_media_insert",
+        domain="doc",
         description="Upload a local image/file and insert it into a Feishu Docx document.",
         read_only=False,
         destructive=False,

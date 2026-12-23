@@ -25,6 +25,7 @@ def register_task_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthManage
     # #48 read
     @conn.mcp_tool(
         name="feishu_task_read",
+        domain="task",
         description="Read Tasks v2 tasks, tasklists, subtasks, sections, or comments (`task`|`tasklist`|`subtask`|`section`|`comment`).",
         read_only=True,
         destructive=False,
@@ -162,6 +163,7 @@ def register_task_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthManage
     # #49 write
     @conn.mcp_tool(
         name="feishu_task_write",
+        domain="task",
         description="Create/update Tasks v2 tasks, subtasks, comments, members, or append steps (`task`|`subtask`|`comment`).",
         read_only=False,
         destructive=False,
@@ -297,6 +299,7 @@ def register_task_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthManage
     # #50 write
     @conn.mcp_tool(
         name="feishu_tasklist_section_write",
+        domain="task",
         description="Create/update Tasks v2 tasklists or sections (`tasklist`|`section`: `create`|`patch`|`add_members`).",
         read_only=False,
         destructive=False,
@@ -395,6 +398,7 @@ def register_task_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthManage
     # #51 write — B3: local file upload validated by engine media_guard + Python media.py
     @conn.mcp_tool(
         name="feishu_task_attachment_agent",
+        domain="task",
         description="Upload a local file attachment to a Task or register/update a Task Agent profile.",
         read_only=False,
         destructive=False,

@@ -849,6 +849,7 @@ impl Engine {
                 // Delete DB row BEFORE stopping/kicking so a concurrent reconnect cannot re-register live.
                 let _ = self.store.kv_set("_managed_tokens", id, None);
                 self.store.delete_external_connector(id)?;
+                self.invalidate_mcp_tools_cache(id);
                 self.ycp.stop_managed(id);
                 self.ycp.kick(id, "Connector deleted");
                 if let Some(row) = prev_row {
@@ -881,6 +882,7 @@ impl Engine {
                     let _ = self.store.kv_set("_managed_tokens", &row.id, Some(&raw_token));
                 }
                 self.store.save_external_connector(&row)?;
+                self.invalidate_mcp_tools_cache(id);
                 if enabled {
                     if row.mode == "managed" && !row.command.is_empty() {
                         let raw_tok = self.store.kv_get("_managed_tokens", &row.id).ok().flatten();
@@ -906,6 +908,7 @@ impl Engine {
                     let _ = self.store.kv_set("_managed_tokens", &row.id, Some(&raw_token));
                 }
                 self.ycp.kick(&row.id, "Connector token rotated");
+                self.invalidate_mcp_tools_cache(&row.id);
                 if row.enabled && row.mode == "managed" && !row.command.is_empty() {
                     self.ycp.start_managed(self.arc(), row.clone(), Some(raw_token.clone()));
                 }
@@ -983,18 +986,21 @@ impl Engine {
                     bail!("Connector `{id}` is standalone, not managed.");
                 }
                 let raw_tok = self.store.kv_get("_managed_tokens", &row.id).ok().flatten();
+                self.invalidate_mcp_tools_cache(&row.id);
                 self.ycp.start_managed(self.arc(), row, raw_tok);
                 self.changed();
                 Ok(json!({ "started": true }))
             }
             methods::CONNECTORS_STOP_MANAGED => {
                 let id = req_str(&a, "id")?;
+                self.invalidate_mcp_tools_cache(id);
                 self.ycp.stop_managed(id);
                 self.changed();
                 Ok(json!({ "stopped": true }))
             }
             methods::CONNECTORS_KICK => {
                 let id = req_str(&a, "id")?;
+                self.invalidate_mcp_tools_cache(id);
                 let kicked = self.ycp.kick(id, "Disconnected by owner");
                 self.changed();
                 Ok(json!({ "kicked": kicked }))
@@ -1054,7 +1060,7 @@ impl Engine {
                     .filter(|srv| filter_srv.map(|f| srv.name == f).unwrap_or(true))
                     .collect();
                 let fetched = futures_util::future::join_all(declared.into_iter().map(|srv| async move {
-                    let res = crate::ycp::mcp_client::list_tools(&srv, allow_stdio).await;
+                    let res = self.list_mcp_tools_cached(cid, &srv, allow_stdio, true).await;
                     (srv, res)
                 }))
                 .await;
@@ -1063,19 +1069,35 @@ impl Engine {
                 for (srv, res) in fetched {
                     match res {
                         Ok(list) => {
+                            let dom_map = crate::mcp_domains::resolved_domain_map(&list);
+                            let mut server_tools = Vec::with_capacity(list.len());
                             for t in &list {
-                                flat_tools.push(json!({
+                                let domain = dom_map.get(&t.name).cloned();
+                                let mut s_item = json!({
+                                    "name": t.name,
+                                    "description": t.description,
+                                    "risk": t.risk,
+                                    "annotations": t.annotations,
+                                    "inputSchema": t.input_schema,
+                                });
+                                let mut f_item = json!({
                                     "server": srv.name,
                                     "name": t.name,
                                     "description": t.description,
                                     "risk": t.risk,
                                     "annotations": t.annotations,
                                     "inputSchema": t.input_schema,
-                                }));
+                                });
+                                if let Some(ref d) = domain {
+                                    s_item["domain"] = json!(d);
+                                    f_item["domain"] = json!(d);
+                                }
+                                server_tools.push(s_item);
+                                flat_tools.push(f_item);
                             }
                             servers_out.push(json!({
                                 "server": srv.redacted(),
-                                "tools": list,
+                                "tools": server_tools,
                             }));
                         }
                         Err(e) => {
@@ -1913,6 +1935,7 @@ impl Engine {
             updated_at: now,
         };
         self.store.save_external_connector(&row)?;
+        self.invalidate_mcp_tools_cache(&id);
 
         if mode == "managed" {
             let _ = self.store.kv_set("_managed_tokens", &id, Some(&raw_token));
@@ -2401,6 +2424,7 @@ impl Engine {
             }
         }
 
+        self.invalidate_mcp_tools_cache(&row.id);
         if !(row.enabled && row.mode == "managed" && !row.command.is_empty()) {
             self.ycp.stop_managed(&row.id);
         }

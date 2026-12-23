@@ -57,6 +57,7 @@ async def on_context(params: Dict[str, Any]) -> Dict[str, Any]:
 
 @conn.mcp_tool(
     name="echo_ping",
+    domain="debug",
     description="Return connector status and current bound Bots (read-only).",
     read_only=True,
     input_schema={"type": "object", "properties": {"note": {"type": "string"}}},
@@ -73,6 +74,7 @@ async def tool_echo_ping(inp: Dict[str, Any]) -> Dict[str, Any]:
 
 @conn.mcp_tool(
     name="echo_simulate_event",
+    domain="debug",
     description="Inject a synthetic inbound message event into bound Bots for testing L1 rules and replies.",
     read_only=False,
     input_schema={

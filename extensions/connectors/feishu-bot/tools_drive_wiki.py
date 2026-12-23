@@ -24,6 +24,7 @@ def register_drive_wiki_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuth
     # #20 read
     @conn.mcp_tool(
         name="feishu_search_doc_wiki",
+        domain="wiki",
         description="Search Feishu Docs and Wiki pages by keyword and filters (UAT).",
         read_only=True,
         destructive=False,
@@ -71,6 +72,7 @@ def register_drive_wiki_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuth
     # #21 read
     @conn.mcp_tool(
         name="feishu_wiki_space_read",
+        domain="wiki",
         description="List Wiki spaces or get one Wiki space (`list`|`get`).",
         read_only=True,
         destructive=False,
@@ -112,6 +114,7 @@ def register_drive_wiki_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuth
     # #22 write
     @conn.mcp_tool(
         name="feishu_wiki_space_create",
+        domain="wiki",
         description="Create a new Feishu Wiki knowledge space.",
         read_only=False,
         destructive=False,
@@ -145,6 +148,7 @@ def register_drive_wiki_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuth
     # #23 read
     @conn.mcp_tool(
         name="feishu_wiki_node_read",
+        domain="wiki",
         description="List child nodes in a Wiki space or get one Wiki node (`list`|`get`).",
         read_only=True,
         destructive=False,
@@ -199,6 +203,7 @@ def register_drive_wiki_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuth
     # #24 write
     @conn.mcp_tool(
         name="feishu_wiki_node_write",
+        domain="wiki",
         description="Create, move, or copy a Wiki space node (`create`|`move`|`copy`).",
         read_only=False,
         destructive=False,
@@ -276,6 +281,7 @@ def register_drive_wiki_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuth
     # #25 read — B2: ZERO arbitrary output_path; download writes strictly to sandbox dir!
     @conn.mcp_tool(
         name="feishu_drive_file_read",
+        domain="drive",
         description="List Drive folder files, get metadata, or download a file to the sandbox download directory (`list`|`get_meta`|`download`).",
         read_only=True,
         destructive=False,
@@ -352,6 +358,7 @@ def register_drive_wiki_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuth
     # #26 write — B3: local file path validated by engine media_guard + Python media.py; <=40s chunked upload budget
     @conn.mcp_tool(
         name="feishu_drive_file_write",
+        domain="drive",
         description="Upload (<=20MB single / >20MB chunked <=40s), copy, move, or create folder in Feishu Drive (`upload`|`copy`|`move`|`mkdir`).",
         read_only=False,
         destructive=False,
@@ -503,6 +510,7 @@ def register_drive_wiki_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuth
     # #27 destructive (`space:document:delete`)
     @conn.mcp_tool(
         name="feishu_drive_file_delete",
+        domain="drive",
         description="Permanently delete a file or folder in Feishu Drive (high-sensitivity destructive).",
         read_only=False,
         destructive=True,
@@ -537,6 +545,7 @@ def register_drive_wiki_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuth
     # #28 read
     @conn.mcp_tool(
         name="feishu_drive_perm_list",
+        domain="drive",
         description="List collaborator permissions on a Feishu Drive file/doc/sheet/bitable/wiki.",
         read_only=True,
         destructive=False,
@@ -571,6 +580,7 @@ def register_drive_wiki_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuth
     # #29 destructive — B5: elevated to destructive to prevent unauthorized document sharing
     @conn.mcp_tool(
         name="feishu_drive_perm_write",
+        domain="drive",
         description="Grant or update collaborator permissions on a Feishu Drive resource (destructive: sharing change).",
         read_only=False,
         destructive=True,
@@ -626,6 +636,7 @@ def register_drive_wiki_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuth
     # #30 destructive
     @conn.mcp_tool(
         name="feishu_drive_perm_delete",
+        domain="drive",
         description="Remove a collaborator's permission from a Feishu Drive resource.",
         read_only=False,
         destructive=True,

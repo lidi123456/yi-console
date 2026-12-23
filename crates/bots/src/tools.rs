@@ -54,11 +54,13 @@ pub fn ext_mcp_tools() -> Vec<Value> {
     vec![
         tool(
             "mcp_guide",
-            "PREFERRED gateway for this Bot's connected apps and external services (e.g. Email, Feishu, WeChat, Jira, GitLab, webhooks). ALWAYS call `mcp_guide()` FIRST before local shell commands, local desktop apps/files, browser, or other fallback tools when a request involves an external service. Call with no args to list online bound MCP servers (plus any offline/starting bound connectors); pass `server` (and optional `query` substring filter) to list its tools (compact directory); pass `server` + `tool` (or `tool=\"all\"`) for full JSON inputSchema and risk policy.",
+            "PREFERRED gateway for this Bot's connected apps and external services (e.g. Email, Feishu, WeChat, Jira, GitLab, webhooks). ALWAYS call `mcp_guide()` FIRST before local shell commands, local desktop apps/files, browser, or other fallback tools when a request involves an external service. Multi-level progressive disclosure: (L0) no args lists online bound MCP servers + unavailable connectors; (L1) `server` returns a compact tool list (<=15 tools) or domain-grouped overview (>15 tools); (L2) `server` + `domain` (or `query` keywords) lists matching tools with descriptions and risk; (L3) `server` + `tool` / `tools` (or `domain` + `tool=\"all\"`) returns full JSON inputSchema and effective policy.",
             json!({
                 "server": {"type": "string", "description": "MCP server name (or `<connectorId>:<serverName>` when disambiguating)"},
-                "tool": {"type": "string", "description": "Optional tool name inside `server` (or `\"all\"`) to fetch its full inputSchema and annotations"},
-                "query": {"type": "string", "description": "Optional case-insensitive substring filter on tool name or description (e.g. \"bitable\", \"calendar\", \"doc\")"}
+                "domain": {"type": "string", "description": "Optional domain name from L1 overview (or \"all\") to list tools within that domain with descriptions and risk, or combine with `tool=\"all\"` for full schemas of a small domain"},
+                "query": {"type": "string", "description": "Optional space-separated keywords (case-insensitive AND match across tool name, description, and domain; can be combined with `domain`)"},
+                "tool": {"type": "string", "description": "Optional single tool name inside `server` (or `\"all\"` for small servers/domains <=25 tools) to fetch full inputSchema, annotations, and effective policy"},
+                "tools": {"type": "array", "items": {"type": "string"}, "maxItems": 10, "description": "Optional list of up to 10 tool names inside `server` to fetch full inputSchemas in one call"}
             }),
             &[],
         ),

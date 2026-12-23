@@ -20,6 +20,7 @@ def register_im_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthManager)
     # #1 [compat] read
     @conn.mcp_tool(
         name="feishu_list_chats",
+        domain="im",
         description="List Feishu group chats the bot has joined.",
         read_only=True,
         destructive=False,
@@ -48,6 +49,7 @@ def register_im_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthManager)
     # #2 read
     @conn.mcp_tool(
         name="feishu_chat_read",
+        domain="im",
         description="Search chats, get chat details, or list chat members (`search`|`get`|`members`).",
         read_only=True,
         destructive=False,
@@ -119,6 +121,7 @@ def register_im_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthManager)
     # #3 read
     @conn.mcp_tool(
         name="feishu_im_get_messages",
+        domain="im",
         description="Read chat, DM (by open_id), topic thread, or single message history.",
         read_only=True,
         destructive=False,
@@ -236,6 +239,7 @@ def register_im_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthManager)
     # #4 read
     @conn.mcp_tool(
         name="feishu_im_search_messages",
+        domain="im",
         description="Search Feishu messages across chats with keyword and filters (UAT).",
         read_only=True,
         destructive=False,
@@ -327,6 +331,7 @@ def register_im_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthManager)
     # #5 read — B2: ZERO arbitrary output_path; writes strictly into connector sandbox download dir!
     @conn.mcp_tool(
         name="feishu_im_fetch_resource",
+        domain="im",
         description="Download an IM message image or file into the managed sandbox download directory.",
         read_only=True,
         destructive=False,
@@ -369,6 +374,7 @@ def register_im_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthManager)
     # #6 read
     @conn.mcp_tool(
         name="feishu_im_reactions_list",
+        domain="im",
         description="List emoji reactions on a Feishu message.",
         read_only=True,
         destructive=False,
@@ -399,6 +405,7 @@ def register_im_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthManager)
     # #7 [compat] write
     @conn.mcp_tool(
         name="feishu_send_message",
+        domain="im",
         description="Send or reply with a text, markdown, or interactive card message as the bot.",
         read_only=False,
         destructive=False,
@@ -453,6 +460,7 @@ def register_im_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthManager)
     # #8 write — B3: local file path validated by engine media_guard + Python media.py
     @conn.mcp_tool(
         name="feishu_send_media",
+        domain="im",
         description="Upload and send an image, file, audio, or video message to a Feishu chat/user.",
         read_only=False,
         destructive=False,
@@ -488,6 +496,7 @@ def register_im_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthManager)
     # #9 write
     @conn.mcp_tool(
         name="feishu_im_message_edit",
+        domain="im",
         description="Update a message, toggle emoji reactions, or pin/unpin a message (`update`|`react`|`unreact`|`pin`|`unpin`).",
         read_only=False,
         destructive=False,
@@ -555,6 +564,7 @@ def register_im_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthManager)
     # #10 destructive — B5: elevated to destructive (`im:message.send_as_user`)
     @conn.mcp_tool(
         name="feishu_im_user_message",
+        domain="im",
         description="Send or reply to a message AS THE USER (high-sensitivity UAT `im:message.send_as_user`).",
         read_only=False,
         destructive=True,
@@ -616,6 +626,7 @@ def register_im_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthManager)
     # #11 destructive
     @conn.mcp_tool(
         name="feishu_im_recall_message",
+        domain="im",
         description="Recall (delete) a message previously sent by the bot.",
         read_only=False,
         destructive=True,

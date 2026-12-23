@@ -994,6 +994,41 @@ class TestMcpBridgeLiveE2E(unittest.TestCase):
         finally:
             srv.stop()
 
+    def test_bridge_manager_domain_resolver_and_blank_yidomain_fallback(self):
+        # 1) Blank annotations.yiDomain in McpToolSpec falls back cleanly to explicit `domain`
+        spec = yi_connector.McpToolSpec(
+            name="demo_tool",
+            description="Demo",
+            annotations={"yiDomain": "   "},
+            domain="pipeline",
+        )
+        self.assertEqual(spec.to_mcp_wire()["annotations"]["yiDomain"], "pipeline")
+
+        # 2) McpBridgeManager applies connector-owned domain_resolver only when upstream omits explicit domain
+        fake_conn = yi_connector.YcpConnector(name="demo-bridge-dom")
+        mgr = yi_mcp_bridge.McpBridgeManager(
+            fake_conn,
+            domain_resolver=lambda name, _raw: "merge_request" if "merge_request" in name else "other",
+        )
+        cfg = yi_mcp_bridge.BridgeRuntimeConfig(
+            mode="external",
+            upstream_server_name="demo_ext",
+            upstream_description="Demo external",
+            route_path="/mcp/upstream",
+        )
+        built = mgr._build_tool_specs(
+            object(),
+            [
+                {"name": "create_merge_request", "description": "Create MR", "annotations": {"readOnlyHint": False}},
+                {"name": "pre_tagged_tool", "description": "Already tagged", "annotations": {"yiDomain": "custom_dom"}},
+                {"name": "misc_op", "description": "Other", "annotations": {}},
+            ],
+            cfg,
+        )
+        self.assertEqual(built["create_merge_request"].to_mcp_wire()["annotations"]["yiDomain"], "merge_request")
+        self.assertEqual(built["pre_tagged_tool"].to_mcp_wire()["annotations"]["yiDomain"], "custom_dom")
+        self.assertEqual(built["misc_op"].to_mcp_wire()["annotations"]["yiDomain"], "other")
+
 
 if __name__ == "__main__":
     unittest.main()

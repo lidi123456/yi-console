@@ -72,8 +72,46 @@ conn = YcpConnector(
     mcp_description="Jira Cloud & Server/DC MCP server (projects, users, JQL search, get/create/update/transition/comment issues, dynamic watch rules)",
 )
 
+def resolve_jira_tool_domain(name: str, raw_tool: Optional[Dict[str, Any]] = None) -> str:
+    """Classify a Jira MCP tool into its semantic Jira domain (connector-owned rules)."""
+    del raw_tool
+    norm = name.strip().lower()
+    if norm.startswith("jira_"):
+        norm = norm[len("jira_"):]
+    tokens = set(t for t in re.split(r"[^a-z0-9]+", norm) if t)
+    if not tokens:
+        return "other"
+    if "watch" in tokens and ("rule" in tokens or "rules" in tokens):
+        return "watch_rule"
+    if tokens & {"sprint", "sprints"}:
+        return "sprint"
+    if tokens & {"board", "boards", "agile", "backlog"}:
+        return "board"
+    if tokens & {"epic", "epics"}:
+        return "epic"
+    if tokens & {"comment", "comments"}:
+        return "comment"
+    if tokens & {"worklog", "worklogs", "timetracking"}:
+        return "worklog"
+    if tokens & {"version", "versions", "release", "releases"}:
+        return "version"
+    if tokens & {"attachment", "attachments", "image", "images", "media"}:
+        return "attachment"
+    if tokens & {"link", "links", "remotelink", "remotelinks"}:
+        return "link"
+    if tokens & {"user", "users", "watcher", "watchers", "assignee"}:
+        return "user"
+    if tokens & {"field", "fields", "priority", "priorities", "status", "statuses", "issuetype", "issuetypes", "metadata", "createmeta"}:
+        return "field"
+    if tokens & {"issue", "issues", "transition", "transitions", "search", "jql", "changelog", "changelogs", "subtask", "subtasks"}:
+        return "issue"
+    if tokens & {"project", "projects", "component", "components"}:
+        return "project"
+    return "other"
+
+
 status_aggregator = StatusAggregator(conn)
-bridge_manager = McpBridgeManager(conn, status_aggregator)
+bridge_manager = McpBridgeManager(conn, status_aggregator, domain_resolver=resolve_jira_tool_domain)
 
 # Optional: users can attach extra standard MCP servers via config.extraMcpServers
 for _extra in (conn.config.get("extraMcpServers") or []):
@@ -2579,6 +2617,7 @@ def _issue_brief(issue: Dict[str, Any], base_url: str) -> Dict[str, Any]:
 
 @conn.mcp_tool(
     name="jira_search",
+    domain="issue",
     description="Search Jira issues using a JQL query (uses POST /rest/api/3/search/jql on Cloud and POST /rest/api/2/search on Server/DC).",
     read_only=True,
     destructive=False,
@@ -2607,6 +2646,7 @@ async def tool_jira_search(inp: Dict[str, Any]) -> Dict[str, Any]:
 
 @conn.mcp_tool(
     name="jira_get_issue",
+    domain="issue",
     description="Fetch full details of a Jira issue including description (converted from ADF on Cloud) and recent comments.",
     read_only=True,
     destructive=False,
@@ -2682,6 +2722,7 @@ async def tool_jira_get_issue(inp: Dict[str, Any]) -> Dict[str, Any]:
 
 @conn.mcp_tool(
     name="jira_get_transitions",
+    domain="issue",
     description="List available workflow transitions for a Jira issue.",
     read_only=True,
     destructive=False,
@@ -2712,6 +2753,7 @@ async def tool_jira_get_transitions(inp: Dict[str, Any]) -> Dict[str, Any]:
 
 @conn.mcp_tool(
     name="jira_add_comment",
+    domain="comment",
     description="Add a comment to a Jira issue (converted to ADF automatically on Jira Cloud).",
     read_only=False,
     destructive=False,
@@ -2740,6 +2782,7 @@ async def tool_jira_add_comment(inp: Dict[str, Any]) -> Dict[str, Any]:
 
 @conn.mcp_tool(
     name="jira_transition_issue",
+    domain="issue",
     description="Transition a Jira issue by transition_id or transition name, with an optional comment.",
     read_only=False,
     destructive=False,
@@ -2809,6 +2852,7 @@ async def tool_jira_transition_issue(inp: Dict[str, Any]) -> Dict[str, Any]:
 
 @conn.mcp_tool(
     name="jira_update_issue",
+    domain="issue",
     description="Update allowed fields (summary, description, labels, priority, assignee) on a Jira issue.",
     read_only=False,
     destructive=False,
@@ -2891,6 +2935,7 @@ async def tool_jira_update_issue(inp: Dict[str, Any]) -> Dict[str, Any]:
 
 @conn.mcp_tool(
     name="jira_list_projects",
+    domain="project",
     description="List accessible Jira projects with optional search query filtering (Cloud v3 /project/search and Server/DC v2 /project).",
     read_only=True,
     destructive=False,
@@ -2916,6 +2961,7 @@ async def tool_jira_list_projects(inp: Dict[str, Any]) -> Dict[str, Any]:
 
 @conn.mcp_tool(
     name="jira_search_users",
+    domain="user",
     description="Search Jira users by name, username, or email (returns accountId on Cloud v3 or name/key on Server/DC v2).",
     read_only=True,
     destructive=False,
@@ -2942,6 +2988,7 @@ async def tool_jira_search_users(inp: Dict[str, Any]) -> Dict[str, Any]:
 
 @conn.mcp_tool(
     name="jira_create_issue",
+    domain="issue",
     description="Create a new Jira issue (formats description as ADF on Cloud v3 and plain text on Server/DC v2).",
     read_only=False,
     destructive=False,
@@ -3055,6 +3102,7 @@ def _get_poll_wake_event() -> asyncio.Event:
 
 @conn.mcp_tool(
     name="jira_get_watch_rules",
+    domain="watch_rule",
     description="Inspect current effective Jira polling watch rules (runtime KV override or static config defaults) and external MCP bridge status.",
     read_only=True,
     destructive=False,
@@ -3088,6 +3136,7 @@ async def tool_jira_get_watch_rules(inp: Dict[str, Any]) -> Dict[str, Any]:
 
 @conn.mcp_tool(
     name="jira_set_watch_rules",
+    domain="watch_rule",
     description="Dynamically update Jira polling watch rules (replace, add_projects, remove_projects, or reset). Live-validates project keys and composed JQL before saving, seeds newly added scope silently without flooding historical tickets, and wakes polling immediately.",
     read_only=False,
     destructive=False,

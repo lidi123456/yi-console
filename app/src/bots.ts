@@ -534,6 +534,7 @@ export interface McpServerRef {
 export interface ConnectorToolDef {
   server?: string;
   name: string;
+  domain?: string;
   description: string;
   risk: 'read' | 'write' | 'destructive' | string;
   annotations?: Record<string, unknown>;

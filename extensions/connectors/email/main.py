@@ -4981,6 +4981,7 @@ def _list_folders_ews_blocking(cfg: EmailConfig) -> Dict[str, Any]:
 
 @conn.mcp_tool(
     name="email_list_folders",
+    domain="folder",
     description="List available mailbox folders (with hierarchy paths and unread counts) for the configured email account (Exchange EWS or IMAP).",
     read_only=True,
     input_schema={"type": "object", "properties": {}},
@@ -5023,6 +5024,7 @@ def _format_available_folder_summary(catalog: Sequence[Dict[str, Any]], *, proto
 
 @conn.mcp_tool(
     name="email_get_watch_folders",
+    domain="watch_rule",
     description=(
         "Get the current inbound email watch-folder rules, the resolved list of monitored folders, "
         "and (by default) all available mailbox folders."
@@ -5084,6 +5086,7 @@ async def tool_get_watch_folders(inp: Dict[str, Any]) -> Dict[str, Any]:
 
 @conn.mcp_tool(
     name="email_set_watch_folders",
+    domain="watch_rule",
     description=(
         "Configure which mailbox folders are monitored for incoming emails delivered to the bot. "
         "Supports replace/add/remove/reset modes, optional subfolder expansion, and exclusion lists. "
@@ -5472,6 +5475,7 @@ def _search_emails_ews_blocking(
 
 @conn.mcp_tool(
     name="email_search",
+    domain="mail",
     description="Search emails in a mailbox folder by query text, sender, subject, unread status, or date.",
     read_only=True,
     input_schema={
@@ -5604,6 +5608,7 @@ def _read_email_ews_blocking(cfg: EmailConfig, *, item_id: str, folder: str) -> 
 
 @conn.mcp_tool(
     name="email_read",
+    domain="mail",
     description="Read the full decoded body and attachment metadata of an email by itemId or IMAP uid without marking it read.",
     read_only=True,
     input_schema={
@@ -5648,6 +5653,7 @@ async def tool_read_email(inp: Dict[str, Any]) -> Dict[str, Any]:
 
 @conn.mcp_tool(
     name="email_send",
+    domain="mail",
     description="Send a plain-text email (over Exchange EWS or SMTP) with optional CC and reply threading headers.",
     read_only=False,
     destructive=False,

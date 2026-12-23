@@ -1040,6 +1040,7 @@ impl Engine {
                             // in YCP_CONFIG_JSON immediately (and push binding metadata updates to live connectors).
                             if conn.enabled && conn.mode == "managed" && !conn.command.is_empty() {
                                 let raw_tok = self.store.kv_get("_managed_tokens", &conn.id).ok().flatten();
+                                self.invalidate_mcp_tools_cache(&conn.id);
                                 self.ycp.start_managed(self.arc(), conn.clone(), raw_tok);
                             }
                         }

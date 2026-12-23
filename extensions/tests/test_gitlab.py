@@ -3404,6 +3404,34 @@ for raw in sys.stdin:
         self.assertFalse(asyncio.run(_cycle(False)))
         self.assertTrue(asyncio.run(_cycle(True)))
 
+    def test_builtin_tools_and_upstream_domain_resolver_cover_gitlab_domains(self):
+        # All 12 built-in tools declare explicit yiDomain
+        self.assertEqual(len(gitlab_mod.conn._mcp_tools), 12)
+        for tname, spec in gitlab_mod.conn._mcp_tools.items():
+            dom = (spec.to_mcp_wire().get("annotations") or {}).get("yiDomain")
+            self.assertTrue(isinstance(dom, str) and dom.strip(), f"{tname} missing explicit yiDomain")
+
+        # Connector-owned domain resolver maps upstream GitLab MCP tools accurately
+        expected = {
+            "create_merge_request": "merge_request",
+            "get_merge_request_diffs": "merge_request",
+            "list_issues": "issue",
+            "retry_pipeline": "pipeline",
+            "get_pipeline_jobs": "pipeline",
+            "delete_branch": "branch",
+            "create_or_update_file": "file",
+            "list_commits": "commit",
+            "list_projects": "project",
+            "list_releases": "release",
+            "get_wiki_page": "wiki",
+            "list_milestones": "milestone",
+            "create_label": "label",
+            "list_notes": "note",
+            "get_current_user": "user",
+        }
+        for name, dom in expected.items():
+            self.assertEqual(gitlab_mod.resolve_gitlab_tool_domain(name), dom, f"{name} -> {dom}")
+
 
 if __name__ == "__main__":
     unittest.main()

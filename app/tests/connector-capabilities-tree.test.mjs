@@ -7,7 +7,8 @@ import {
   buildMcpServersSignature,
   classifyMcpServerOrigins,
   extractChannelCapabilities,
-  extractToolDomainCluster,
+  extractExplicitToolDomain,
+  resolveDeclaredToolDomain,
   resolveToolPolicyState,
   selectToolsFromTree,
 } from '../src/connectorCapabilitiesTree.ts';
@@ -20,128 +21,38 @@ function mkTools(server, specs) {
   );
 }
 
-const FEISHU_58_TOOL_NAMES = [
-  'feishu_bitable_app_read',
-  'feishu_bitable_app_write',
-  'feishu_bitable_field_delete',
-  'feishu_bitable_field_write',
-  'feishu_bitable_record_delete',
-  'feishu_bitable_record_read',
-  'feishu_bitable_record_write',
-  'feishu_bitable_table_delete',
-  'feishu_bitable_table_read',
-  'feishu_bitable_table_write',
-  'feishu_calendar_attendee_add',
-  'feishu_calendar_event_delete',
-  'feishu_calendar_event_read',
-  'feishu_calendar_event_write',
-  'feishu_calendar_read',
-  'feishu_chat_read',
-  'feishu_create_doc',
-  'feishu_doc_comments_read',
-  'feishu_doc_comments_write',
-  'feishu_doc_media_download',
-  'feishu_doc_media_insert',
-  'feishu_doc_overwrite_or_delete',
-  'feishu_drive_file_delete',
-  'feishu_drive_file_read',
-  'feishu_drive_file_write',
-  'feishu_drive_perm_delete',
-  'feishu_drive_perm_list',
-  'feishu_drive_perm_write',
-  'feishu_fetch_doc',
-  'feishu_im_fetch_resource',
-  'feishu_im_get_messages',
-  'feishu_im_message_edit',
-  'feishu_im_reactions_list',
-  'feishu_im_recall_message',
-  'feishu_im_search_messages',
-  'feishu_im_user_message',
-  'feishu_list_chats',
-  'feishu_read_doc',
-  'feishu_search_doc_wiki',
-  'feishu_send_media',
-  'feishu_send_message',
-  'feishu_sheet_read',
-  'feishu_sheet_write',
-  'feishu_task_attachment_agent',
-  'feishu_task_read',
-  'feishu_task_write',
-  'feishu_tasklist_section_write',
-  'feishu_update_doc',
-  'feishu_wiki_node_read',
-  'feishu_wiki_node_write',
-  'feishu_wiki_space_create',
-  'feishu_wiki_space_read',
-  'feishu_oauth_status',
-  'feishu_oauth_revoke',
-  'feishu_get_user',
-  'feishu_search_users',
-  'feishu_list_members',
-  'feishu_reply_message',
+const FEISHU_DECLARED_TOOLS = [
+  ...Array.from({ length: 12 }, (_, i) => ({ name: `feishu_im_t_${i}`, annotations: { yiDomain: 'im' } })),
+  ...Array.from({ length: 10 }, (_, i) => ({ name: `feishu_bitable_t_${i}`, annotations: { yiDomain: 'bitable' } })),
+  ...Array.from({ length: 9 }, (_, i) => ({ name: `feishu_doc_t_${i}`, annotations: { yiDomain: 'doc' } })),
+  ...Array.from({ length: 6 }, (_, i) => ({ name: `feishu_drive_t_${i}`, annotations: { yiDomain: 'drive' } })),
+  ...Array.from({ length: 5 }, (_, i) => ({ name: `feishu_wiki_t_${i}`, annotations: { yiDomain: 'wiki' } })),
+  ...Array.from({ length: 5 }, (_, i) => ({ name: `feishu_calendar_t_${i}`, annotations: { yiDomain: 'calendar' } })),
+  ...Array.from({ length: 4 }, (_, i) => ({ name: `feishu_task_t_${i}`, annotations: { yiDomain: 'task' } })),
+  ...Array.from({ length: 3 }, (_, i) => ({ name: `feishu_oauth_t_${i}`, annotations: { yiDomain: 'oauth' } })),
+  ...Array.from({ length: 2 }, (_, i) => ({ name: `feishu_sheet_t_${i}`, annotations: { yiDomain: 'sheet' } })),
+  ...Array.from({ length: 2 }, (_, i) => ({ name: `feishu_user_t_${i}`, annotations: { yiDomain: 'user' } })),
 ];
 
-const GITLAB_EXT_VERB_FIRST_TOOLS = [
-  'create_merge_request',
-  'get_merge_request',
-  'update_merge_request',
-  'list_merge_requests',
-  'merge_merge_request',
-  'get_merge_request_diffs',
-  'create_merge_request_note',
-  'create_issue',
-  'get_issue',
-  'list_issues',
-  'update_issue',
-  'delete_issue',
-  'list_pipelines',
-  'get_pipeline',
-  'create_pipeline',
-  'retry_pipeline',
-  'cancel_pipeline',
-  'get_pipeline_jobs',
-  'list_branches',
-  'create_branch',
-  'delete_branch',
-  'get_file_contents',
-  'create_or_update_file',
-  'push_files',
-  'delete_file',
-  'search_repositories',
-  'create_repository',
-  'fork_repository',
-  'get_project',
-  'list_projects',
-  'list_commits',
-  'get_commit',
-];
-
-const JIRA_EXT_TOOLS = [
-  'jira_get_issue',
-  'jira_create_issue',
-  'jira_update_issue',
-  'jira_delete_issue',
-  'jira_transition_issue',
-  'jira_search',
-  'jira_get_project_issues',
-  'jira_get_all_projects',
-  'jira_get_project_versions',
-  'jira_create_version',
-  'jira_batch_create_versions',
-  'jira_get_agile_boards',
-  'jira_get_board_issues',
-  'jira_get_sprints_from_board',
-  'jira_get_sprint_issues',
-  'jira_create_sprint',
-  'jira_update_sprint',
-  'jira_add_comment',
-  'jira_get_comments',
-  'jira_add_worklog',
-  'jira_get_worklog',
-  'jira_download_attachments',
-  'jira_get_issue_images',
-  'jira_link_to_epic',
-  'jira_get_epic_issues',
+const GITLAB_EXT_DECLARED_TOOLS = [
+  { name: 'create_merge_request', risk: 'write', annotations: { yiDomain: 'merge_request' } },
+  { name: 'get_merge_request', risk: 'read', annotations: { yiDomain: 'merge_request' } },
+  { name: 'update_merge_request', risk: 'write', annotations: { yiDomain: 'merge_request' } },
+  { name: 'list_merge_requests', risk: 'read', annotations: { yiDomain: 'merge_request' } },
+  { name: 'merge_merge_request', risk: 'destructive', annotations: { yiDomain: 'merge_request' } },
+  { name: 'create_issue', risk: 'write', annotations: { yiDomain: 'issue' } },
+  { name: 'get_issue', risk: 'read', annotations: { yiDomain: 'issue' } },
+  { name: 'list_issues', risk: 'read', annotations: { yiDomain: 'issue' } },
+  { name: 'delete_issue', risk: 'destructive', annotations: { yiDomain: 'issue' } },
+  { name: 'list_pipelines', risk: 'read', annotations: { yiDomain: 'pipeline' } },
+  { name: 'get_pipeline', risk: 'read', annotations: { yiDomain: 'pipeline' } },
+  { name: 'retry_pipeline', risk: 'write', annotations: { yiDomain: 'pipeline' } },
+  { name: 'list_branches', risk: 'read', annotations: { yiDomain: 'branch' } },
+  { name: 'create_branch', risk: 'write', annotations: { yiDomain: 'branch' } },
+  { name: 'delete_branch', risk: 'destructive', annotations: { yiDomain: 'branch' } },
+  { name: 'get_file_contents', risk: 'read', annotations: { yiDomain: 'file' } },
+  { name: 'create_or_update_file', risk: 'write', annotations: { yiDomain: 'file' } },
+  { name: 'unclassified_helper', risk: 'read' },
 ];
 
 describe('classifyMcpServerOrigins', () => {
@@ -208,15 +119,15 @@ describe('buildMcpServersSignature', () => {
   });
 });
 
-describe('Two-stage domain clustering & tree model on real tool catalogs', () => {
+describe('Connector-declared domain tree & filtering', () => {
   const riskLabel = (r) => (r === 'read' ? 'Read-only' : r === 'destructive' ? 'Destructive' : 'Writes');
 
-  test('Feishu 58 built-in tools cluster into clean domain folders and default-expand single server', () => {
+  test('Feishu 58 tools with explicit yiDomain build 10 clean domain folders and default-expand single server', () => {
     const model = buildCapabilitiesTree(
       [
         {
           server: { name: 'feishu', transport: 'http', url: 'http://127.0.0.1:9001/mcp', source: 'builtin' },
-          tools: mkTools('feishu', FEISHU_58_TOOL_NAMES),
+          tools: mkTools('feishu', FEISHU_DECLARED_TOOLS),
         },
       ],
       '',
@@ -230,79 +141,53 @@ describe('Two-stage domain clustering & tree model on real tool catalogs', () =>
     assert.equal(model.externalServers.length, 0);
 
     const ids = new Set(model.builtinServers[0].subgroups.map((g) => g.id));
-    for (const expected of ['bitable', 'doc', 'im', 'drive', 'calendar', 'wiki', 'task', 'sheet']) {
+    for (const expected of ['im', 'bitable', 'doc', 'drive', 'wiki', 'calendar', 'task', 'oauth', 'sheet', 'user']) {
       assert.ok(ids.has(expected), `Expected Feishu subgroup '${expected}', got ${[...ids].join(', ')}`);
     }
-    for (const badVerb of ['get', 'list', 'create', 'delete', 'read', 'write', 'send', 'fetch']) {
-      assert.ok(!ids.has(badVerb), `Verb bucket '${badVerb}' must not appear in subgroups`);
-    }
+    assert.ok(!ids.has(OTHER_SUBGROUP_ID));
     const sum = model.builtinServers[0].subgroups.reduce((acc, g) => acc + g.totalCount, 0);
-    assert.equal(sum, FEISHU_58_TOOL_NAMES.length);
+    assert.equal(sum, 58);
   });
 
-  test('GitLab builtin (12) + gitlab_ext verb-first tools separate cleanly and cluster by resource noun', () => {
+  test('GitLab builtin (12) + gitlab_ext connector-declared domains separate cleanly and filter by risk and space-separated domain', () => {
     const builtinTools = mkTools('gitlab', [
-      'gitlab_list_projects',
-      'gitlab_list_mrs',
-      'gitlab_get_mr',
-      'gitlab_list_issues',
-      'gitlab_get_issue',
-      'gitlab_list_pipelines',
-      'gitlab_get_pipeline_jobs',
-      'gitlab_get_job_trace',
-      'gitlab_get_watch_rules',
-      'gitlab_set_watch_rules',
-      { name: 'gitlab_post_comment', risk: 'write' },
-      { name: 'gitlab_create_mr', risk: 'write' },
+      { name: 'gitlab_list_projects', annotations: { yiDomain: 'project' } },
+      { name: 'gitlab_list_mrs', annotations: { yiDomain: 'merge_request' } },
+      { name: 'gitlab_get_mr', annotations: { yiDomain: 'merge_request' } },
+      { name: 'gitlab_list_issues', annotations: { yiDomain: 'issue' } },
+      { name: 'gitlab_get_issue', annotations: { yiDomain: 'issue' } },
+      { name: 'gitlab_list_pipelines', annotations: { yiDomain: 'pipeline' } },
+      { name: 'gitlab_get_pipeline_jobs', annotations: { yiDomain: 'pipeline' } },
+      { name: 'gitlab_get_job_trace', annotations: { yiDomain: 'pipeline' } },
+      { name: 'gitlab_get_watch_rules', annotations: { yiDomain: 'watch_rule' } },
+      { name: 'gitlab_set_watch_rules', risk: 'write', annotations: { yiDomain: 'watch_rule' } },
+      { name: 'gitlab_post_comment', risk: 'write', annotations: { yiDomain: 'note' } },
+      { name: 'gitlab_create_mr', risk: 'write', annotations: { yiDomain: 'merge_request' } },
     ]);
-    const extTools = mkTools(
-      'gitlab_ext',
-      GITLAB_EXT_VERB_FIRST_TOOLS.map((n) => ({
-        name: n,
-        risk: n.startsWith('delete_') ? 'destructive' : n.startsWith('get_') || n.startsWith('list_') || n.startsWith('search_') ? 'read' : 'write',
-      })),
-    );
-    const model = buildCapabilitiesTree(
-      [
-        {
-          server: { name: 'gitlab', transport: 'http', url: 'http://127.0.0.1:9002/mcp', source: 'builtin' },
-          tools: builtinTools,
-        },
-        {
-          server: { name: 'gitlab_ext', transport: 'http', url: 'http://127.0.0.1:9002/mcp/upstream', source: 'external' },
-          tools: extTools,
-        },
-      ],
-      '',
-      'all',
-      riskLabel,
-      'Other',
-    );
+    const extTools = mkTools('gitlab_ext', GITLAB_EXT_DECLARED_TOOLS);
+    const servers = [
+      { server: { name: 'gitlab', transport: 'http', url: 'http://127.0.0.1:9002/mcp', source: 'builtin' }, tools: builtinTools },
+      { server: { name: 'gitlab_ext', transport: 'http', url: 'http://127.0.0.1:9002/mcp/upstream', source: 'external' }, tools: extTools },
+    ];
+
+    const model = buildCapabilitiesTree(servers, '', 'all', riskLabel, 'Other');
     assert.equal(model.showTree, true);
     assert.deepEqual(model.defaultExpandedServers, []);
-    assert.equal(model.builtinServers.length, 1);
     assert.equal(model.builtinServers[0].subgroups.length, 0);
-    assert.equal(model.externalServers.length, 1);
-
-    const extIds = new Set(model.externalServers[0].subgroups.map((g) => g.id));
-    for (const expected of ['merge_request', 'issue', 'pipeline', 'branch', 'file', 'repository']) {
+    const extSubs = model.externalServers[0].subgroups;
+    const extIds = new Set(extSubs.map((g) => g.id));
+    for (const expected of ['merge_request', 'issue', 'pipeline', 'branch', 'file', OTHER_SUBGROUP_ID]) {
       assert.ok(extIds.has(expected), `Expected gitlab_ext subgroup '${expected}', got ${[...extIds].join(', ')}`);
     }
-    for (const badVerb of ['get', 'list', 'create', 'update', 'delete', 'merge', 'push', 'search']) {
-      assert.ok(!extIds.has(badVerb), `Verb bucket '${badVerb}' must not appear in gitlab_ext subgroups`);
-    }
+    assert.equal(extSubs[extSubs.length - 1].id, OTHER_SUBGROUP_ID);
+
+    // Space-separated compound domain search ("merge request") matches both >=15 subgrouped AND <15 builtin servers!
+    const mrSearch = buildCapabilitiesTree(servers, 'merge request', 'all', riskLabel, 'Other');
+    assert.equal(mrSearch.builtinServers[0].matchedCount, 3, 'small (<15) builtin server must still match explicit yiDomain');
+    assert.equal(mrSearch.externalServers[0].matchedCount, 5, 'subgrouped server must match space-separated compound domain label');
 
     // Risk filter updates counts across tree & subgroup selection
-    const destModel = buildCapabilitiesTree(
-      [
-        { server: { name: 'gitlab', transport: 'http', url: 'http://127.0.0.1:9002/mcp', source: 'builtin' }, tools: builtinTools },
-        { server: { name: 'gitlab_ext', transport: 'http', url: 'http://127.0.0.1:9002/mcp/upstream', source: 'external' }, tools: extTools },
-      ],
-      '',
-      'destructive',
-      riskLabel,
-      'Other',
-    );
+    const destModel = buildCapabilitiesTree(servers, '', 'destructive', riskLabel, 'Other');
     assert.equal(destModel.allMatchedCount, 3);
     assert.equal(destModel.builtinServers[0].matchedCount, 0);
     assert.equal(destModel.externalServers[0].matchedCount, 3);
@@ -310,44 +195,69 @@ describe('Two-stage domain clustering & tree model on real tool catalogs', () =>
     assert.deepEqual(sel.tools.map((t) => t.name), ['delete_branch']);
   });
 
-  test('Jira external tools cluster cleanly without verb buckets', () => {
+  test('unannotated >=15 third-party server stays flat without fabricated domain folders', () => {
+    const unannotated = mkTools(
+      'raw_third_party',
+      Array.from({ length: 24 }, (_, i) => `create_widget_${i}`),
+    );
     const model = buildCapabilitiesTree(
-      [
-        {
-          server: { name: 'jira_ext', transport: 'http', url: 'http://127.0.0.1:9003/mcp/upstream', source: 'external' },
-          tools: mkTools('jira_ext', JIRA_EXT_TOOLS),
-        },
-      ],
+      [{ server: { name: 'raw_third_party', transport: 'stdio', command: 'npx', source: 'external' }, tools: unannotated }],
       '',
       'all',
       riskLabel,
       'Other',
     );
     assert.equal(model.showTree, true);
-    const ids = new Set(model.externalServers[0].subgroups.map((g) => g.id));
-    for (const expected of ['issue', 'sprint', 'project', 'version', 'comment', 'worklog']) {
-      assert.ok(ids.has(expected), `Expected jira_ext subgroup '${expected}', got ${[...ids].join(', ')}`);
-    }
-    assert.equal(extractToolDomainCluster('create_merge_request', 'gitlab_ext'), 'merge_request');
-    assert.equal(extractToolDomainCluster('create_or_update_file', 'gitlab_ext'), 'file');
-    assert.equal(extractToolDomainCluster('createMergeRequest', 'gitlab_ext'), 'merge_request');
-    assert.equal(extractToolDomainCluster('getPipelineJobs', 'gitlab_ext'), 'pipeline');
-    assert.ok(ids.has(OTHER_SUBGROUP_ID) || model.externalServers[0].subgroups.length > 0);
+    assert.equal(model.externalServers[0].subgroups.length, 0);
+    assert.equal(model.externalServers[0].totalCount, 24);
   });
 
-  test('edge cases: single small external server shows tree, single-cluster >=15 has no redundant subgroup, search & hot-unmount fallback', () => {
-    // 1) Single small external server still activates tree so user clearly sees External MCP origin
+  test('explicit annotations.yiDomain and backend domain take precedence and preserve declared singletons', () => {
+    const tools = [
+      { server: 'app', name: 'app_ask_form', description: 'Ask form', risk: 'write', annotations: { yiDomain: 'im' } },
+      { server: 'app', name: 'app_security_check', description: 'Single explicit domain', risk: 'read', annotations: { yiDomain: 'security' } },
+      { server: 'app', name: 'app_backend_only', description: 'Backend resolved domain', risk: 'read', domain: 'compliance' },
+      { server: 'app', name: 'app_backend_other', description: 'Backend other maps to OTHER_SUBGROUP_ID', risk: 'read', domain: 'other' },
+      ...Array.from({ length: 12 }, (_, i) => ({
+        server: 'app',
+        name: `app_im_op_${i}`,
+        description: `IM op ${i}`,
+        risk: 'read',
+        annotations: { yiDomain: 'im' },
+      })),
+    ];
+    assert.equal(extractExplicitToolDomain({ category: 'Billing-Plan' }), 'billing_plan');
+    assert.equal(resolveDeclaredToolDomain({ name: 'x', description: '', risk: 'read', domain: 'audit' }), 'audit');
+
+    const model = buildCapabilitiesTree(
+      [{ server: { name: 'app', transport: 'http', url: 'http://127.0.0.1:9001/mcp', source: 'builtin' }, tools }],
+      '',
+      'all',
+      riskLabel,
+      'Other',
+    );
+    const subs = model.builtinServers[0].subgroups;
+    const byId = new Map(subs.map((g) => [g.id, g]));
+    assert.equal(byId.get('im')?.totalCount, 13);
+    assert.equal(byId.get('security')?.totalCount, 1);
+    assert.equal(byId.get('compliance')?.totalCount, 1);
+    assert.equal(byId.get(OTHER_SUBGROUP_ID)?.totalCount, 1);
+    assert.equal(byId.get(OTHER_SUBGROUP_ID)?.label, 'Other');
+    assert.equal(subs[subs.length - 1].id, OTHER_SUBGROUP_ID);
+  });
+
+  test('edge cases: single small external server shows tree, single-domain >=15 omits redundant subgroup, hot-unmount fallback', () => {
     const smallExt = buildCapabilitiesTree(
       [
         {
           server: { name: 'custom_ext', transport: 'stdio', command: 'npx', source: 'external' },
           tools: mkTools('custom_ext', [
-            { name: 'fetch_alpha', description: 'Reads alpha telemetry', risk: 'read' },
+            { name: 'fetch_alpha', description: 'Reads alpha telemetry', risk: 'read', annotations: { yiDomain: 'watch_rule' } },
             { name: 'update_beta', description: 'Mutates beta config', risk: 'write' },
           ]),
         },
       ],
-      'telemetry',
+      'watch rule',
       'all',
       riskLabel,
       'Other',
@@ -355,24 +265,20 @@ describe('Two-stage domain clustering & tree model on real tool catalogs', () =>
     assert.equal(smallExt.showTree, true);
     assert.equal(smallExt.allMatchedCount, 1);
 
-    // 2) Single-cluster >= 15 tools (all under `issue`) omits redundant single subgroup
-    const singleClusterNames = Array.from({ length: 16 }, (_, i) => `get_issue_${i}`);
-    const singleCluster = buildCapabilitiesTree(
-      [
-        {
-          server: { name: 'tracker', transport: 'http', url: 'http://127.0.0.1:9010/mcp', source: 'builtin' },
-          tools: mkTools('tracker', singleClusterNames),
-        },
-      ],
+    const singleDomainTools = Array.from({ length: 16 }, (_, i) => ({
+      name: `tracker_op_${i}`,
+      annotations: { yiDomain: 'issue' },
+    }));
+    const singleDomain = buildCapabilitiesTree(
+      [{ server: { name: 'tracker', transport: 'http', url: 'http://127.0.0.1:9010/mcp', source: 'builtin' }, tools: mkTools('tracker', singleDomainTools) }],
       'read-only',
       'all',
       riskLabel,
       'Other',
     );
-    assert.equal(singleCluster.builtinServers[0].subgroups.length, 0);
-    assert.equal(singleCluster.allMatchedCount, 16);
+    assert.equal(singleDomain.builtinServers[0].subgroups.length, 0);
+    assert.equal(singleDomain.allMatchedCount, 16);
 
-    // 3) selectToolsFromTree gracefully falls back when selected server or subgroup vanishes on hot-unmount
     const fallbackSrv = selectToolsFromTree(smallExt, { kind: 'server', serverName: 'gone_server' });
     assert.equal(fallbackSrv.activeServer, null);
     assert.equal(fallbackSrv.tools.length, 1);
@@ -426,26 +332,28 @@ describe('Policy resolution, batch overrides & channel capabilities', () => {
       toolDestructive: 'deny',
       toolOverrides: {
         'gitlab:gitlab_post_comment': 'auto',
-        legacy_tool: 'deny',
+        gitlab_create_mr: 'deny',
       },
     };
+
     const scoped = resolveToolPolicyState(policy, 'gitlab', 'gitlab_post_comment', 'write');
     assert.equal(scoped.decision, 'auto');
+    assert.equal(scoped.defaultDecision, 'confirm');
     assert.equal(scoped.customized, true);
     assert.equal(scoped.matchedKey, 'gitlab:gitlab_post_comment');
 
-    const legacy = resolveToolPolicyState(policy, 'gitlab', 'legacy_tool', 'read');
-    assert.equal(legacy.decision, 'deny');
-    assert.equal(legacy.customized, true);
-    assert.equal(legacy.matchedKey, 'legacy_tool');
+    const bare = resolveToolPolicyState(policy, 'gitlab', 'gitlab_create_mr', 'write');
+    assert.equal(bare.decision, 'deny');
+    assert.equal(bare.customized, true);
+    assert.equal(bare.matchedKey, 'gitlab_create_mr');
 
-    const inherited = resolveToolPolicyState(policy, 'gitlab_ext', 'delete_branch', 'destructive');
-    assert.equal(inherited.decision, 'deny');
-    assert.equal(inherited.customized, false);
-    assert.equal(inherited.matchedKey, null);
+    const defDest = resolveToolPolicyState(policy, 'gitlab_ext', 'delete_branch', 'destructive');
+    assert.equal(defDest.decision, 'deny');
+    assert.equal(defDest.customized, false);
+    assert.equal(defDest.matchedKey, null);
   });
 
-  test('buildBatchPolicyOverrides counts ONLY newly promoted write/destructive tools, preserves other servers, and resets cleanly', () => {
+  test('buildBatchPolicyOverrides updates atomically, counts ONLY newly-promoted write/destructive tools, and resets defaults cleanly', () => {
     const tools = [
       { server: 'gitlab_ext', name: 'get_issue', description: '', risk: 'read' },
       { server: 'gitlab_ext', name: 'create_issue', description: '', risk: 'write' },
@@ -466,7 +374,6 @@ describe('Policy resolution, batch overrides & channel capabilities', () => {
         delete_branch: 'confirm',
       },
     };
-    // delete_branch is ALREADY 'auto' via scoped override -> must NOT count as newly auto destructive!
     const autoPlan = buildBatchPolicyOverrides(basePolicy, tools, 'gitlab_ext', 'auto');
     assert.equal(autoPlan.changedCount, 2);
     assert.equal(autoPlan.writeCount, 1);
@@ -474,7 +381,6 @@ describe('Policy resolution, batch overrides & channel capabilities', () => {
     assert.equal(autoPlan.nextOverrides['gitlab:gitlab_post_comment'], 'deny');
     assert.equal(autoPlan.nextOverrides['gitlab_ext:create_issue'], 'auto');
 
-    // No-op when re-applying identical batch decision
     const noopPlan = buildBatchPolicyOverrides(
       { ...basePolicy, toolOverrides: autoPlan.nextOverrides },
       tools,
@@ -485,7 +391,6 @@ describe('Policy resolution, batch overrides & channel capabilities', () => {
     assert.equal(noopPlan.writeCount, 0);
     assert.equal(noopPlan.destructiveCount, 0);
 
-    // Reset default deletes BOTH scoped and legacy bare keys while preserving unrelated server overrides
     const resetPlan = buildBatchPolicyOverrides(
       { ...basePolicy, toolOverrides: autoPlan.nextOverrides },
       tools,

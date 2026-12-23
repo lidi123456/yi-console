@@ -872,9 +872,46 @@ class TestYcpProtocolContracts(unittest.TestCase):
 
     def test_example_echo_uses_canonical_channel_types(self):
         tool = example_echo.conn._mcp_tools["echo_simulate_event"]
+        self.assertEqual(tool.to_mcp_wire()["annotations"]["yiDomain"], "debug")
         ch_enum = tool.input_schema["properties"]["channelType"]["enum"]
         self.assertNotIn("channel", ch_enum)
         self.assertEqual(ch_enum, ["dm", "group"])
+
+    def test_all_official_connectors_declare_explicit_domains_on_mcp_tools(self):
+        import ast
+
+        connectors_root = ROOT / "connectors"
+        total_checked = 0
+        for py_path in sorted(connectors_root.glob("*/*.py")):
+            tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+            for node in ast.walk(tree):
+                if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                for dec in node.decorator_list:
+                    if (
+                        isinstance(dec, ast.Call)
+                        and isinstance(dec.func, ast.Attribute)
+                        and dec.func.attr == "mcp_tool"
+                    ):
+                        kw = {k.arg: k.value for k in dec.keywords if k.arg is not None}
+                        name_node = kw.get("name") or (dec.args[0] if dec.args else None)
+                        dom_node = kw.get("domain")
+                        self.assertIsInstance(name_node, ast.Constant, f"Non-literal tool name in {py_path}:{dec.lineno}")
+                        self.assertIsInstance(
+                            dom_node,
+                            ast.Constant,
+                            f"Official MCP tool {name_node.value!r} in {py_path}:{dec.lineno} must declare explicit domain=",
+                        )
+                        self.assertIsInstance(dom_node.value, str)
+                        self.assertTrue(
+                            re.fullmatch(r"[a-z0-9_]{1,32}", dom_node.value),
+                            f"Invalid domain {dom_node.value!r} in {py_path}:{dec.lineno}",
+                        )
+                        total_checked += 1
+        # feishu (58) + gitlab (12) + jira (11) + email (6) + webhook (2) + wechat-ilink (2) + example-echo (2) = 93
+        self.assertEqual(total_checked, 93)
+
+    def test_example_echo_simulate_event_channel_mapping(self):
 
         async def _run():
             captured = []

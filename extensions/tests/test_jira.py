@@ -3165,6 +3165,37 @@ class TestCheckConfigExternalBoundary(unittest.TestCase):
             self.assertFalse(res_missing["ok"])
             self.assertIn("not found", res_missing["error"].lower())
 
+    def test_builtin_tools_and_upstream_domain_resolver_cover_jira_domains(self) -> None:
+        # All 11 built-in tools declare explicit yiDomain
+        self.assertEqual(len(jira_mod.conn._mcp_tools), 11)
+        for tname, spec in jira_mod.conn._mcp_tools.items():
+            dom = (spec.to_mcp_wire().get("annotations") or {}).get("yiDomain")
+            self.assertTrue(isinstance(dom, str) and dom.strip(), f"{tname} missing explicit yiDomain")
+
+        # Connector-owned domain resolver maps upstream Jira MCP tools accurately
+        expected = {
+            "jira_get_issue": "issue",
+            "jira_transition_issue": "issue",
+            "jira_search": "issue",
+            "jira_get_project_issues": "issue",
+            "jira_get_all_projects": "project",
+            "jira_get_agile_boards": "board",
+            "jira_get_board_issues": "board",
+            "jira_get_sprints_from_board": "sprint",
+            "jira_create_sprint": "sprint",
+            "jira_link_to_epic": "epic",
+            "jira_add_comment": "comment",
+            "jira_add_worklog": "worklog",
+            "jira_create_version": "version",
+            "jira_download_attachments": "attachment",
+            "jira_get_issue_images": "attachment",
+            "jira_create_issue_link": "link",
+            "jira_get_user_profile": "user",
+            "jira_search_fields": "field",
+        }
+        for name, dom in expected.items():
+            self.assertEqual(jira_mod.resolve_jira_tool_domain(name), dom, f"{name} -> {dom}")
+
 
 if __name__ == "__main__":
     unittest.main()

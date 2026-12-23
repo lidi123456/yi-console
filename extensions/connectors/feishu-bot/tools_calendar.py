@@ -69,6 +69,7 @@ def register_calendar_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthMa
     # #43 read
     @conn.mcp_tool(
         name="feishu_calendar_read",
+        domain="calendar",
         description="List/get calendars, get primary calendar, or query user free/busy (`list`|`get`|`primary`|`freebusy`).",
         read_only=True,
         destructive=False,
@@ -135,6 +136,7 @@ def register_calendar_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthMa
     # #44 read
     @conn.mcp_tool(
         name="feishu_calendar_event_read",
+        domain="calendar",
         description="Read/search calendar events, recurring instances, or attendees (`list`|`get`|`search`|`instances`|`instance_view`|`list_attendees`).",
         read_only=True,
         destructive=False,
@@ -228,6 +230,7 @@ def register_calendar_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthMa
     # #45 write
     @conn.mcp_tool(
         name="feishu_calendar_event_write",
+        domain="calendar",
         description="Create, update, or RSVP to a Feishu calendar event (`create`|`patch`|`reply`).",
         read_only=False,
         destructive=False,
@@ -310,6 +313,7 @@ def register_calendar_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthMa
     # #46 write
     @conn.mcp_tool(
         name="feishu_calendar_attendee_add",
+        domain="calendar",
         description="Add attendees to an existing Feishu calendar event.",
         read_only=False,
         destructive=False,
@@ -350,6 +354,7 @@ def register_calendar_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthMa
     # #47 destructive (`calendar:calendar.event:delete`)
     @conn.mcp_tool(
         name="feishu_calendar_event_delete",
+        domain="calendar",
         description="Permanently delete a Feishu calendar event (high-sensitivity destructive).",
         read_only=False,
         destructive=True,

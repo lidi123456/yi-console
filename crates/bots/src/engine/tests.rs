@@ -12938,3 +12938,369 @@ async fn r1_m7_connectors_auth_revoke_propagates_online_is_error_and_offline_fai
     engine.shutdown();
     mcp_handle.abort();
 }
+
+#[tokio::test]
+async fn mcp_guide_multilevel_domains_batch_schema_guards_and_tools_cache() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (engine, _backend) = make_engine();
+    let gw = start_ephemeral_ycp_ws(&engine).await;
+
+    let list_calls = Arc::new(AtomicUsize::new(0));
+    let dynamic_extra = Arc::new(Mutex::new(Vec::<Value>::new()));
+
+    // Build 32 tools with connector-declared `yiDomain` annotations.
+    let mut base_tools = vec![
+        json!({ "name": "create_merge_request", "description": "Create a merge request", "inputSchema": { "type": "object", "properties": { "title": { "type": "string" } } }, "annotations": { "readOnlyHint": false, "destructiveHint": false, "yiDomain": "merge_request" } }),
+        json!({ "name": "get_merge_request", "description": "Get merge request details", "inputSchema": { "type": "object", "properties": { "iid": { "type": "integer" } } }, "annotations": { "readOnlyHint": true, "destructiveHint": false, "yiDomain": "merge_request" } }),
+        json!({ "name": "list_merge_requests", "description": "List merge requests", "inputSchema": { "type": "object", "properties": {} }, "annotations": { "readOnlyHint": true, "destructiveHint": false, "yiDomain": "merge_request" } }),
+        json!({ "name": "merge_merge_request", "description": "Merge a merge request", "inputSchema": { "type": "object", "properties": {} }, "annotations": { "readOnlyHint": false, "destructiveHint": true, "yiDomain": "merge_request" } }),
+        json!({ "name": "create_issue", "description": "Create an issue", "inputSchema": { "type": "object", "properties": {} }, "annotations": { "readOnlyHint": false, "destructiveHint": false, "yiDomain": "issue" } }),
+        json!({ "name": "get_issue", "description": "Get an issue", "inputSchema": { "type": "object", "properties": {} }, "annotations": { "readOnlyHint": true, "destructiveHint": false, "yiDomain": "issue" } }),
+        json!({ "name": "list_issues", "description": "List issues", "inputSchema": { "type": "object", "properties": {} }, "annotations": { "readOnlyHint": true, "destructiveHint": false, "yiDomain": "issue" } }),
+        json!({ "name": "delete_issue", "description": "Delete an issue", "inputSchema": { "type": "object", "properties": {} }, "annotations": { "readOnlyHint": false, "destructiveHint": true, "yiDomain": "issue" } }),
+        json!({ "name": "get_pipeline", "description": "Get CI pipeline", "inputSchema": { "type": "object", "properties": {} }, "annotations": { "readOnlyHint": true, "destructiveHint": false, "yiDomain": "pipeline" } }),
+        json!({ "name": "list_pipelines", "description": "List CI pipelines", "inputSchema": { "type": "object", "properties": {} }, "annotations": { "readOnlyHint": true, "destructiveHint": false, "yiDomain": "pipeline" } }),
+        json!({ "name": "retry_pipeline", "description": "Retry CI pipeline", "inputSchema": { "type": "object", "properties": {} }, "annotations": { "readOnlyHint": false, "destructiveHint": false, "yiDomain": "pipeline" } }),
+        json!({ "name": "custom_audit_check", "description": "Audit check with explicit singleton domain", "inputSchema": { "type": "object", "properties": {} }, "annotations": { "readOnlyHint": true, "destructiveHint": false, "yiDomain": "security" } }),
+    ];
+    for idx in 0..20 {
+        base_tools.push(json!({
+            "name": format!("list_branches_extra_{idx:02}"),
+            "description": format!("Branch helper #{idx}"),
+            "inputSchema": { "type": "object", "properties": {} },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "yiDomain": "branch" }
+        }));
+    }
+
+    let base_tools_arc = Arc::new(base_tools);
+    let list_calls_srv = list_calls.clone();
+    let dynamic_extra_srv = dynamic_extra.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mcp_url = format!("http://127.0.0.1:{port}/mcp");
+    let mcp_handle = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let base_tools = base_tools_arc.clone();
+            let list_calls = list_calls_srv.clone();
+            let dynamic_extra = dynamic_extra_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let head_end = loop {
+                    let n = match sock.read(&mut tmp).await { Ok(0) | Err(_) => return, Ok(n) => n };
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") { break p; }
+                };
+                let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                let cl: usize = head.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok()).flatten()
+                }).unwrap_or(0);
+                while buf.len() < head_end + 4 + cl {
+                    let n = match sock.read(&mut tmp).await { Ok(0) | Err(_) => break, Ok(n) => n };
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let Ok(req) = serde_json::from_slice::<Value>(&buf[head_end + 4..buf.len().min(head_end + 4 + cl)]) else { return };
+                if req.get("id").is_none() {
+                    let _ = sock.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                    return;
+                }
+                let result = match req["method"].as_str().unwrap_or("") {
+                    "initialize" => json!({ "protocolVersion": "2025-06-18", "capabilities": { "tools": {} }, "serverInfo": { "name": "ext-dom", "version": "1.0.0" } }),
+                    "tools/list" => {
+                        list_calls.fetch_add(1, Ordering::SeqCst);
+                        let mut all = (*base_tools).clone();
+                        all.extend(dynamic_extra.lock().unwrap().iter().cloned());
+                        json!({ "tools": all })
+                    }
+                    "tools/call" => json!({ "content": [{ "type": "text", "text": json!({"ok": true, "called": req["params"]["name"]}).to_string() }], "isError": false }),
+                    _ => json!({}),
+                };
+                let body = serde_json::to_vec(&json!({ "jsonrpc": "2.0", "id": req["id"], "result": result })).unwrap();
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+            });
+        }
+    });
+
+    let (bot, bot_sid) = create_bot(&engine, "DomainBot", json!({})).await;
+    let bot_id = bot.id.clone();
+
+    let conn = engine
+        .command(
+            yi_proto::methods::CONNECTORS_CREATE,
+            json!({
+                "id": "ext_dom_1",
+                "name": "Domain Server",
+                "mode": "standalone",
+                "enabled": true,
+                "bindings": [{
+                    "botId": bot_id,
+                    "enabled": true,
+                    "scopes": ["mcp:expose"]
+                }]
+            }),
+        )
+        .await
+        .unwrap();
+    let tok = conn["token"].as_str().unwrap().to_string();
+    let (mut ws, _) = tokio_tungstenite::connect_async(&gw.url).await.unwrap();
+    ws.send(Message::Text(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "1.0",
+                "token": tok,
+                "clientInfo": { "name": "ext-dom", "version": "1.0.0" },
+                "capabilities": ["mcp"],
+                "mcpServers": [{ "name": "dev_ext", "transport": "http", "url": mcp_url, "source": "external" }]
+            }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let _init: Value = serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+
+    // L0: mcp_guide() surfaces source
+    let l0 = engine.mcp_call(&bot_sid, EXT_MCP_SERVER, "mcp_guide", json!({})).await.unwrap();
+    let l0_json: Value = serde_json::from_str(l0["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(l0_json["servers"][0]["source"], json!("external"));
+
+    // L1: >15 tools returns domain overview < 3584 bytes with dynamic domain examples (zero hardcoded Feishu hints)
+    let l1 = engine
+        .mcp_call(&bot_sid, EXT_MCP_SERVER, "mcp_guide", json!({ "server": "dev_ext" }))
+        .await
+        .unwrap();
+    let l1_txt = l1["content"][0]["text"].as_str().unwrap();
+    assert!(l1_txt.len() < 3584, "L1 overview must stay < 3584 bytes, got {}", l1_txt.len());
+    assert!(l1_txt.contains("`merge_request` (4; 2r/1w/1d)"));
+    assert!(l1_txt.contains("`issue` (4; 2r/1w/1d)"));
+    assert!(l1_txt.contains("`pipeline` (3; 2r/1w)"));
+    assert!(l1_txt.contains("`security` (1; 1r): custom_audit_check"));
+    assert!(!l1_txt.contains("bitable"), "L1 hint must never hardcode unrelated connector domains");
+    assert_eq!(list_calls.load(Ordering::SeqCst), 1, "initial L1 populates cache");
+
+    // L2: domain drill-down (case & hyphen tolerant) hits cache (still 1 list_tools call!)
+    let l2_dom = engine
+        .mcp_call(&bot_sid, EXT_MCP_SERVER, "mcp_guide", json!({ "server": "dev_ext", "domain": "Merge-Request" }))
+        .await
+        .unwrap();
+    assert_eq!(l2_dom["isError"], json!(false));
+    let l2_dom_json: Value = serde_json::from_str(l2_dom["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(l2_dom_json["domain"], json!("merge_request"));
+    assert_eq!(l2_dom_json["matched"], json!(4));
+    assert_eq!(list_calls.load(Ordering::SeqCst), 1, "L2 domain drill-down must hit cache");
+
+    // L2: multi-keyword query with spaces AND hyphens matches underscore names + domain
+    let l2_q = engine
+        .mcp_call(&bot_sid, EXT_MCP_SERVER, "mcp_guide", json!({ "server": "dev_ext", "query": "merge request" }))
+        .await
+        .unwrap();
+    let l2_q_json: Value = serde_json::from_str(l2_q["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(l2_q_json["matched"], json!(4));
+    let l2_qh = engine
+        .mcp_call(&bot_sid, EXT_MCP_SERVER, "mcp_guide", json!({ "server": "dev_ext", "query": "merge-request" }))
+        .await
+        .unwrap();
+    let l2_qh_json: Value = serde_json::from_str(l2_qh["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(l2_qh_json["matched"], json!(4));
+
+    // L3: batch `tools=[...]` returns multiple full schemas in one call (still hits cache!)
+    let l3_batch = engine
+        .mcp_call(&bot_sid, EXT_MCP_SERVER, "mcp_guide", json!({ "server": "dev_ext", "tools": ["get_merge_request", "custom_audit_check"] }))
+        .await
+        .unwrap();
+    assert_eq!(l3_batch["isError"], json!(false));
+    let l3_batch_json: Value = serde_json::from_str(l3_batch["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(l3_batch_json["tools"].as_array().unwrap().len(), 2);
+    assert_eq!(l3_batch_json["tools"][0]["domain"], json!("merge_request"));
+    assert_eq!(l3_batch_json["tools"][1]["domain"], json!("security"));
+    assert!(l3_batch_json["tools"][0]["inputSchema"].is_object());
+    assert_eq!(list_calls.load(Ordering::SeqCst), 1, "L3 batch schema must hit cache");
+
+    // L3: domain + tool="all" succeeds for small domain (3 tools)
+    let l3_dom_all = engine
+        .mcp_call(&bot_sid, EXT_MCP_SERVER, "mcp_guide", json!({ "server": "dev_ext", "domain": "pipeline", "tool": "all" }))
+        .await
+        .unwrap();
+    assert_eq!(l3_dom_all["isError"], json!(false));
+    let l3_dom_all_json: Value = serde_json::from_str(l3_dom_all["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(l3_dom_all_json["tools"].as_array().unwrap().len(), 3);
+
+    // L3: unscoped tool="all" on >25 tool server is rejected with domain guidance
+    let l3_unscoped = engine
+        .mcp_call(&bot_sid, EXT_MCP_SERVER, "mcp_guide", json!({ "server": "dev_ext", "tool": "all" }))
+        .await
+        .unwrap();
+    assert_eq!(l3_unscoped["isError"], json!(true));
+    let err_txt = l3_unscoped["content"][0]["text"].as_str().unwrap();
+    assert!(err_txt.contains("merge_request") && err_txt.contains("exceeds max"));
+
+    // L3: >10 tools batch is rejected
+    let too_many: Vec<String> = (0..11).map(|i| format!("list_branches_extra_{i:02}")).collect();
+    let l3_too_many = engine
+        .mcp_call(&bot_sid, EXT_MCP_SERVER, "mcp_guide", json!({ "server": "dev_ext", "tools": too_many }))
+        .await
+        .unwrap();
+    assert_eq!(l3_too_many["isError"], json!(true));
+
+    // L4: mcp_call hits cache for known read tool (still 1 list_tools call!)
+    let call_cached = engine
+        .mcp_call(&bot_sid, EXT_MCP_SERVER, "mcp_call", json!({ "server": "dev_ext", "tool": "get_merge_request", "arguments": {} }))
+        .await
+        .unwrap();
+    assert_eq!(call_cached["isError"], json!(false));
+    assert_eq!(list_calls.load(Ordering::SeqCst), 1, "mcp_call on cached tool must not re-fetch tools/list");
+
+    // Stale-cache miss recovery: add a new tool dynamically without list_changed; mcp_call refreshes once and succeeds!
+    dynamic_extra.lock().unwrap().push(json!({
+        "name": "brand_new_read_tool",
+        "description": "Dynamically added read tool",
+        "inputSchema": { "type": "object", "properties": {} },
+        "annotations": { "readOnlyHint": true, "destructiveHint": false, "yiDomain": "security" }
+    }));
+    let call_new = engine
+        .mcp_call(&bot_sid, EXT_MCP_SERVER, "mcp_call", json!({ "server": "dev_ext", "tool": "brand_new_read_tool", "arguments": {} }))
+        .await
+        .unwrap();
+    assert_eq!(call_new["isError"], json!(false), "stale-cache miss recovery should refresh once: {call_new}");
+    assert_eq!(list_calls.load(Ordering::SeqCst), 2);
+
+    // notifications/mcp/list_changed invalidates cache -> next mcp_guide re-fetches!
+    ws.send(Message::Text(
+        json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/mcp/list_changed",
+            "params": {
+                "mcpServers": [{ "name": "dev_ext", "transport": "http", "url": mcp_url, "source": "external" }]
+            }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let _ = engine
+        .mcp_call(&bot_sid, EXT_MCP_SERVER, "mcp_guide", json!({ "server": "dev_ext" }))
+        .await
+        .unwrap();
+    assert_eq!(list_calls.load(Ordering::SeqCst), 3, "notifications/mcp/list_changed must invalidate cache");
+
+    // CONNECTORS_TOOLS always bypasses cache and emits `domain` on every tool in both `servers[].tools` and `tools[]`
+    let ui_tools = engine
+        .command(yi_proto::methods::CONNECTORS_TOOLS, json!({ "connectorId": "ext_dom_1" }))
+        .await
+        .unwrap();
+    assert_eq!(list_calls.load(Ordering::SeqCst), 4, "connectors.tools refresh bypasses cache");
+    let srv_tools = ui_tools["servers"][0]["tools"].as_array().unwrap();
+    let audit_srv = srv_tools.iter().find(|t| t["name"] == "custom_audit_check").unwrap();
+    assert_eq!(audit_srv["domain"], json!("security"));
+    let mr_flat = ui_tools["tools"].as_array().unwrap().iter().find(|t| t["name"] == "create_merge_request").unwrap();
+    assert_eq!(mr_flat["domain"], json!("merge_request"));
+
+    // Unannotated server (>15 tools with zero declared domains) returns flat <3584B directory,
+    // rejects domain drill-down cleanly, and omits `domain` in CONNECTORS_TOOLS.
+    let unann_tools: Vec<Value> = (0..20)
+        .map(|i| {
+            json!({
+                "name": format!("raw_op_{i:02}"),
+                "description": format!("Unannotated operation #{i}"),
+                "inputSchema": { "type": "object", "properties": {} },
+                "annotations": { "readOnlyHint": true, "destructiveHint": false }
+            })
+        })
+        .collect();
+    let unann_arc = Arc::new(unann_tools);
+    let raw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let raw_port = raw_listener.local_addr().unwrap().port();
+    let raw_url = format!("http://127.0.0.1:{raw_port}/mcp");
+    let raw_handle = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = raw_listener.accept().await {
+            let unann = unann_arc.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let head_end = loop {
+                    let n = match sock.read(&mut tmp).await { Ok(0) | Err(_) => return, Ok(n) => n };
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") { break p; }
+                };
+                let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                let cl: usize = head.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok()).flatten()
+                }).unwrap_or(0);
+                while buf.len() < head_end + 4 + cl {
+                    let n = match sock.read(&mut tmp).await { Ok(0) | Err(_) => break, Ok(n) => n };
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let Ok(req) = serde_json::from_slice::<Value>(&buf[head_end + 4..buf.len().min(head_end + 4 + cl)]) else { return };
+                if req.get("id").is_none() {
+                    let _ = sock.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                    return;
+                }
+                let result = match req["method"].as_str().unwrap_or("") {
+                    "initialize" => json!({ "protocolVersion": "2025-06-18", "capabilities": { "tools": {} }, "serverInfo": { "name": "raw-srv", "version": "1.0.0" } }),
+                    "tools/list" => json!({ "tools": *unann }),
+                    _ => json!({}),
+                };
+                let body = serde_json::to_vec(&json!({ "jsonrpc": "2.0", "id": req["id"], "result": result })).unwrap();
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+            });
+        }
+    });
+
+    ws.send(Message::Text(
+        json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/mcp/list_changed",
+            "params": {
+                "mcpServers": [
+                    { "name": "dev_ext", "transport": "http", "url": mcp_url, "source": "external" },
+                    { "name": "raw_ext", "transport": "http", "url": raw_url, "source": "external" }
+                ]
+            }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    let raw_l1 = engine
+        .mcp_call(&bot_sid, EXT_MCP_SERVER, "mcp_guide", json!({ "server": "raw_ext" }))
+        .await
+        .unwrap();
+    let raw_txt = raw_l1["content"][0]["text"].as_str().unwrap();
+    assert!(raw_txt.len() < 3584);
+    assert!(raw_txt.contains("raw_op_00"));
+    assert!(!raw_txt.contains("across"), "unannotated server must stay flat without fabricated domains");
+
+    let raw_dom_err = engine
+        .mcp_call(&bot_sid, EXT_MCP_SERVER, "mcp_guide", json!({ "server": "raw_ext", "domain": "issue" }))
+        .await
+        .unwrap();
+    assert_eq!(raw_dom_err["isError"], json!(true));
+    assert!(raw_dom_err["content"][0]["text"].as_str().unwrap().contains("does not declare tool domains"));
+
+    let ui_raw = engine
+        .command(yi_proto::methods::CONNECTORS_TOOLS, json!({ "connectorId": "ext_dom_1", "server": "raw_ext" }))
+        .await
+        .unwrap();
+    assert!(ui_raw["servers"][0]["tools"][0].get("domain").is_none());
+
+    engine.shutdown();
+    mcp_handle.abort();
+    raw_handle.abort();
+}

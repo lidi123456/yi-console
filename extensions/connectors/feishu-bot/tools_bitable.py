@@ -16,6 +16,7 @@ def register_bitable_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthMan
     # #31 read
     @conn.mcp_tool(
         name="feishu_bitable_app_read",
+        domain="bitable",
         description="Get a Bitable app or list Bitable apps in Drive (`get`|`list`).",
         read_only=True,
         destructive=False,
@@ -71,6 +72,7 @@ def register_bitable_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthMan
     # #32 write
     @conn.mcp_tool(
         name="feishu_bitable_app_write",
+        domain="bitable",
         description="Create, update, or copy a Bitable app (`create`|`patch`|`copy`).",
         read_only=False,
         destructive=False,
@@ -123,6 +125,7 @@ def register_bitable_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthMan
     # #33 read
     @conn.mcp_tool(
         name="feishu_bitable_table_read",
+        domain="bitable",
         description="List tables, fields, or views (or get a view) in a Bitable app (`table`|`field`|`view`).",
         read_only=True,
         destructive=False,
@@ -188,6 +191,7 @@ def register_bitable_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthMan
     # #34 write
     @conn.mcp_tool(
         name="feishu_bitable_table_write",
+        domain="bitable",
         description="Create or update Bitable tables or views (`table`|`view`: `create`|`batch_create`|`patch`).",
         read_only=False,
         destructive=False,
@@ -276,6 +280,7 @@ def register_bitable_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthMan
     # #35 destructive — B5: added `feishu_bitable_table_delete` (`base:table:delete` & `view.delete`)
     @conn.mcp_tool(
         name="feishu_bitable_table_delete",
+        domain="bitable",
         description="Permanently delete a Bitable table or view (`delete_table`|`delete_view`, high-sensitivity destructive).",
         read_only=False,
         destructive=True,
@@ -321,6 +326,7 @@ def register_bitable_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthMan
     # #36 write
     @conn.mcp_tool(
         name="feishu_bitable_field_write",
+        domain="bitable",
         description="Create or update a field (column) in a Bitable table (`create`|`update`).",
         read_only=False,
         destructive=False,
@@ -377,6 +383,7 @@ def register_bitable_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthMan
     # #37 destructive
     @conn.mcp_tool(
         name="feishu_bitable_field_delete",
+        domain="bitable",
         description="Delete a field (column) from a Bitable table.",
         read_only=False,
         destructive=True,
@@ -412,6 +419,7 @@ def register_bitable_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthMan
     # #38 read
     @conn.mcp_tool(
         name="feishu_bitable_record_read",
+        domain="bitable",
         description="Query Bitable records with structured filter, sort, view_id, and field selection.",
         read_only=True,
         destructive=False,
@@ -462,6 +470,7 @@ def register_bitable_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthMan
     # #39 write
     @conn.mcp_tool(
         name="feishu_bitable_record_write",
+        domain="bitable",
         description="Create or update single/batch Bitable records (`create`|`update`|`batch_create`|`batch_update`).",
         read_only=False,
         destructive=False,
@@ -534,6 +543,7 @@ def register_bitable_tools(conn: Any, feishu: FeishuClient, auth_mgr: UatAuthMan
     # #40 destructive
     @conn.mcp_tool(
         name="feishu_bitable_record_delete",
+        domain="bitable",
         description="Delete one or a batch of Bitable records (`delete`|`batch_delete`).",
         read_only=False,
         destructive=True,

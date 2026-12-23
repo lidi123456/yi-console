@@ -52,176 +52,7 @@ export interface ResolvedToolPolicyState {
 }
 
 export const SUBGROUP_TOOL_THRESHOLD = 15;
-export const SUBGROUP_MIN_CLUSTER_SIZE = 2;
 export const OTHER_SUBGROUP_ID = '__other__';
-
-const GENERIC_ACTION_VERBS = new Set([
-  'abort',
-  'accept',
-  'add',
-  'all',
-  'and',
-  'append',
-  'approve',
-  'archive',
-  'assign',
-  'attach',
-  'award',
-  'batch',
-  'browse',
-  'bulk',
-  'by',
-  'cancel',
-  'check',
-  'cherry',
-  'clean',
-  'cleanup',
-  'clear',
-  'clone',
-  'close',
-  'compare',
-  'complete',
-  'confirm',
-  'convert',
-  'copy',
-  'count',
-  'create',
-  'current',
-  'decline',
-  'delete',
-  'demote',
-  'describe',
-  'detach',
-  'diff',
-  'disable',
-  'download',
-  'draft',
-  'edit',
-  'enable',
-  'execute',
-  'export',
-  'extract',
-  'fetch',
-  'find',
-  'flush',
-  'for',
-  'fork',
-  'format',
-  'forward',
-  'from',
-  'get',
-  'health',
-  'import',
-  'in',
-  'info',
-  'insert',
-  'inspect',
-  'invite',
-  'join',
-  'kick',
-  'kill',
-  'leave',
-  'link',
-  'list',
-  'lock',
-  'lookup',
-  'mark',
-  'merge',
-  'move',
-  'my',
-  'new',
-  'of',
-  'on',
-  'open',
-  'or',
-  'overwrite',
-  'parse',
-  'patch',
-  'pause',
-  'pick',
-  'pin',
-  'ping',
-  'play',
-  'post',
-  'promote',
-  'prune',
-  'publish',
-  'pull',
-  'purge',
-  'push',
-  'put',
-  'query',
-  'quote',
-  'read',
-  'rebase',
-  'recall',
-  'refresh',
-  'reject',
-  'remove',
-  'rename',
-  'render',
-  'reopen',
-  'reply',
-  'reset',
-  'resolve',
-  'resume',
-  'retry',
-  'revert',
-  'revoke',
-  'run',
-  'schedule',
-  'search',
-  'send',
-  'set',
-  'share',
-  'show',
-  'spawn',
-  'star',
-  'start',
-  'status',
-  'stop',
-  'submit',
-  'subscribe',
-  'sync',
-  'test',
-  'to',
-  'toggle',
-  'transition',
-  'trigger',
-  'unapprove',
-  'unarchive',
-  'unassign',
-  'unlink',
-  'unlock',
-  'unpin',
-  'unresolve',
-  'unstar',
-  'unsubscribe',
-  'unwatch',
-  'update',
-  'upload',
-  'validate',
-  'verify',
-  'view',
-  'watch',
-  'with',
-  'write',
-]);
-
-/** Compound domain phrases checked before skipping leading verbs (e.g. `create_merge_request` -> `merge_request`). */
-const COMPOUND_DOMAIN_PAIRS: ReadonlyArray<readonly [string, string, string]> = [
-  ['merge', 'request', 'merge_request'],
-  ['pull', 'request', 'pull_request'],
-  ['push', 'rule', 'push_rule'],
-  ['work', 'item', 'work_item'],
-  ['watch', 'rule', 'watch_rule'],
-  ['deploy', 'key', 'deploy_key'],
-  ['deploy', 'token', 'deploy_token'],
-  ['access', 'token', 'access_token'],
-  ['feature', 'flag', 'feature_flag'],
-  ['custom', 'field', 'custom_field'],
-  ['service', 'desk', 'service_desk'],
-];
 
 /** Compute a deterministic structural signature across all McpServerRef fields for silent hot-refresh. */
 export function buildMcpServersSignature(servers: readonly McpServerRef[]): string {
@@ -289,78 +120,31 @@ export function classifyMcpServerOrigins(servers: readonly McpServerRef[]): Map<
   return result;
 }
 
-function singularizeToken(token: string): string {
-  if (token.length <= 3) return token;
-  if (token.endsWith('ies') && token.length > 4) {
-    return `${token.slice(0, -3)}y`;
-  }
-  if (/(ches|shes|xes|zes|sses)$/.test(token)) {
-    return token.slice(0, -2);
-  }
-  if (token === 'statuses') return 'status';
-  if (token === 'aliases') return 'alias';
-  if (token.endsWith('s') && !token.endsWith('ss') && !token.endsWith('us') && !token.endsWith('is')) {
-    return token.slice(0, -1);
-  }
-  return token;
+/** Normalize a raw connector-declared or backend domain identifier into a lowercase `[a-z0-9_]` slug (`1..=32` chars). */
+export function normalizeDomainId(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  if (!cleaned || cleaned.length > 32) return null;
+  return cleaned;
 }
 
-/**
- * Two-stage generic domain cluster extraction for large MCP tool catalogs (>= 15 tools):
- * 1. Strip matching leading server/connector prefix tokens (e.g. `gitlab_`, `jira_`, `feishu_`).
- * 2. Check compound domain phrases (e.g. `merge_request`, `pull_request`), skip leading generic
- *    CRUD/action verbs (`get`, `list`, `create`, `delete`, ...), and singularize the resource noun.
- */
-export function extractToolDomainCluster(toolName: string, serverName: string): string {
-  const rawTokens = toolName
-    .trim()
-    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
-    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '_')
-    .split('_')
-    .filter(Boolean);
-  if (rawTokens.length === 0) return OTHER_SUBGROUP_ID;
-
-  const baseServer = serverName
-    .trim()
-    .toLowerCase()
-    .replace(/(?:_|-)(?:ext|native|upstream|mcp|bot|server)$/i, '');
-  const prefixTokens = baseServer
-    .replace(/[^a-z0-9]+/g, '_')
-    .split('_')
-    .filter(Boolean);
-
-  let idx = 0;
-  if (prefixTokens.length > 0) {
-    // Strip full prefix token sequence if it matches and leaves at least 1 token
-    if (
-      rawTokens.length > prefixTokens.length &&
-      prefixTokens.every((pt, i) => rawTokens[i] === pt)
-    ) {
-      idx = prefixTokens.length;
-    } else if (rawTokens.length > 1 && rawTokens[0] === prefixTokens[0]) {
-      idx = 1;
-    }
+/** Extract an explicit domain declared by the connector in MCP tool `annotations` (`yiDomain` -> `domain` -> `category`). */
+export function extractExplicitToolDomain(annotations: Record<string, unknown> | undefined): string | null {
+  if (!annotations || typeof annotations !== 'object') return null;
+  for (const key of ['yiDomain', 'domain', 'category'] as const) {
+    const norm = normalizeDomainId(annotations[key]);
+    if (norm) return norm;
   }
+  return null;
+}
 
-  let cursor = idx;
-  while (cursor < rawTokens.length) {
-    const cur = rawTokens[cursor];
-    const next = cursor + 1 < rawTokens.length ? singularizeToken(rawTokens[cursor + 1]) : '';
-    const compound = COMPOUND_DOMAIN_PAIRS.find(([a, b]) => cur === a && next === b);
-    if (compound) {
-      return compound[2];
-    }
-    if (GENERIC_ACTION_VERBS.has(cur)) {
-      cursor += 1;
-      continue;
-    }
-    return singularizeToken(cur);
-  }
-
-  // Fallback: if all tokens were in the verb table (e.g. `search` or `ping`), return last meaningful token
-  return singularizeToken(rawTokens[rawTokens.length - 1] ?? OTHER_SUBGROUP_ID);
+/** Resolve a tool's connector-declared domain (`annotations.yiDomain`/`domain`/`category` -> backend `tool.domain`). */
+export function resolveDeclaredToolDomain(tool: ConnectorToolDef): string | null {
+  return extractExplicitToolDomain(tool.annotations) ?? normalizeDomainId(tool.domain);
 }
 
 /** Extract unique non-MCP channel capabilities (filtering out `mcp` and legacy `tools` alias). */
@@ -511,11 +295,22 @@ function matchesToolFilter(
   if ((tl.risk ?? '').toLowerCase().includes(query)) return true;
   if (riskLabelFn(tl.risk).toLowerCase().includes(query)) return true;
   if (serverName.toLowerCase().includes(query)) return true;
-  if (clusterId && clusterId !== OTHER_SUBGROUP_ID && clusterId.includes(query)) return true;
+  const dom =
+    clusterId && clusterId !== OTHER_SUBGROUP_ID
+      ? clusterId
+      : resolveDeclaredToolDomain(tl);
+  if (dom && dom !== 'other') {
+    if (dom.includes(query) || dom.replace(/_/g, ' ').includes(query)) return true;
+  }
   return false;
 }
 
-/** Build the complete capabilities directory tree model from `connectors.tools` server groups. */
+/** Build the complete capabilities directory tree model from `connectors.tools` server groups.
+ *
+ * Domain subgroups are created purely from connector-declared domains (`annotations.yiDomain` /
+ * `domain` / `category` or backend-resolved `tool.domain`). Unannotated third-party servers stay
+ * flat under their server node with zero heuristic verb/noun guessing.
+ */
 export function buildCapabilitiesTree(
   servers: readonly ConnectorToolsServerGroup[],
   searchQuery: string,
@@ -541,35 +336,25 @@ export function buildCapabilitiesTree(
     }));
     allTotalCount += rawTools.length;
 
-    const useSubgroups = rawTools.length >= SUBGROUP_TOOL_THRESHOLD;
     const clusterBuckets = new Map<string, ConnectorToolDef[]>();
     const toolClusterByKey = new Map<string, string>();
+    let hasDeclaredDomains = false;
 
-    if (useSubgroups) {
+    if (rawTools.length >= SUBGROUP_TOOL_THRESHOLD) {
       for (const tl of rawTools) {
-        const cluster = extractToolDomainCluster(tl.name, srvName);
-        const list = clusterBuckets.get(cluster) ?? [];
+        const declared = resolveDeclaredToolDomain(tl);
+        if (declared && declared !== 'other') {
+          hasDeclaredDomains = true;
+        }
+        const cid = !declared || declared === 'other' ? OTHER_SUBGROUP_ID : declared;
+        const list = clusterBuckets.get(cid) ?? [];
         list.push(tl);
-        clusterBuckets.set(cluster, list);
-      }
-
-      // Collapse small clusters (< 2 tools) into `__other__`
-      const otherTools: ConnectorToolDef[] = [];
-      for (const [cid, list] of [...clusterBuckets.entries()]) {
-        if (cid === OTHER_SUBGROUP_ID || list.length < SUBGROUP_MIN_CLUSTER_SIZE) {
-          otherTools.push(...list);
-          clusterBuckets.delete(cid);
-        }
-      }
-      if (otherTools.length > 0) {
-        clusterBuckets.set(OTHER_SUBGROUP_ID, otherTools);
-      }
-      for (const [cid, list] of clusterBuckets.entries()) {
-        for (const tl of list) {
-          toolClusterByKey.set(tl.name, cid);
-        }
+        clusterBuckets.set(cid, list);
+        toolClusterByKey.set(tl.name, cid);
       }
     }
+
+    const useSubgroups = hasDeclaredDomains && clusterBuckets.size > 1;
 
     const matchedServerTools: ConnectorToolDef[] = [];
     for (const tl of rawTools) {
@@ -581,7 +366,7 @@ export function buildCapabilitiesTree(
     allMatchedCount += matchedServerTools.length;
 
     const subgroups: CapTreeSubgroup[] = [];
-    if (useSubgroups && clusterBuckets.size > 1) {
+    if (useSubgroups) {
       const entries = [...clusterBuckets.entries()].sort(([aId, aList], [bId, bList]) => {
         if (aId === OTHER_SUBGROUP_ID) return 1;
         if (bId === OTHER_SUBGROUP_ID) return -1;

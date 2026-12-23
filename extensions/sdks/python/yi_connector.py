@@ -244,11 +244,16 @@ class McpToolSpec:
     input_schema: Dict[str, Any] = field(default_factory=lambda: {"type": "object", "properties": {}})
     handler: Optional[Callable[[Dict[str, Any]], Awaitable[Any]]] = None
     annotations: Optional[Dict[str, Any]] = None
+    domain: Optional[str] = None
 
     def to_mcp_wire(self) -> Dict[str, Any]:
         merged_annotations: Dict[str, Any] = {}
         if isinstance(self.annotations, dict):
             merged_annotations.update(self.annotations)
+        if isinstance(self.domain, str) and self.domain.strip():
+            existing_dom = merged_annotations.get("yiDomain")
+            if not (isinstance(existing_dom, str) and existing_dom.strip()):
+                merged_annotations["yiDomain"] = self.domain.strip()
         merged_annotations.setdefault("readOnlyHint", self.read_only)
         merged_annotations.setdefault("destructiveHint", self.destructive)
         return {
@@ -971,6 +976,7 @@ class YcpConnector:
         destructive: bool = False,
         input_schema: Optional[Dict[str, Any]] = None,
         annotations: Optional[Dict[str, Any]] = None,
+        domain: Optional[str] = None,
     ):
         """Register a standard MCP tool served by this connector's embedded loopback Streamable HTTP MCP server."""
 
@@ -982,6 +988,7 @@ class YcpConnector:
                 destructive=destructive,
                 input_schema=input_schema or {"type": "object", "properties": {}},
                 annotations=dict(annotations) if isinstance(annotations, dict) else None,
+                domain=domain.strip() if isinstance(domain, str) and domain.strip() else None,
                 handler=fn,
             )
             if "mcp" not in self.capabilities:

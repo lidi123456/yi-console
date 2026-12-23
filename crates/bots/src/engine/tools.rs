@@ -12,6 +12,7 @@ use super::{Engine, Inbox, TurnTrust, MAX_SOP_REVIEWS};
 use crate::builtin;
 use crate::config::{BotConfig, PolicyDecision};
 use crate::guides;
+use crate::mcp_domains;
 use crate::rules::{evaluate_rules, IngressRule, RuleInput};
 use crate::store::{EventDisposition, InteractionRow, OutboxRow, TaskRow, TaskState};
 use crate::tools::{self, BOT_SERVER, EXT_MCP_SERVER, TASK_SERVER};
@@ -51,23 +52,29 @@ fn opt_str<'a>(a: &'a Value, key: &str) -> Option<&'a str> {
     a[key].as_str().map(str::trim).filter(|s| !s.is_empty())
 }
 
-fn truncate_ascii_bytes(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_string();
+fn opt_str_list(a: &Value, key: &str) -> Result<Option<Vec<String>>> {
+    let Some(val) = a.get(key) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
     }
-    if max_bytes <= 3 {
-        return String::new();
-    }
-    let limit = max_bytes - 3;
-    let mut end = 0;
-    for (idx, ch) in s.char_indices() {
-        let next = idx + ch.len_utf8();
-        if next > limit {
-            break;
+    let Some(arr) = val.as_array() else {
+        bail!("Parameter `{key}` must be an array of non-empty strings.");
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            bail!("Parameter `{key}` must contain only non-empty strings.");
+        };
+        if !out.iter().any(|existing: &String| existing == s) {
+            out.push(s.to_string());
         }
-        end = next;
     }
-    format!("{}...", s[..end].trim_end())
+    if out.is_empty() {
+        bail!("Parameter `{key}` must be a non-empty array of tool names.");
+    }
+    Ok(Some(out))
 }
 
 impl Engine {
@@ -1907,7 +1914,9 @@ impl Engine {
         match tool {
             "mcp_guide" => {
                 let server_q = opt_str(&args, "server");
+                let domain_q = opt_str(&args, "domain");
                 let tool_q = opt_str(&args, "tool");
+                let tools_q = opt_str_list(&args, "tools")?;
                 let query_q = opt_str(&args, "query");
                 let Some(sq) = server_q else {
                     let servers: Vec<Value> = self
@@ -1932,6 +1941,9 @@ impl Engine {
                                 "transport": s.transport,
                                 "mount": s.mount,
                             });
+                            if let Some(ref src) = s.source {
+                                entry["source"] = json!(src);
+                            }
                             if let Some(h) = health {
                                 entry["health"] = h;
                             }
@@ -1941,7 +1953,7 @@ impl Engine {
                     let unavailable = self.unavailable_mcp_connectors(&c.id, is_task)?;
                     let mut resp = json!({
                         "servers": servers,
-                        "usage": "Progressive disclosure: call mcp_guide(server, query?) for a compact tool directory, mcp_guide(server, tool) for full inputSchema, and mcp_call(server, tool, arguments) to invoke.",
+                        "usage": "Progressive disclosure: (L1) mcp_guide(server) for tool list or domain overview; (L2) mcp_guide(server, domain?, query?) for descriptions; (L3) mcp_guide(server, tool / tools) for full inputSchema; (L4) mcp_call(server, tool, arguments).",
                     });
                     if !unavailable.is_empty() {
                         resp["unavailableConnectors"] = json!(unavailable);
@@ -1953,20 +1965,192 @@ impl Engine {
                 };
 
                 let (cid, allow_stdio, srv) = self.resolve_exposed_mcp_server(&c.id, is_task, sq)?;
-                let tools_list = mcp_client::list_tools(&srv, allow_stdio).await?;
+                let mut tools_list = self.list_mcp_tools_cached(&cid, &srv, allow_stdio, false).await?;
 
-                if let Some(tq) = tool_q {
-                    let selected: Vec<Value> = tools_list
-                        .into_iter()
-                        .filter(|t| tq == "all" || t.name == tq)
-                        .map(|t| {
-                            let (slot, base, allow_override) = c.policy.resolve_tool(&srv.name, &t.name, &t.risk);
-                            let eff = if is_task {
-                                base
-                            } else {
-                                self.effective_policy(&c.id, base, allow_override)
+                let tool_policy_decision = |t: &mcp_client::McpToolInfo| {
+                    let (slot, base, allow_override) = c.policy.resolve_tool(&srv.name, &t.name, &t.risk);
+                    let eff = if is_task {
+                        base
+                    } else {
+                        self.effective_policy(&c.id, base, allow_override)
+                    };
+                    (slot, eff)
+                };
+
+                // L3: Full inputSchema retrieval (`tool`, `tools`, or `domain` + `tool="all"`).
+                if tool_q.is_some() || tools_q.is_some() {
+                    if tool_q == Some("all") && tools_q.is_some() {
+                        bail!("Specify either `tool=\"all\"` or `tools`, not both.");
+                    }
+
+                    if tool_q == Some("all") {
+                        if let Some(dq) = domain_q.filter(|d| !d.eq_ignore_ascii_case("all")) {
+                            let needs_refresh = {
+                                match mcp_domains::partition_tools(&tools_list) {
+                                    Some(groups) => mcp_domains::find_domain_group(&groups, dq).is_none(),
+                                    None => true,
+                                }
                             };
-                            json!({
+                            if needs_refresh {
+                                tools_list = self.list_mcp_tools_cached(&cid, &srv, allow_stdio, true).await?;
+                            }
+                            let Some(groups) = mcp_domains::partition_tools(&tools_list) else {
+                                bail!(
+                                    "MCP server `{}` does not declare tool domains; use `mcp_guide(server=\"{}\", query=\"<keywords>\")` or `tools=[...]`.",
+                                    srv.name,
+                                    srv.name,
+                                );
+                            };
+                            let Some(group) = mcp_domains::find_domain_group(&groups, dq) else {
+                                bail!(
+                                    "Domain `{dq}` not found on MCP server `{}`. Available domains: {}.",
+                                    srv.name,
+                                    mcp_domains::format_available_domains_hint(&groups),
+                                );
+                            };
+                            if group.tools.len() > mcp_domains::MAX_ALL_SCHEMA_TOOLS {
+                                bail!(
+                                    "Domain `{}` on MCP server `{}` has {} tools (exceeds max {} for `tool=\"all\"`). Use `mcp_guide(server=\"{}\", domain=\"{}\", query=\"<keywords>\")` or `tools=[...]` (up to {} tools).",
+                                    group.domain,
+                                    srv.name,
+                                    group.tools.len(),
+                                    mcp_domains::MAX_ALL_SCHEMA_TOOLS,
+                                    srv.name,
+                                    group.domain,
+                                    mcp_domains::MAX_BATCH_TOOLS_SCHEMA,
+                                );
+                            }
+                            let selected: Vec<Value> = group
+                                .tools
+                                .iter()
+                                .map(|t| {
+                                    let (slot, eff) = tool_policy_decision(t);
+                                    json!({
+                                        "name": t.name,
+                                        "domain": group.domain,
+                                        "description": t.description,
+                                        "risk": t.risk,
+                                        "policySlot": slot,
+                                        "effectivePolicy": eff,
+                                        "annotations": t.annotations,
+                                        "inputSchema": t.input_schema,
+                                    })
+                                })
+                                .collect();
+                            return Ok(json!({
+                                "server": srv.name,
+                                "connectorId": cid,
+                                "domain": group.domain,
+                                "tools": selected,
+                            }));
+                        }
+
+                        let groups_opt = mcp_domains::partition_tools(&tools_list);
+                        if tools_list.len() > mcp_domains::MAX_ALL_SCHEMA_TOOLS {
+                            if let Some(ref groups) = groups_opt {
+                                bail!(
+                                    "MCP server `{}` exposes {} tools (exceeds max {} for unscoped `tool=\"all\"`). Narrow with `domain` ({}) + `tool=\"all\"`, or request specific schemas with `tools=[\"name1\", \"name2\"]` (up to {} tools).",
+                                    srv.name,
+                                    tools_list.len(),
+                                    mcp_domains::MAX_ALL_SCHEMA_TOOLS,
+                                    mcp_domains::format_available_domains_hint(groups),
+                                    mcp_domains::MAX_BATCH_TOOLS_SCHEMA,
+                                );
+                            }
+                            bail!(
+                                "MCP server `{}` exposes {} tools (exceeds max {} for unscoped `tool=\"all\"`). Filter with `query=\"<keywords>\"` and request specific schemas via `tools=[\"name1\", \"name2\"]` (up to {} tools).",
+                                srv.name,
+                                tools_list.len(),
+                                mcp_domains::MAX_ALL_SCHEMA_TOOLS,
+                                mcp_domains::MAX_BATCH_TOOLS_SCHEMA,
+                            );
+                        }
+                        let dom_map = groups_opt
+                            .as_deref()
+                            .map(mcp_domains::domain_map_from_groups)
+                            .unwrap_or_default();
+                        let selected: Vec<Value> = tools_list
+                            .iter()
+                            .map(|t| {
+                                let (slot, eff) = tool_policy_decision(t);
+                                let mut row = json!({
+                                    "name": t.name,
+                                    "description": t.description,
+                                    "risk": t.risk,
+                                    "policySlot": slot,
+                                    "effectivePolicy": eff,
+                                    "annotations": t.annotations,
+                                    "inputSchema": t.input_schema,
+                                });
+                                if let Some(dom) = dom_map.get(&t.name) {
+                                    row["domain"] = json!(dom);
+                                }
+                                row
+                            })
+                            .collect();
+                        return Ok(json!({
+                            "server": srv.name,
+                            "connectorId": cid,
+                            "tools": selected,
+                        }));
+                    }
+
+                    let mut requested: Vec<String> = Vec::new();
+                    if let Some(tq) = tool_q {
+                        requested.push(tq.to_string());
+                    }
+                    if let Some(list) = tools_q {
+                        for name in list {
+                            if !requested.iter().any(|x| x == &name) {
+                                requested.push(name);
+                            }
+                        }
+                    }
+                    if requested.len() > mcp_domains::MAX_BATCH_TOOLS_SCHEMA {
+                        bail!(
+                            "Requested {} tools in one `mcp_guide` call (max {}). Request at most {} tools per call or filter by `domain`/`query` first.",
+                            requested.len(),
+                            mcp_domains::MAX_BATCH_TOOLS_SCHEMA,
+                            mcp_domains::MAX_BATCH_TOOLS_SCHEMA,
+                        );
+                    }
+
+                    // Stale-cache guard: if any requested tool is missing, refresh tools/list once before failing.
+                    let missing_any = |list: &[mcp_client::McpToolInfo]| {
+                        requested.iter().any(|req| !list.iter().any(|t| t.name == *req))
+                    };
+                    if missing_any(&tools_list) {
+                        tools_list = self.list_mcp_tools_cached(&cid, &srv, allow_stdio, true).await?;
+                    }
+                    let missing: Vec<&str> = requested
+                        .iter()
+                        .filter(|req| !tools_list.iter().any(|t| t.name == **req))
+                        .map(String::as_str)
+                        .collect();
+                    if !missing.is_empty() {
+                        if missing.len() == 1 {
+                            bail!(
+                                "Tool `{}` not found on MCP server `{}` (call `mcp_guide(server=\"{}\", query=\"...\")` to search).",
+                                missing[0],
+                                srv.name,
+                                srv.name,
+                            );
+                        }
+                        bail!(
+                            "Tools not found on MCP server `{}`: {} (call `mcp_guide(server=\"{}\", query=\"...\")` to search).",
+                            srv.name,
+                            missing.join(", "),
+                            srv.name,
+                        );
+                    }
+
+                    let dom_map = mcp_domains::resolved_domain_map(&tools_list);
+                    let selected: Vec<Value> = requested
+                        .iter()
+                        .filter_map(|req| tools_list.iter().find(|t| t.name == *req))
+                        .map(|t| {
+                            let (slot, eff) = tool_policy_decision(t);
+                            let mut row = json!({
                                 "name": t.name,
                                 "description": t.description,
                                 "risk": t.risk,
@@ -1974,12 +2158,13 @@ impl Engine {
                                 "effectivePolicy": eff,
                                 "annotations": t.annotations,
                                 "inputSchema": t.input_schema,
-                            })
+                            });
+                            if let Some(dom) = dom_map.get(&t.name) {
+                                row["domain"] = json!(dom);
+                            }
+                            row
                         })
                         .collect();
-                    if selected.is_empty() {
-                        bail!("Tool `{tq}` not found on MCP server `{}`.", srv.name);
-                    }
                     return Ok(json!({
                         "server": srv.name,
                         "connectorId": cid,
@@ -1987,76 +2172,184 @@ impl Engine {
                     }));
                 }
 
-                if let Some(q) = query_q {
-                    let needle = q.to_ascii_lowercase();
-                    let filtered: Vec<Value> = tools_list
-                        .into_iter()
-                        .filter(|t| {
-                            t.name.to_ascii_lowercase().contains(&needle)
-                                || t.description.to_ascii_lowercase().contains(&needle)
-                        })
-                        .map(|t| {
-                            json!({
-                                "name": t.name,
-                                "description": truncate(&t.description, 160),
-                                "risk": t.risk,
+                // L2: Domain drill-down and/or multi-keyword `query` search (compact descriptions, no inputSchema).
+                if domain_q.is_some() || query_q.is_some() {
+                    let is_domain_all = domain_q.is_some_and(|d| d.eq_ignore_ascii_case("all"));
+
+                    if is_domain_all && query_q.is_none() {
+                        let groups_opt = mcp_domains::partition_tools(&tools_list);
+                        if tools_list.len() > mcp_domains::DOMAIN_SPLIT_THRESHOLD {
+                            return Ok(Value::String(match groups_opt {
+                                Some(ref groups) => mcp_domains::render_domain_overview(
+                                    &srv.name,
+                                    tools_list.len(),
+                                    groups,
+                                ),
+                                None => mcp_domains::render_flat_compact_directory(&srv.name, &tools_list),
+                            }));
+                        }
+                        if let Some(groups) = groups_opt {
+                            let domains_out: Vec<Value> = groups
+                                .iter()
+                                .map(|g| {
+                                    json!({
+                                        "domain": g.domain,
+                                        "count": g.tools.len(),
+                                        "tools": g.tools.iter().map(|t| {
+                                            let (_, eff) = tool_policy_decision(t);
+                                            json!({
+                                                "name": t.name,
+                                                "description": truncate(&t.description, 160),
+                                                "risk": t.risk,
+                                                "effectivePolicy": eff,
+                                            })
+                                        }).collect::<Vec<_>>(),
+                                    })
+                                })
+                                .collect();
+                            return Ok(json!({
+                                "server": srv.name,
+                                "connectorId": cid,
+                                "domains": domains_out,
+                                "note": "Call mcp_guide(server, tool) or mcp_guide(server, tools=[...]) for full inputSchema before calling mcp_call.",
+                            }));
+                        }
+                        let compact: Vec<Value> = tools_list
+                            .iter()
+                            .map(|t| {
+                                let (_, eff) = tool_policy_decision(t);
+                                json!({
+                                    "name": t.name,
+                                    "description": truncate(&t.description, 160),
+                                    "risk": t.risk,
+                                    "effectivePolicy": eff,
+                                })
                             })
+                            .collect();
+                        return Ok(json!({
+                            "server": srv.name,
+                            "connectorId": cid,
+                            "tools": compact,
+                            "note": "MCP server does not declare tool domains; call mcp_guide(server, tool) or tools=[...] for full inputSchema.",
+                        }));
+                    }
+
+                    // Resolve optional specific domain with a scoped pre-await miss check (no borrow across .await).
+                    if let Some(dq) = domain_q.filter(|_| !is_domain_all) {
+                        let needs_refresh = {
+                            match mcp_domains::partition_tools(&tools_list) {
+                                Some(groups) => mcp_domains::find_domain_group(&groups, dq).is_none(),
+                                None => true,
+                            }
+                        };
+                        if needs_refresh {
+                            tools_list = self.list_mcp_tools_cached(&cid, &srv, allow_stdio, true).await?;
+                        }
+                    }
+
+                    let groups_opt = mcp_domains::partition_tools(&tools_list);
+                    let scoped_domain = if let Some(dq) = domain_q.filter(|_| !is_domain_all) {
+                        let Some(ref groups) = groups_opt else {
+                            bail!(
+                                "MCP server `{}` does not declare tool domains; use `mcp_guide(server=\"{}\", query=\"<keywords>\")` to search.",
+                                srv.name,
+                                srv.name,
+                            );
+                        };
+                        let Some(g) = mcp_domains::find_domain_group(groups, dq) else {
+                            bail!(
+                                "Domain `{dq}` not found on MCP server `{}`. Available domains: {}.",
+                                srv.name,
+                                mcp_domains::format_available_domains_hint(groups),
+                            );
+                        };
+                        Some(g.domain.clone())
+                    } else {
+                        None
+                    };
+
+                    let dom_map = groups_opt
+                        .as_deref()
+                        .map(mcp_domains::domain_map_from_groups)
+                        .unwrap_or_default();
+                    let tokens = query_q.map(mcp_domains::query_tokens).unwrap_or_default();
+
+                    let matched_refs: Vec<(&mcp_client::McpToolInfo, Option<&str>)> = tools_list
+                        .iter()
+                        .filter_map(|t| {
+                            let dom = dom_map.get(&t.name).map(String::as_str);
+                            if let Some(ref sd) = scoped_domain {
+                                if dom != Some(sd.as_str()) {
+                                    return None;
+                                }
+                            }
+                            if !mcp_domains::matches_query(t, dom, &tokens) {
+                                return None;
+                            }
+                            Some((t, dom))
                         })
                         .collect();
-                    return Ok(json!({
+
+                    let desc_limit = if matched_refs.len() > 25 { 100 } else { 160 };
+                    let filtered: Vec<Value> = matched_refs
+                        .iter()
+                        .map(|(t, dom)| {
+                            let (_, eff) = tool_policy_decision(t);
+                            let mut row = json!({
+                                "name": t.name,
+                                "description": truncate(&t.description, desc_limit),
+                                "risk": t.risk,
+                                "effectivePolicy": eff,
+                            });
+                            if let Some(d) = dom {
+                                row["domain"] = json!(d);
+                            }
+                            row
+                        })
+                        .collect();
+
+                    let mut resp = json!({
                         "server": srv.name,
                         "connectorId": cid,
-                        "query": q,
                         "matched": filtered.len(),
                         "tools": filtered,
-                        "note": "Call mcp_guide(server, tool) to inspect a tool's full inputSchema before calling mcp_call.",
+                        "note": "Call mcp_guide(server, tool) or mcp_guide(server, tools=[...]) to inspect full inputSchema before calling mcp_call.",
+                    });
+                    if let Some(sd) = scoped_domain {
+                        resp["domain"] = json!(sd);
+                    }
+                    if let Some(q) = query_q {
+                        resp["query"] = json!(q);
+                    }
+                    return Ok(resp);
+                }
+
+                // L1: For servers with > 15 tools, return a strictly < 3584-byte overview:
+                // domain-grouped when the connector declared tool domains, or flat compact otherwise.
+                if tools_list.len() > mcp_domains::DOMAIN_SPLIT_THRESHOLD {
+                    return Ok(Value::String(match mcp_domains::partition_tools(&tools_list) {
+                        Some(ref groups) => mcp_domains::render_domain_overview(
+                            &srv.name,
+                            tools_list.len(),
+                            groups,
+                        ),
+                        None => mcp_domains::render_flat_compact_directory(&srv.name, &tools_list),
                     }));
                 }
 
-                // For large MCP servers (>25 tools), return an ultra-compact plain-text directory
-                // guaranteed strictly < 3584 bytes (avoiding pretty-JSON whitespace bloat).
-                if tools_list.len() > 25 {
-                    let header = format!(
-                        "MCP server `{}` ({} tools). Filter via mcp_guide(server=\"{}\", query=\"<im|doc|wiki|drive|bitable|sheet|calendar|task|user|oauth>\") or inspect via mcp_guide(server=\"{}\", tool=\"<name>\"):\n",
-                        srv.name,
-                        tools_list.len(),
-                        srv.name,
-                        srv.name,
-                    );
-                    let mut fixed_bytes = header.len();
-                    for t in &tools_list {
-                        // "- {name} [{risk}]: \n"
-                        fixed_bytes += 2 + t.name.len() + 2 + t.risk.len() + 3 + 1;
-                    }
-                    let budget_total = 3500usize;
-                    let per_desc_max = if fixed_bytes >= budget_total {
-                        0usize
-                    } else {
-                        ((budget_total - fixed_bytes) / tools_list.len()).min(45)
-                    };
-                    let mut out = String::with_capacity(budget_total.min(3580));
-                    out.push_str(&header);
-                    for t in &tools_list {
-                        let first_line = t.description.lines().next().unwrap_or("").trim();
-                        if per_desc_max >= 6 && !first_line.is_empty() {
-                            let short = truncate_ascii_bytes(first_line, per_desc_max);
-                            out.push_str(&format!("- {} [{}]: {}\n", t.name, t.risk, short));
-                        } else {
-                            out.push_str(&format!("- {} [{}]\n", t.name, t.risk));
-                        }
-                    }
-                    return Ok(Value::String(out));
-                }
-
-                // Compact directory (names + 1-line descriptions + risk, omitting bulky inputSchemas)
+                // L1 (small server <= 15 tools): compact directory directly (names + 1-line descriptions + risk).
                 let compact: Vec<Value> = tools_list
                     .into_iter()
                     .map(|t| {
-                        json!({
+                        let mut row = json!({
                             "name": t.name,
                             "description": truncate(&t.description, 160),
                             "risk": t.risk,
-                        })
+                        });
+                        if let Some(explicit_dom) = mcp_domains::extract_explicit_domain(&t.annotations) {
+                            row["domain"] = json!(explicit_dom);
+                        }
+                        row
                     })
                     .collect();
                 Ok(json!({
@@ -2064,7 +2357,7 @@ impl Engine {
                     "connectorId": cid,
                     "description": srv.description,
                     "tools": compact,
-                    "note": "Call mcp_guide(server, tool) to inspect a tool's full inputSchema before calling mcp_call.",
+                    "note": "Call mcp_guide(server, tool) or mcp_guide(server, tools=[...]) to inspect full inputSchema before calling mcp_call.",
                 }))
             }
             "mcp_call" => {
@@ -2073,7 +2366,10 @@ impl Engine {
                 let mut arguments = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
                 let (cid, allow_stdio, srv) = self.resolve_exposed_mcp_server(&c.id, is_task, sq)?;
 
-                let tools_list = mcp_client::list_tools(&srv, allow_stdio).await?;
+                let mut tools_list = self.list_mcp_tools_cached(&cid, &srv, allow_stdio, false).await?;
+                if !tools_list.iter().any(|t| t.name == tool_name) {
+                    tools_list = self.list_mcp_tools_cached(&cid, &srv, allow_stdio, true).await?;
+                }
                 let tool_info = tools_list
                     .into_iter()
                     .find(|t| t.name == tool_name)

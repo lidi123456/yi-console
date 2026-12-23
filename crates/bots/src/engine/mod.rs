@@ -41,6 +41,44 @@ pub(super) const INTERACTION_DEFAULT_HOURS: i64 = 12;
 pub(super) const RUN_HOURS: i64 = 6;
 pub(super) const MAX_SOP_REVIEWS: u32 = 2;
 pub(super) const ENGINE_ORIGIN: &str = "bot-engine";
+pub(super) const MCP_TOOLS_CACHE_TTL_MS: i64 = 60_000;
+const MAX_MCP_TOOLS_CACHE_ENTRIES: usize = 128;
+
+#[derive(Default)]
+pub(super) struct McpToolsCache {
+    entries: HashMap<(String, String), (i64, Vec<crate::ycp::mcp_client::McpToolInfo>)>,
+    generations: HashMap<String, u64>,
+    global_gen: u64,
+}
+
+fn mcp_server_cache_fingerprint(srv: &crate::ycp::protocol::McpServerRef, allow_stdio: bool) -> String {
+    use sha2::{Digest, Sha256};
+    let headers: std::collections::BTreeMap<&str, &str> =
+        srv.headers.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let env: std::collections::BTreeMap<&str, &str> =
+        srv.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let canonical = json!({
+        "name": srv.name,
+        "transport": srv.transport,
+        "url": srv.url,
+        "command": srv.command,
+        "args": srv.args,
+        "cwd": srv.cwd,
+        "headers": headers,
+        "env": env,
+        "mount": srv.mount,
+        "riskDefault": srv.risk_default,
+        "source": srv.source,
+        "allowStdio": allow_stdio,
+    });
+    let digest = Sha256::digest(canonical.to_string().as_bytes());
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
 
 /// Code-enforced trust level for the Bot's current turn.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
@@ -169,6 +207,7 @@ pub struct Engine {
     pub(in crate::engine) active_streams: Mutex<HashMap<String, stream::ActiveStream>>,
     pub(in crate::engine) session_to_bot: Mutex<HashMap<String, String>>,
     pub(in crate::engine) auth_sessions: auth::AuthSessionManager,
+    pub(super) mcp_tools_cache: Mutex<McpToolsCache>,
     tick_stop: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
 }
 
@@ -225,6 +264,7 @@ impl Engine {
             active_streams: Mutex::new(HashMap::new()),
             session_to_bot: Mutex::new(HashMap::new()),
             auth_sessions: auth::AuthSessionManager::default(),
+            mcp_tools_cache: Mutex::new(McpToolsCache::default()),
             tick_stop: Mutex::new(None),
         })
     }
@@ -235,6 +275,74 @@ impl Engine {
 
     pub fn changed(&self) {
         self.backend.emit_bot_event(json!({ "type": "bots.changed" }));
+    }
+
+    /// Invalidate cached `tools/list` snapshots for `connector_id` and bump its generation counter
+    /// so any in-flight `list_tools` call from before invalidation cannot write stale data back.
+    pub fn invalidate_mcp_tools_cache(&self, connector_id: &str) {
+        let mut cache = self.mcp_tools_cache.lock().unwrap();
+        let gen = cache.generations.entry(connector_id.to_string()).or_insert(0);
+        *gen = gen.wrapping_add(1);
+        cache.entries.retain(|(cid, _), _| cid != connector_id);
+    }
+
+    /// Clear all cached MCP `tools/list` entries across all connectors.
+    pub fn clear_mcp_tools_cache(&self) {
+        let mut cache = self.mcp_tools_cache.lock().unwrap();
+        cache.global_gen = cache.global_gen.wrapping_add(1);
+        cache.generations.clear();
+        cache.entries.clear();
+    }
+
+    /// Fetch `tools/list` for a connector MCP server with short-TTL caching (60s), generation-guarded
+    /// against concurrent `notifications/mcp/list_changed`, disconnect, or global clear invalidations.
+    pub(super) async fn list_mcp_tools_cached(
+        &self,
+        connector_id: &str,
+        srv: &crate::ycp::protocol::McpServerRef,
+        allow_stdio: bool,
+        bypass_cache: bool,
+    ) -> Result<Vec<crate::ycp::mcp_client::McpToolInfo>> {
+        let fp = mcp_server_cache_fingerprint(srv, allow_stdio);
+        let key = (connector_id.to_string(), fp);
+        let (global_before, gen_before) = {
+            let cache = self.mcp_tools_cache.lock().unwrap();
+            let gg = cache.global_gen;
+            let g = cache.generations.get(connector_id).copied().unwrap_or(0);
+            if !bypass_cache {
+                if let Some((fetched_at, tools)) = cache.entries.get(&key) {
+                    if now_ms().saturating_sub(*fetched_at) < MCP_TOOLS_CACHE_TTL_MS {
+                        return Ok(tools.clone());
+                    }
+                }
+            }
+            (gg, g)
+        };
+
+        let tools = crate::ycp::mcp_client::list_tools(srv, allow_stdio).await?;
+
+        let now = now_ms();
+        let mut cache = self.mcp_tools_cache.lock().unwrap();
+        let gen_now = cache.generations.get(connector_id).copied().unwrap_or(0);
+        if cache.global_gen == global_before && gen_now == gen_before {
+            if cache.entries.len() >= MAX_MCP_TOOLS_CACHE_ENTRIES && !cache.entries.contains_key(&key) {
+                cache
+                    .entries
+                    .retain(|_, (ts, _)| now.saturating_sub(*ts) < MCP_TOOLS_CACHE_TTL_MS);
+                if cache.entries.len() >= MAX_MCP_TOOLS_CACHE_ENTRIES {
+                    if let Some(oldest_key) = cache
+                        .entries
+                        .iter()
+                        .min_by_key(|(_, (ts, _))| *ts)
+                        .map(|(k, _)| k.clone())
+                    {
+                        cache.entries.remove(&oldest_key);
+                    }
+                }
+            }
+            cache.entries.insert(key, (now, tools.clone()));
+        }
+        Ok(tools)
     }
 
     pub(super) async fn rpc(&self, method: &str, params: Value) -> Result<Value> {
@@ -305,6 +413,7 @@ impl Engine {
             h.stop();
         }
         self.pending_connect_notifies.lock().unwrap().clear();
+        self.clear_mcp_tools_cache();
         self.on_bus_lagged();
         self.auth_sessions.cancel_all();
         self.ycp.stop_all();

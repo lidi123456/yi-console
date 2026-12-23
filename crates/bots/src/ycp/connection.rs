@@ -417,6 +417,7 @@ async fn run_session_with_limit(
                 break;
             }
 
+            engine.invalidate_mcp_tools_cache(&conn_row.id);
             engine.ycp.register_live(handle.clone());
             // Re-verify against SQLite after registration to close the TOCTOU window where the
             // connector was deleted, disabled, or had its token rotated concurrently with initialize.
@@ -427,6 +428,7 @@ async fn run_session_with_limit(
                 .unwrap_or(false);
             if !still_valid || handle.is_shutdown() {
                 engine.ycp.unregister_live(&conn_row.id, &session_id);
+                engine.invalidate_mcp_tools_cache(&conn_row.id);
                 handle.disconnect("Connector state changed during initialization");
                 break;
             }
@@ -468,6 +470,7 @@ async fn run_session_with_limit(
                             .filter(|s| validate_mcp_server(s, allow_stdio).is_ok())
                             .collect();
                         *conn.mcp_servers.lock().unwrap() = valid;
+                        engine.invalidate_mcp_tools_cache(&conn.connector_id);
                         engine.changed();
                     }
                 }
@@ -499,6 +502,7 @@ async fn run_session_with_limit(
     if let Some(conn) = live.take() {
         conn.fail_all_pending("Connection closed");
         engine.ycp.unregister_live(&conn.connector_id, &conn.session_id);
+        engine.invalidate_mcp_tools_cache(&conn.connector_id);
         engine.changed();
     }
     drop(live_tx);

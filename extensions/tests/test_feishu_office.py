@@ -72,6 +72,29 @@ class TestExact58ToolLedgerAndAnnotations(unittest.TestCase):
             props = tools[dl].input_schema.get("properties", {})
             self.assertNotIn("output_path", props, f"{dl} must NOT expose output_path")
 
+        # All 58 tools emit explicit annotations.yiDomain covering all 10 clean domains (zero orphans)
+        domain_counts = {}
+        for name, spec in tools.items():
+            wire_ann = spec.to_mcp_wire().get("annotations") or {}
+            dom = wire_ann.get("yiDomain")
+            self.assertTrue(isinstance(dom, str) and dom.strip(), f"{name} missing explicit annotations.yiDomain")
+            domain_counts[dom] = domain_counts.get(dom, 0) + 1
+        self.assertEqual(
+            domain_counts,
+            {
+                "im": 12,
+                "bitable": 10,
+                "doc": 9,
+                "drive": 6,
+                "wiki": 5,
+                "calendar": 5,
+                "task": 4,
+                "oauth": 3,
+                "sheet": 2,
+                "user": 2,
+            },
+        )
+
 
 class TestMediaSecurityAndParsers(unittest.TestCase):
     def test_ogg_and_mp4_duration_parsers(self):

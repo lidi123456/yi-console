@@ -1708,6 +1708,7 @@ async def handle_outbox(env: Dict[str, Any]) -> Optional[str]:
 @conn.mcp_tool(
     "wechat_session_status",
     "Return Personal WeChat (iLink) connection status, bot/owner identifiers, and users with cached reply context timestamps (never exposes tokens).",
+    domain="session",
     read_only=True,
     destructive=False,
     input_schema={"type": "object", "properties": {}},
@@ -1736,6 +1737,7 @@ async def mcp_wechat_session_status(_args: Dict[str, Any]) -> Dict[str, Any]:
 @conn.mcp_tool(
     "wechat_send_text",
     "Send a plain-text WeChat message to a user who has an active cached context_token.",
+    domain="im",
     read_only=False,
     destructive=False,
     input_schema={

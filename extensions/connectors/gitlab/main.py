@@ -158,8 +158,50 @@ conn = YcpConnector(
     ),
 )
 
+def resolve_gitlab_tool_domain(name: str, raw_tool: Optional[Dict[str, Any]] = None) -> str:
+    """Classify a GitLab MCP tool into its semantic GitLab domain (connector-owned rules)."""
+    del raw_tool
+    norm = name.strip().lower()
+    if norm.startswith("gitlab_"):
+        norm = norm[len("gitlab_"):]
+    tokens = set(t for t in re.split(r"[^a-z0-9]+", norm) if t)
+    if not tokens:
+        return "other"
+    if "watch" in tokens and ("rule" in tokens or "rules" in tokens):
+        return "watch_rule"
+    if "merge_request" in norm or tokens & {"mr", "mrs"}:
+        return "merge_request"
+    if tokens & {"pipeline", "pipelines", "job", "jobs", "artifact", "artifacts", "runner", "runners", "trigger", "triggers"}:
+        return "pipeline"
+    if tokens & {"issue", "issues"} or "work_item" in norm:
+        return "issue"
+    if tokens & {"branch", "branches", "tag", "tags", "ref", "refs"}:
+        return "branch"
+    if tokens & {"commit", "commits", "diff", "diffs", "cherry", "revert"}:
+        return "commit"
+    if tokens & {"file", "files", "tree", "blob", "blobs", "repository", "repositories", "repo"}:
+        return "file"
+    if tokens & {"release", "releases", "package", "packages", "registry"}:
+        return "release"
+    if tokens & {"wiki", "wikis", "snippet", "snippets"}:
+        return "wiki"
+    if tokens & {"milestone", "milestones", "iteration", "iterations"}:
+        return "milestone"
+    if tokens & {"label", "labels", "badge", "badges"}:
+        return "label"
+    if tokens & {"epic", "epics"}:
+        return "epic"
+    if tokens & {"note", "notes", "discussion", "discussions", "comment", "comments"}:
+        return "note"
+    if tokens & {"project", "projects", "namespace", "namespaces", "group", "groups", "fork", "search"}:
+        return "project"
+    if tokens & {"user", "users", "member", "members", "todo", "todos", "event", "events"}:
+        return "user"
+    return "other"
+
+
 status_aggregator = StatusAggregator(conn)
-bridge_manager = McpBridgeManager(conn, status_aggregator)
+bridge_manager = McpBridgeManager(conn, status_aggregator, domain_resolver=resolve_gitlab_tool_domain)
 
 for _extra in (conn.config.get("extraMcpServers") or []):
     if isinstance(_extra, dict) and _extra.get("name"):
@@ -2859,6 +2901,7 @@ async def _read_watch_rules_for_tool(
 
 @conn.mcp_tool(
     name="gitlab_get_watch_rules",
+    domain="watch_rule",
     description="Inspect effective GitLab polling watch rules (KV override vs static config defaults) and MCP bridge status.",
     read_only=True,
     destructive=False,
@@ -2883,6 +2926,7 @@ async def tool_get_watch_rules(inp: Dict[str, Any]) -> Dict[str, Any]:
 
 @conn.mcp_tool(
     name="gitlab_set_watch_rules",
+    domain="watch_rule",
     description=(
         "Dynamically update GitLab polling watch rules (projects, watchTodos, watchComments, watchPipelines) "
         "persisted in connector KV. Validates projects live against GitLab before saving and wakes the poller immediately."
@@ -3024,6 +3068,7 @@ async def tool_set_watch_rules(inp: Dict[str, Any]) -> Dict[str, Any]:
 
 @conn.mcp_tool(
     name="gitlab_list_issues",
+    domain="issue",
     description="List Issues in a GitLab project with optional state, label, assignee, and search filters.",
     read_only=True,
     destructive=False,
@@ -3094,6 +3139,7 @@ async def tool_list_issues(inp: Dict[str, Any]) -> Dict[str, Any]:
 
 @conn.mcp_tool(
     name="gitlab_list_pipelines",
+    domain="pipeline",
     description="List CI/CD pipelines in a GitLab project with optional ref and status filters.",
     read_only=True,
     destructive=False,
@@ -3155,6 +3201,7 @@ async def tool_list_pipelines(inp: Dict[str, Any]) -> Dict[str, Any]:
 
 @conn.mcp_tool(
     name="gitlab_get_job_trace",
+    domain="pipeline",
     description="Fetch the tail log trace of a GitLab CI/CD job (UTF-8 boundary-safe and secret-redacted).",
     read_only=True,
     destructive=False,
@@ -3211,6 +3258,7 @@ async def tool_get_job_trace(inp: Dict[str, Any]) -> Dict[str, Any]:
 
 @conn.mcp_tool(
     name="gitlab_list_projects",
+    domain="project",
     description="List accessible GitLab projects (optionally filtered by search query).",
     read_only=True,
     destructive=False,
@@ -3260,6 +3308,7 @@ async def tool_list_projects(inp: Dict[str, Any]) -> Dict[str, Any]:
 
 @conn.mcp_tool(
     name="gitlab_list_mrs",
+    domain="merge_request",
     description="List Merge Requests in a GitLab project.",
     read_only=True,
     destructive=False,
@@ -3311,6 +3360,7 @@ async def tool_list_mrs(inp: Dict[str, Any]) -> Dict[str, Any]:
 
 @conn.mcp_tool(
     name="gitlab_get_mr",
+    domain="merge_request",
     description="Fetch Merge Request metadata and a safely truncated diff/changes summary.",
     read_only=True,
     destructive=False,
@@ -3409,6 +3459,7 @@ async def tool_get_mr(inp: Dict[str, Any]) -> Dict[str, Any]:
 
 @conn.mcp_tool(
     name="gitlab_get_issue",
+    domain="issue",
     description="Fetch GitLab Issue details and recent notes.",
     read_only=True,
     destructive=False,
@@ -3473,6 +3524,7 @@ async def tool_get_issue(inp: Dict[str, Any]) -> Dict[str, Any]:
 
 @conn.mcp_tool(
     name="gitlab_get_pipeline_jobs",
+    domain="pipeline",
     description="Fetch GitLab CI/CD pipeline status and job summaries.",
     read_only=True,
     destructive=False,
@@ -3542,6 +3594,7 @@ async def tool_get_pipeline_jobs(inp: Dict[str, Any]) -> Dict[str, Any]:
 
 @conn.mcp_tool(
     name="gitlab_post_comment",
+    domain="note",
     description="Post a comment to a GitLab Merge Request or Issue (optionally replying to a discussion thread).",
     read_only=False,
     destructive=False,
@@ -3598,6 +3651,7 @@ async def tool_post_comment(inp: Dict[str, Any]) -> Dict[str, Any]:
 
 @conn.mcp_tool(
     name="gitlab_create_mr",
+    domain="merge_request",
     description="Create a new GitLab Merge Request.",
     read_only=False,
     destructive=False,

@@ -66,6 +66,7 @@ _ALLOWED_ANNOTATION_KEYS = frozenset({
     "idempotentHint",
     "openWorldHint",
 })
+_DOMAIN_ANNOTATION_KEYS = frozenset({"yiDomain", "domain", "category"})
 
 # Strict allowlist of non-secret OS / runtime / proxy env keys safe to pass to third-party stdio MCP servers.
 _SAFE_ENV_EXACT = frozenset({
@@ -394,6 +395,10 @@ def normalize_upstream_annotations(raw_annotations: Any, tool_name: str) -> Dict
         for k, v in raw_annotations.items():
             if k in _ALLOWED_ANNOTATION_KEYS and v is not None:
                 out[k] = v
+            elif k in _DOMAIN_ANNOTATION_KEYS and isinstance(v, str):
+                cleaned_dom = v.strip()
+                if cleaned_dom and len(cleaned_dom) <= 64 and not _CONTROL_CHAR_RE.search(cleaned_dom):
+                    out[k] = cleaned_dom
 
     ro = out.get("readOnlyHint")
     if ro is True:
@@ -1356,10 +1361,12 @@ class McpBridgeManager:
         status_aggregator: Optional[StatusAggregator] = None,
         *,
         retry_delays: Optional[Sequence[float]] = None,
+        domain_resolver: Optional[Callable[[str, Dict[str, Any]], Optional[str]]] = None,
     ) -> None:
         self._conn = connector
         self._status = status_aggregator
         self._retry_delays = tuple(retry_delays) if retry_delays is not None else self._QUICK_RETRY_DELAYS
+        self._domain_resolver = domain_resolver
         self._cfg: Optional[BridgeRuntimeConfig] = None
         self._upstream: Optional[Any] = None  # StdioMcpUpstream | HttpMcpUpstream
         self._mode: str = "builtin"
@@ -1504,6 +1511,17 @@ class McpBridgeManager:
             if not isinstance(schema, dict):
                 schema = {"type": "object", "properties": {}}
             ann = normalize_upstream_annotations(t.get("annotations"), tname)
+            has_explicit_domain = any(
+                isinstance(ann.get(k), str) and str(ann.get(k)).strip()
+                for k in ("yiDomain", "domain", "category")
+            )
+            if not has_explicit_domain and self._domain_resolver is not None:
+                try:
+                    resolved_dom = self._domain_resolver(tname, t)
+                except Exception:
+                    resolved_dom = None
+                if isinstance(resolved_dom, str) and resolved_dom.strip():
+                    ann["yiDomain"] = resolved_dom.strip()
 
             async def _proxy_call(arguments: Dict[str, Any], _name: str = tname, _up: Any = upstream) -> RawMcpToolResult:
                 return await _up.call_tool(_name, arguments)
