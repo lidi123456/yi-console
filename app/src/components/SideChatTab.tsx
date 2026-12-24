@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
+import { hasAgentAuth, resolveAgentActiveAuthLabel } from '../agentAuthMenu';
 import { resolveHostAgentCatalog } from '../agentCatalog';
 import { useBack } from '../back';
 import { deleteChatScrollState, deleteReviewPaneState } from '../chatScrollState';
@@ -15,7 +16,9 @@ import {
 import { resolveChatSyncState } from '../sessionStream';
 import { errorToast, hydrateSessionFromCache, loadOlder, loadSession, registerVisibleChildSession, retrySessionSync, skey, useSessionData, useStore } from '../store';
 import { rpc } from '../transport';
-import { resolveSessionBadge, sessionAgentId, sessionToolLabel, type QuestionAnswer, type SessionInfo } from '../types';
+import { agentCaps, isAiSession, resolveAgentDisplay, resolveSessionBadge, sessionAgentId, sessionToolLabel, type QuestionAnswer, type SessionInfo } from '../types';
+import { fmtCompactUsage, fmtUsage } from '../util';
+import { cancelAgentAuthMenu, openAgentAuthMenu } from './AgentAuthMenu';
 import { openAgentPicker } from './AgentPicker';
 import { AsyncAskCard, ChatView, openAsyncAsk, PermissionCard } from './ChatView';
 import { BgTasks } from './BgTasks';
@@ -27,6 +30,7 @@ import { PlanDock } from './PlanDock';
 import { deleteReviewMeta, getReviewMeta, ReviewSidePane } from './ReviewTab';
 import { StatusLine } from './StatusLine';
 import { MobileSubagentDrawer } from './SubagentTab';
+import { UsageDialog } from './UsageDialog';
 import { useSessionPrewarm } from './useSessionPrewarm';
 
 export * from '../sideChat';
@@ -38,7 +42,7 @@ const tap = getT('agentPicker');
 /** Permanently delete a side chat (or review side chat) and clear any client-side review tracking attached to it */
 export async function deleteSideChatSession(
   hostId: string,
-  parentSessionId: string,
+  parentSessionId: string | undefined,
   info: SessionInfo,
 ): Promise<boolean> {
   try {
@@ -52,30 +56,58 @@ export async function deleteSideChatSession(
   deleteReviewPaneState(sk);
   if (info.review || getReviewMeta(info.id)) {
     deleteReviewMeta(info.id);
-    if (getActiveReviewId(hostId, parentSessionId) === info.id) {
+    if (parentSessionId && getActiveReviewId(hostId, parentSessionId) === info.id) {
       setActiveReviewId(hostId, parentSessionId, null);
     }
   }
   return true;
 }
 
+export interface SideChatMenuEntry {
+  hostId: string;
+  info: SessionInfo;
+  hostLabel?: string;
+}
+
 export interface SideChatsMenuProps {
   hostId: string;
-  parent: SessionInfo;
+  /** Present in SessionView; omitted for standalone side-chat hosts (e.g. Notes). */
+  parent?: SessionInfo;
   sideChats: SessionInfo[];
+  /** Optional multi-host entries (used by Notes when copilot side chats span multiple hosts). */
+  entries?: SideChatMenuEntry[];
+  /** Currently active side-chat key (`skey(hostId, id)` or `id`) to highlight in the list. */
+  activeSideKey?: string;
+  /** Default agent ID when creating a new side chat without `parent`. */
+  defaultAgentId?: string;
+  /** Restrict "Other Agents" picker to MCP-capable AI agents (e.g. Notes `yi_notes` MCP). */
+  requireMcp?: boolean;
+  /** Optional footer note displayed inside the secondary AgentPicker. */
+  agentPickerFooterNote?: string;
+  /** Render per-row Agent ToolBadge instead of generic sideChat icon. */
+  showToolBadges?: boolean;
+  /** Optional custom delete callback; defaults to `deleteSideChatSession`. */
+  onDeleteSideChat?: (entry: SideChatMenuEntry) => Promise<boolean>;
   connected: boolean;
-  anchor: { right: number; bottom: number };
+  anchor: { right?: number; left?: number; bottom: number };
   triggerEl?: HTMLElement | null;
   onClose: () => void;
-  onOpenSideChat: (sc: SessionInfo) => void;
+  onOpenSideChat: (sc: SessionInfo, hostId: string) => void;
   onCreateSideChat: (agent?: string) => void;
 }
 
-/** Reactive dropdown menu for topbar "Side · N": supports opening, creating, and inline quick-deleting side chats */
+/** Reactive dropdown menu for side chats: supports switching, creating, and inline quick-deleting */
 export function SideChatsMenu({
   hostId,
   parent,
   sideChats,
+  entries,
+  activeSideKey,
+  defaultAgentId,
+  requireMcp = false,
+  agentPickerFooterNote,
+  showToolBadges = false,
+  onDeleteSideChat,
   connected,
   anchor,
   triggerEl,
@@ -84,64 +116,76 @@ export function SideChatsMenu({
   onCreateSideChat,
 }: SideChatsMenuProps) {
   useLang();
+  const hosts = useStore((s) => s.hosts);
   const menuRef = useRef<HTMLDivElement>(null);
   const handedOffRef = useRef(false);
   const prevFocusRef = useRef<HTMLElement | null>(null);
-  const [confirmId, setConfirmId] = useState<string | null>(null);
-  const [deletingIds, setDeletingIds] = useState<string[]>([]);
+  const [confirmKey, setConfirmKey] = useState<string | null>(null);
+  const [deletingKeys, setDeletingKeys] = useState<string[]>([]);
   const [pos, setPos] = useState(() => ({
-    left: Math.max(4, anchor.right - 340),
+    left: anchor.left !== undefined ? Math.max(4, anchor.left) : Math.max(4, (anchor.right ?? 344) - 340),
     top: anchor.bottom,
   }));
 
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
-  const confirmIdRef = useRef(confirmId);
-  confirmIdRef.current = confirmId;
+  const confirmKeyRef = useRef(confirmKey);
+  confirmKeyRef.current = confirmKey;
+
+  const resolvedEntries = useMemo<SideChatMenuEntry[]>(
+    () => entries ?? sideChats.map((info) => ({ hostId, info })),
+    [entries, hostId, sideChats],
+  );
 
   // Freeze row order while open: the store re-sorts sessions by updatedAt on every status
   // change, which would otherwise slide a different delete button under the pointer
   const orderRef = useRef<string[]>([]);
   const ordered = useMemo(() => {
-    const byId = new Map(sideChats.map((s) => [s.id, s]));
-    const ids = orderRef.current.filter((id) => byId.has(id));
-    for (const s of sideChats) if (!ids.includes(s.id)) ids.push(s.id);
-    orderRef.current = ids;
-    return ids.map((id) => byId.get(id)!);
-  }, [sideChats]);
+    const byKey = new Map(resolvedEntries.map((e) => [skey(e.hostId, e.info.id), e]));
+    const keys = orderRef.current.filter((k) => byKey.has(k));
+    for (const e of resolvedEntries) {
+      const k = skey(e.hostId, e.info.id);
+      if (!keys.includes(k)) keys.push(k);
+    }
+    orderRef.current = keys;
+    return keys.map((k) => ({ key: k, entry: byKey.get(k)! }));
+  }, [resolvedEntries]);
 
-  // Keep the right edge aligned with the trigger button while clamping inside the viewport
+  // Keep the menu aligned with the trigger edge while clamping inside the viewport
   useLayoutEffect(() => {
     const el = menuRef.current;
     if (!el) return;
     const r = el.getBoundingClientRect();
+    const rawLeft = anchor.left !== undefined ? anchor.left : (anchor.right ?? r.width + 4) - r.width;
     setPos({
-      left: Math.max(4, Math.min(anchor.right - r.width, window.innerWidth - r.width - 4)),
+      left: Math.max(4, Math.min(rawLeft, window.innerWidth - r.width - 4)),
       top: Math.max(4, Math.min(anchor.bottom, window.innerHeight - r.height - 4)),
     });
-  }, [anchor.right, anchor.bottom, sideChats.length, confirmId]);
+  }, [anchor.left, anchor.right, anchor.bottom, resolvedEntries.length, confirmKey]);
 
   useEffect(() => {
-    if (sideChats.length === 0) onCloseRef.current();
-  }, [sideChats.length]);
+    if (resolvedEntries.length === 0) onCloseRef.current();
+  }, [resolvedEntries.length]);
 
   useEffect(() => {
-    if (confirmId && !sideChats.some((s) => s.id === confirmId)) setConfirmId(null);
-  }, [sideChats, confirmId]);
+    if (confirmKey && !resolvedEntries.some((e) => skey(e.hostId, e.info.id) === confirmKey)) {
+      setConfirmKey(null);
+    }
+  }, [resolvedEntries, confirmKey]);
 
   // Auto-dismiss pending inline confirmation after inactivity
   useEffect(() => {
-    if (!confirmId) return;
-    const id = confirmId;
+    if (!confirmKey) return;
+    const k = confirmKey;
     const timer = window.setTimeout(() => {
-      setConfirmId((cur) => (cur === id ? null : cur));
+      setConfirmKey((cur) => (cur === k ? null : cur));
     }, 3500);
     return () => window.clearTimeout(timer);
-  }, [confirmId]);
+  }, [confirmKey]);
 
   // LIFO back-button order: cancel inline confirm first, then close the menu
   useBack(true, onClose);
-  useBack(confirmId !== null, () => setConfirmId(null));
+  useBack(confirmKey !== null, () => setConfirmKey(null));
 
   // Keyboard access: focus the menu on open, restore the trigger on close (unless handed off to AgentPicker)
   useEffect(() => {
@@ -163,16 +207,16 @@ export function SideChatsMenu({
   const prevConfirmRef = useRef<string | null>(null);
   useEffect(() => {
     const prev = prevConfirmRef.current;
-    prevConfirmRef.current = confirmId;
-    if (confirmId) {
+    prevConfirmRef.current = confirmKey;
+    if (confirmKey) {
       menuRef.current?.querySelector<HTMLElement>('.scm-row.confirming .scm-cancel-btn')?.focus();
     } else if (prev && (!document.activeElement || document.activeElement === document.body)) {
       const rowDel = menuRef.current?.querySelector<HTMLElement>(
-        `.scm-row[data-sid="${CSS.escape(prev)}"] .scm-del:not(:disabled)`,
+        `.scm-row[data-skey="${CSS.escape(prev)}"] .scm-del:not(:disabled)`,
       );
       (rowDel ?? menuRef.current?.querySelector<HTMLElement>('button:not(:disabled)'))?.focus();
     }
-  }, [confirmId]);
+  }, [confirmKey]);
 
   const onMenuKeyDown = (e: React.KeyboardEvent) => {
     if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
@@ -183,12 +227,12 @@ export function SideChatsMenu({
     btns[e.key === 'ArrowDown' ? (i + 1) % btns.length : (i - 1 + btns.length) % btns.length]?.focus();
   };
 
-  // A quick delete disables/removes the focused trash button without touching confirmId:
+  // A quick delete disables/removes the focused trash button without touching confirmKey:
   // recover focus so arrow-key navigation keeps working across consecutive deletes
   useEffect(() => {
     if (document.activeElement && document.activeElement !== document.body) return;
     menuRef.current?.querySelector<HTMLElement>('button:not(:disabled)')?.focus();
-  }, [deletingIds, sideChats]);
+  }, [deletingKeys, resolvedEntries]);
 
   useEffect(() => {
     const close = () => onCloseRef.current();
@@ -201,7 +245,7 @@ export function SideChatsMenu({
       if (e.key !== 'Escape') return;
       e.preventDefault();
       e.stopImmediatePropagation();
-      if (confirmIdRef.current) setConfirmId(null);
+      if (confirmKeyRef.current) setConfirmKey(null);
       else close();
     };
     window.addEventListener('blur', close);
@@ -216,44 +260,66 @@ export function SideChatsMenu({
     };
   }, []);
 
-  const performDelete = async (sc: SessionInfo, onlyIfUnused = false) => {
-    if (!connected || deletingIds.includes(sc.id)) return;
-    setDeletingIds((prev) => (prev.includes(sc.id) ? prev : [...prev, sc.id]));
-    setConfirmId((cur) => (cur === sc.id ? null : cur));
+  const isEntryConnected = (entryHostId: string) =>
+    entries ? hosts.some((h) => h.config.id === entryHostId && h.status.status === 'connected') : connected;
+
+  const performDelete = async (entry: SideChatMenuEntry, onlyIfUnused = false) => {
+    const k = skey(entry.hostId, entry.info.id);
+    if (!isEntryConnected(entry.hostId) || deletingKeys.includes(k)) return;
+    setDeletingKeys((prev) => (prev.includes(k) ? prev : [...prev, k]));
+    setConfirmKey((cur) => (cur === k ? null : cur));
     try {
       if (onlyIfUnused) {
         // The client snapshot can lag a just-sent message: the server's full index has the final say
-        const used = await rpc<{ items?: unknown[] }>(hostId, 'session.userMessages', { sessionId: sc.id })
+        const used = await rpc<{ items?: unknown[] }>(entry.hostId, 'session.userMessages', {
+          sessionId: entry.info.id,
+        })
           .then((r) => (r.items ?? []).length > 0)
           .catch(() => false);
         if (used) return;
       }
-      await deleteSideChatSession(hostId, parent.id, sc);
+      if (onDeleteSideChat) {
+        await onDeleteSideChat(entry);
+      } else {
+        await deleteSideChatSession(entry.hostId, parent?.id, entry.info);
+      }
     } finally {
-      setDeletingIds((prev) => prev.filter((id) => id !== sc.id));
+      setDeletingKeys((prev) => prev.filter((id) => id !== k));
     }
   };
 
-  const onTrashClick = (sc: SessionInfo) => {
-    if (!connected || deletingIds.includes(sc.id)) return;
-    const isReview = !!(sc.review || getReviewMeta(sc.id));
-    if (!sideChatNeedsDeleteConfirm(hostId, sc, isReview)) {
-      void performDelete(sc, true);
+  const onTrashClick = (entry: SideChatMenuEntry) => {
+    const k = skey(entry.hostId, entry.info.id);
+    if (!isEntryConnected(entry.hostId) || deletingKeys.includes(k)) return;
+    const isReview = !!(entry.info.review || getReviewMeta(entry.info.id));
+    if (!sideChatNeedsDeleteConfirm(entry.hostId, entry.info, isReview)) {
+      void performDelete(entry, true);
     } else {
-      setConfirmId(sc.id);
+      setConfirmKey(k);
     }
   };
 
-  const parentAgent = sessionAgentId(parent);
-  const hostHello = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status.hello);
+  const primaryAgentId = parent ? sessionAgentId(parent) : (defaultAgentId || null);
+  const hostHello = hosts.find((h) => h.config.id === hostId)?.status.hello;
   const hostAcpAgents = hostHello?.acpAgents;
   const hostAgentsList = hostHello?.agents;
+  const primaryAgentLabel = parent
+    ? sessionToolLabel(parent, hostAcpAgents, hostAgentsList)
+    : primaryAgentId
+      ? resolveAgentDisplay(primaryAgentId, hostAgentsList, hostAcpAgents).label
+      : '';
   const otherAgents = useMemo(
     () =>
       resolveHostAgentCatalog(hostHello).filter(
-        (a) => a.category === 'ai' && a.enabled && a.available && a.capabilities.structured && a.id !== parentAgent,
+        (a) =>
+          a.category === 'ai' &&
+          a.enabled &&
+          a.available &&
+          a.capabilities.structured &&
+          (!requireMcp || a.capabilities.mcp) &&
+          a.id !== primaryAgentId,
       ),
-    [hostHello, parentAgent],
+    [hostHello, primaryAgentId, requireMcp],
   );
 
   return createPortal(
@@ -273,20 +339,27 @@ export function SideChatsMenu({
         onMouseDown={(e) => e.stopPropagation()}
         onKeyDown={onMenuKeyDown}
       >
-        {ordered.map((sc) => {
+        {ordered.map(({ key: rowKey, entry }) => {
+          const sc = entry.info;
+          const entryHello = hosts.find((h) => h.config.id === entry.hostId)?.status.hello;
           const label = sideChatTitle(sc);
-          const hint = sideChatMenuHint(sc, label, hostAcpAgents, hostAgentsList);
+          const baseHint = sideChatMenuHint(sc, label, entryHello?.acpAgents, entryHello?.agents);
+          const hint = [entry.hostLabel, baseHint].filter(Boolean).join(' · ');
           const isReview = !!(sc.review || getReviewMeta(sc.id));
           const busy = isSideChatBusy(sc);
           const attn = sc.pendingPermissions > 0 || sc.status === 'waiting-permission';
           const running = sc.status === 'running' || sc.status === 'starting';
-          const confirming = confirmId === sc.id;
-          const deleting = deletingIds.includes(sc.id);
+          const confirming = confirmKey === rowKey;
+          const deleting = deletingKeys.includes(rowKey);
+          const isActive = !!activeSideKey && (activeSideKey === rowKey || activeSideKey === sc.id);
+          const rowConnected = isEntryConnected(entry.hostId);
+          const badge = showToolBadges ? resolveSessionBadge(sc, entryHello?.agents, entryHello?.acpAgents) : null;
           return (
             <div
-              key={sc.id}
+              key={rowKey}
               data-sid={sc.id}
-              className={`scm-row ${confirming ? 'confirming' : ''} ${deleting ? 'deleting' : ''}`}
+              data-skey={rowKey}
+              className={`scm-row ${isActive ? 'active' : ''} ${confirming ? 'confirming' : ''} ${deleting ? 'deleting' : ''}`}
             >
               <button
                 type="button"
@@ -297,15 +370,19 @@ export function SideChatsMenu({
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => {
                   if (confirming) {
-                    setConfirmId(null);
+                    setConfirmKey(null);
                     return;
                   }
                   onClose();
-                  onOpenSideChat(sc);
+                  onOpenSideChat(sc, entry.hostId);
                 }}
               >
                 <span className="ctx-icon">
-                  <Icon name={isReview ? 'review' : 'sideChat'} size={14} />
+                  {badge && !isReview ? (
+                    <ToolBadge tool={badge.tool} size={14} label={badge.label} color={badge.color} />
+                  ) : (
+                    <Icon name={isReview ? 'review' : 'sideChat'} size={14} />
+                  )}
                 </span>
                 <span className="grow">{label}</span>
                 {!confirming && hint && (
@@ -322,9 +399,9 @@ export function SideChatsMenu({
                   <button
                     type="button"
                     className="scm-confirm-btn"
-                    disabled={!connected || deleting}
+                    disabled={!rowConnected || deleting}
                     onMouseDown={(e) => e.preventDefault()}
-                    onClick={() => void performDelete(sc)}
+                    onClick={() => void performDelete(entry)}
                   >
                     {busy ? tsv('stopAndDeleteSideChat') : tsv('confirmDeleteSideChat')}
                   </button>
@@ -334,7 +411,7 @@ export function SideChatsMenu({
                     title={tsv('cancelDeleteSideChat')}
                     aria-label={tsv('cancelDeleteSideChat')}
                     onMouseDown={(e) => e.preventDefault()}
-                    onClick={() => setConfirmId(null)}
+                    onClick={() => setConfirmKey(null)}
                   >
                     <Icon name="x" size={11} />
                   </button>
@@ -345,11 +422,11 @@ export function SideChatsMenu({
                   <button
                     type="button"
                     className="scm-del"
-                    disabled={!connected || deleting}
+                    disabled={!rowConnected || deleting}
                     title={deleting ? tsv('deletingSideChat') : tsv('deleteSideChat')}
                     aria-label={tsv('deleteSideChat')}
                     onMouseDown={(e) => e.preventDefault()}
-                    onClick={() => onTrashClick(sc)}
+                    onClick={() => onTrashClick(entry)}
                   >
                     <Icon name="trash" size={13} />
                   </button>
@@ -362,7 +439,7 @@ export function SideChatsMenu({
         <button
           type="button"
           role="menuitem"
-          disabled={!connected}
+          disabled={!connected || (!primaryAgentId && !parent)}
           onMouseDown={(e) => e.preventDefault()}
           onClick={() => {
             onClose();
@@ -373,7 +450,7 @@ export function SideChatsMenu({
             <Icon name="plus" size={14} />
           </span>
           <span className="grow">{tsv('newSideChat')}</span>
-          <span className="ctx-hint">{sessionToolLabel(parent, hostAcpAgents, hostAgentsList)}</span>
+          {primaryAgentLabel && <span className="ctx-hint">{primaryAgentLabel}</span>}
         </button>
         {otherAgents.length === 1 && (
           <button
@@ -413,13 +490,15 @@ export function SideChatsMenu({
                 (prevFocusRef.current?.isConnected && prevFocusRef.current !== document.body
                   ? prevFocusRef.current
                   : null);
+              const alignRight = anchor.left === undefined;
               onClose();
               openAgentPicker({
                 items: otherAgents,
-                align: 'right',
+                align: alignRight ? 'right' : 'left',
+                ...(agentPickerFooterNote ? { footerNote: agentPickerFooterNote } : {}),
                 ...(validTrigger
                   ? { anchorEl: validTrigger }
-                  : { point: { clientX: anchor.right, clientY: anchor.bottom } }),
+                  : { point: { clientX: alignRight ? (anchor.right ?? 0) : (anchor.left ?? 0), clientY: anchor.bottom } }),
                 returnFocusEl: validReturn,
                 onSelect: (id) => onCreateSideChat(id),
               });
@@ -521,6 +600,28 @@ function RegularSideChatPane({
   const infoToolLabel = info ? sessionToolLabel(info, acpAgents, hostHello?.agents) : '';
   const connected = hostState === 'connected';
   const prewarm = useSessionPrewarm(hostId, info, connected);
+  const [usageOpen, setUsageOpen] = useState(false);
+  const infoCaps = useMemo(() => agentCaps(info ?? null, hostHello?.agents), [info, hostHello?.agents]);
+  const canSwitchAuth = !!info && hasAgentAuth(infoCaps);
+  const authCtxRef = useRef({ mounted: true, hostId, sessionId: sideSessionId, visible });
+  authCtxRef.current = { mounted: true, hostId, sessionId: sideSessionId, visible };
+  useEffect(
+    () => () => {
+      authCtxRef.current.mounted = false;
+      cancelAgentAuthMenu();
+    },
+    [],
+  );
+  useEffect(() => {
+    cancelAgentAuthMenu();
+    setUsageOpen(false);
+  }, [hostId, sideSessionId]);
+  useEffect(() => {
+    if (!visible) {
+      cancelAgentAuthMenu();
+      setUsageOpen(false);
+    }
+  }, [visible]);
   const prevLoadCtxRef = useRef('');
 
   useEffect(() => {
@@ -650,9 +751,65 @@ function RegularSideChatPane({
           >
             {displayTitle}
           </button>
-          <span className="wp-side-sub muted hide-mobile">· {tx('sideChatHiddenBadge')}</span>
         </div>
         <div className="wp-side-head-acts">
+          {canSwitchAuth && (
+            <button
+              type="button"
+              className="wp-side-meta-btn"
+              disabled={!connected}
+              title={tsv('switchAccountTitle')}
+              onClick={(e) => {
+                const r = e.currentTarget.getBoundingClientRect();
+                const agentId = sessionAgentId(info) ?? info.tool;
+                const snapHost = hostId;
+                const snapSid = info.id;
+                void openAgentAuthMenu({
+                  hostId: snapHost,
+                  agentId,
+                  legacyTool: info.tool,
+                  caps: infoCaps,
+                  anchor: { clientX: r.left, clientY: r.bottom + 4 },
+                  session: info,
+                  isValid: () =>
+                    authCtxRef.current.mounted &&
+                    authCtxRef.current.visible &&
+                    authCtxRef.current.hostId === snapHost &&
+                    authCtxRef.current.sessionId === snapSid,
+                  manageLabel: tsv('manageAccounts'),
+                });
+              }}
+            >
+              <Icon name="key" size={11} />
+              <span className="truncate hide-mobile">
+                {resolveAgentActiveAuthLabel({
+                  caps: infoCaps,
+                  agents: hostHello?.agents,
+                  tools: hostHello?.tools,
+                  agentId: sessionAgentId(info) ?? info.tool,
+                  legacyTool: info.tool,
+                  sessionAccountLabel: info.accountLabel,
+                  defaultLabel: tsv('defaultAccount'),
+                })}
+              </span>
+            </button>
+          )}
+          {isAiSession(info) && (() => {
+            const fullUsage = fmtUsage(info.usage);
+            const shortUsage = fmtCompactUsage(info.usage);
+            return (
+              <button
+                type="button"
+                className="wp-side-meta-btn wp-side-usage-btn"
+                title={fullUsage ? `${tsv('viewSessionUsageAndAccount')} · ${fullUsage}` : tsv('viewSessionUsageAndAccount')}
+                aria-label={tsv('usage')}
+                onClick={() => setUsageOpen(true)}
+              >
+                <Icon name="chart" size={12} />
+                {shortUsage && <span className="hide-mobile">{shortUsage}</span>}
+              </button>
+            );
+          })()}
           <button
             type="button"
             className="icon-btn"
@@ -732,9 +889,16 @@ function RegularSideChatPane({
           placeholder={tx('sideChatPlaceholder')}
           compact
         />
-        <StatusLine hostId={hostId} info={info} events={data.events} compact />
+        <StatusLine
+          hostId={hostId}
+          info={info}
+          events={data.events}
+          compact
+          onClick={isAiSession(info) ? () => setUsageOpen(true) : undefined}
+        />
       </div>
       {visible && <MobileSubagentDrawer hostId={hostId} info={info} />}
+      {visible && usageOpen && <UsageDialog hostId={hostId} info={info} onClose={() => setUsageOpen(false)} />}
     </div>
   );
 }

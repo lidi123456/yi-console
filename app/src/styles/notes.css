@@ -3773,50 +3773,168 @@ textarea.ne-title-input[readonly] {
   gap: 2px;
 }
 
-.nai-subbar {
-  padding: 7px 12px;
+.nai-row-primary {
+  height: 38px;
+  padding: 0 8px 0 10px;
   border-bottom: 1px solid var(--hairline);
+  background: var(--bg);
   display: flex;
   align-items: center;
   gap: 6px;
-  flex-wrap: wrap;
   flex: none;
 }
 
-.nai-chip {
-  height: 23px;
-  max-width: 148px;
+.nai-picker-btn {
+  height: 26px;
+  max-width: min(244px, 68%);
   padding: 0 8px;
-  border-radius: 99px;
+  border-radius: 7px;
   border: 1px solid var(--hairline-strong);
-  background: var(--bg);
+  background: var(--bg-2);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 0 1 auto;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.nai-picker-btn:hover,
+.nai-picker-btn.open {
+  background: var(--surface);
+  border-color: var(--border-2);
+}
+
+.nai-count-pill {
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  padding: 0 5px;
+  line-height: 16px;
+  border-radius: 99px;
+  background: var(--note-accent-soft);
+  color: var(--note-link);
+  flex: none;
+}
+
+.nai-primary-acts {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.nai-usage-btn {
+  height: 24px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 11.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex: none;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.nai-usage-btn:hover {
+  background: var(--surface);
+  color: var(--text);
+}
+
+.nai-usage-val {
+  font-variant-numeric: tabular-nums;
+}
+
+.nai-row-meta {
+  min-height: 30px;
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--hairline);
+  background: var(--bg-2);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.nai-meta-btn {
+  height: 22px;
+  max-width: 136px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
   color: var(--text-2);
   font-size: 11.5px;
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  min-width: 0;
   cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
 }
 
-.nai-chip:hover:not(:disabled) {
-  background: var(--surface);
+.nai-meta-btn.is-account {
+  background: var(--bg);
+  border-color: var(--hairline-strong);
+}
+
+.nai-meta-btn:hover:not(:disabled) {
+  background: var(--bg);
+  border-color: var(--hairline-strong);
   color: var(--text);
 }
 
-.nai-chip:disabled {
-  opacity: 0.7;
+.nai-meta-btn:disabled {
+  opacity: 0.55;
   cursor: default;
 }
 
-.nai-chip.accent {
+.nai-policy-btn {
+  margin-left: auto;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 99px;
+  border: 1px solid var(--hairline-strong);
+  background: var(--bg);
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  flex: none;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.nai-policy-btn.accent {
   border-color: var(--note-link-line);
   background: var(--note-accent-soft);
   color: var(--note-link);
 }
 
-.nai-chip.direct {
+.nai-policy-btn.direct {
   border-color: var(--note-diff-add-line);
+  background: var(--ok-bg);
   color: var(--note-diff-add);
+}
+
+.nai-empty-quick-hint {
+  font-size: 11px;
+  color: var(--text-3);
+  margin-bottom: 6px;
 }
 
 .nai-body {
@@ -3962,52 +4080,6 @@ textarea.ne-title-input[readonly] {
 .nai-qpill:disabled {
   opacity: 0.45;
   cursor: not-allowed;
-}
-
-.nai-draft-box.composer {
-  margin: 0;
-  border: 1px solid var(--hairline-strong);
-  border-radius: 12px;
-  background: var(--bg);
-  padding: 8px 10px 6px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.nai-draft-box textarea {
-  border: 0;
-  box-shadow: none;
-  background: transparent;
-  color: var(--text);
-  font-family: var(--font-chat);
-  font-size: 13px;
-  line-height: 1.5;
-  padding: 0;
-  min-height: 44px;
-  resize: none;
-  outline: none;
-}
-
-.nai-draft-box textarea:focus {
-  border: 0;
-  box-shadow: none;
-}
-
-.nai-draft-tools {
-  padding: 2px 0 0;
-  gap: 4px;
-}
-
-.nai-draft-tools .perm-btn,
-.nai-draft-tools .model-btn {
-  height: 26px;
-  font-size: 12px;
-}
-
-.nai-draft-tools .send-btn {
-  width: 28px;
-  height: 28px;
 }
 
 .nai-live-composer .composer {
@@ -6253,6 +6325,14 @@ mark.nw-hl,
   background: var(--note-link);
 }
 
+.nrd-tab.is-attn::after {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--warn);
+}
+
 .nrd-cnt {
   font-size: 10.5px;
   font-variant-numeric: tabular-nums;
@@ -6279,17 +6359,6 @@ mark.nw-hl,
   flex: 1;
   border-left: 0;
   background: transparent;
-}
-
-.nai-sub-acts {
-  margin-left: auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-}
-
-.nai-account-chip {
-  max-width: 128px;
 }
 
 /* Unlinked Mentions Card inside Links Tab */

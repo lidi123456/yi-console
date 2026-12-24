@@ -56,7 +56,7 @@ export function buildCopilotSystemPrompt(detail: NoteDetail, policy: NoteCopilot
       '- Call `notes_call(action="get", args={ vaultId, path })` first if you need exact cell indices, cell IDs, or full cell sources.',
       '- To inspect embedded chart or raster image outputs visually, call `notes_call(action="get_cell_image", args={ vaultId, path, cellIndex, outputIndex })`.',
       '- Preserve untouched cells and existing execution outputs unless the user asks to modify or clear them.',
-      '- You also have read access to the selected project workspace if the user asks to verify code against the repository.',
+      '- Your working directory is the Notes vault (when running on the vault host). NEVER use native file-editing tools or shell commands to modify, create, or delete notebook or note files directly on disk—always go through `yi_notes` (`notes_call`) so Diff review, version history, and 1-click Undo stay intact.',
       '- Keep replies concise and summarize which cells you added, edited, or fixed.',
     ].join('\n');
   }
@@ -72,7 +72,7 @@ export function buildCopilotSystemPrompt(detail: NoteDetail, policy: NoteCopilot
       '- Call `notes_call(action="get", args={ vaultId, path })` first if you need exact current HTML lines before patching.',
       '- The artifact renders in a strict `sandbox="allow-scripts"` iframe that is offline by default: keep styles, scripts, and SVG charts self-contained inline without requiring external CDN links unless the user explicitly asks for one.',
       '- Keep responsive layout clean in both full-width Notes view and narrow side-panel preview, and preserve `<meta name="yi-artifact">` tags.',
-      '- You also have read access to the selected project workspace if the user asks to pull real data or styles from the repository.',
+      '- Your working directory is the Notes vault (when running on the vault host). NEVER use native file-editing tools or shell commands to modify, create, or delete HTML artifact or note files directly on disk—always go through `yi_notes` (`notes_call`) so Diff review, version history, and 1-click Undo stay intact.',
       '- Keep replies concise and summarize the visual or interactive changes you made.',
     ].join('\n');
   }
@@ -85,7 +85,7 @@ export function buildCopilotSystemPrompt(detail: NoteDetail, policy: NoteCopilot
     '- Always use `yi_notes` (`notes_call`) to inspect or modify notes. Prefer `patch_text` with surgical `{ oldText, newText }` edits rather than rewriting the whole file.',
     '- Call `notes_call(action="get", args={ vaultId, path })` first if you need exact current text or line numbers before patching.',
     '- For embedded `.excalidraw.png` whiteboards, use `get_board` to read nodes/arrows and `patch_board` (prefer incremental `ops` over `replaceMermaid`) to edit them while preserving manual layout; use `create_board` to generate a new editable whiteboard.',
-    '- You also have read access to the selected project workspace if the user asks to verify documentation against real code.',
+    '- Your working directory is the Notes vault (when running on the vault host). NEVER use native file-editing tools or shell commands to modify, create, or delete note or whiteboard files directly on disk—always go through `yi_notes` (`notes_call`) so Diff review, version history, and 1-click Undo stay intact.',
     '- Keep replies concise and summarize exactly what you changed in the note.',
   ].join('\n');
 }

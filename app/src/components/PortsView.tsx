@@ -7,7 +7,7 @@ import { isAppDark } from '../theme';
 import { hubCall, isTauri, onHubEvent, rpc } from '../transport';
 import { writeClipboard } from '../clipboard';
 import { Icon } from './Icon';
-import { errText } from './StatsView';
+import { quotaErrText as errText } from './QuotaBody';
 
 const t = getT('portsView');
 

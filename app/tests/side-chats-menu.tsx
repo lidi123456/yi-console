@@ -131,6 +131,10 @@ function resetFixtureState() {
 }
 
 class FixtureSocket {
+  static CONNECTING = 0;
+  static OPEN = 1;
+  static CLOSING = 2;
+  static CLOSED = 3;
   readyState = 0;
   onopen?: () => void;
   onmessage?: (event: { data: string }) => void;

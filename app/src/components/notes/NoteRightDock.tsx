@@ -80,6 +80,12 @@ export function NoteRightDock({
   const isDraft = isDraftNotePath(detail.meta.path);
   const unlinkedMentions = detail.unlinkedMentions ?? [];
   const visibleSessions = detail.meta.sessions.filter((s) => s.role !== 'copilot');
+  const copilotSessions = detail.meta.sessions
+    .filter((s) => s.role === 'copilot')
+    .map((l) => resolveSession(l).session)
+    .filter((s): s is SessionInfo => !!s);
+  const copilotRunning = copilotSessions.some((s) => s.status === 'running' || s.status === 'starting');
+  const copilotAttn = copilotSessions.some((s) => s.pendingPermissions > 0 || s.status === 'waiting-permission');
   const linkTotal = visibleSessions.length + detail.backlinks.length;
 
   return (
@@ -89,11 +95,12 @@ export function NoteRightDock({
           type="button"
           role="tab"
           aria-selected={activeTab === 'ai'}
-          className={`nrd-tab ${activeTab === 'ai' ? 'active' : ''}`}
+          className={`nrd-tab ${activeTab === 'ai' ? 'active' : ''}${copilotAttn ? ' is-attn' : copilotRunning ? ' is-running' : ''}`}
           onClick={() => onChangeTab('ai')}
         >
           <Icon name="sideChat" size={13} />
           <span>{t('dockAi')}</span>
+          {copilotSessions.length > 0 && <span className="nrd-cnt">{copilotSessions.length}</span>}
         </button>
         <button
           type="button"

@@ -1,9 +1,11 @@
-// Notes AI Side-Chat Pane (Desktop right panel + Mobile bottom sheet).
-// Runs a real standalone Yi Console AI session (`sideChat: true`, hidden from main sidebar)
-// with `yi_notes` Client MCP mounted, codebase-aware host/cwd selection, selection context pills,
-// and live toggle between Confirm-Diff review mode (default) and Direct-Write + 1-click Undo mode.
+// Notes AI Side-Chat Pane (Desktop right dock + Mobile bottom sheet).
+// Supports multiple standalone Yi Console AI side-chat sessions (`sideChat: true`, hidden from
+// the main sidebar) linked to the active note (`role: 'copilot'`), aligned with SessionView's
+// SideChatsMenu + instant-create flow, with in-place account switching, UsageDialog quota view,
+// automatic Notes vault workspace mounting, selection context pills, and per-session Confirm/Direct policy.
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { hasAgentAuth, resolveAgentActiveAuthLabel } from '../../agentAuthMenu';
 import { getAgentMru, queryAgentCatalog, recordAgentUse, resolveHostAgentCatalog } from '../../agentCatalog';
 import { useBack } from '../../back';
 import { mapHost, unmapHost } from '../../bots';
@@ -18,17 +20,17 @@ import {
   type NoteDetail,
   type PendingWrite,
 } from '../../notes';
-import { permModes } from '../../perm';
-import { defaultSidePerm, deriveSideTitle } from '../../sideChat';
+import { inheritPermMode } from '../../perm';
+import { resolveChatSyncState } from '../../sessionStream';
+import { defaultSidePerm, isSideChatBusy, sideChatHasMessages, sideChatTitle } from '../../sideChat';
 import {
   agentCapsOf,
   errorToast,
   hostAgents,
-  loadOlder,
   hydrateSessionFromCache,
+  loadOlder,
   loadSession,
   onAccountsUpdated,
-  onModelsUpdated,
   openNewSession,
   registerVisibleChildSession,
   retrySessionSync,
@@ -40,39 +42,37 @@ import {
 import { rpc } from '../../transport';
 import {
   agentCaps,
-  isHostSession,
+  isAiSession,
   resolveAgentDisplay,
   resolveSessionBadge,
   sessionAgentId,
+  sessionToolLabel,
   splitAgentId,
   type AgentId,
-  type ModelConfigOption,
-  type ModelOption,
   type QuestionAnswer,
   type SessionInfo,
   type ToolAccountsSummary,
 } from '../../types';
-import { lsGet, lsSet } from '../../util';
-import { extractDroppedEntries, hasExternalFiles, resolveDroppedLocalPaths, supportsLocalDropPaths } from '../../dropFiles';
-import { computeCaretInsertion } from '../../composerFocus';
-import { useComposerFocusGuard, useImeInsertQueue } from '../useComposerFocusGuard';
-import { useSessionPrewarm } from '../useSessionPrewarm';
-import { hasAgentAuth, resolveAgentActiveAuthLabel } from '../../agentAuthMenu';
+import { fmtCompactUsage, fmtUsage, lsGet, lsSet } from '../../util';
 import { cancelAgentAuthMenu, openAgentAuthMenu } from '../AgentAuthMenu';
-import { AgentPicker } from '../AgentPicker';
-import { AsyncAskCard, ChatView, openAsyncAsk, PermissionCard } from '../ChatView';
+import { AgentPicker, openAgentPicker } from '../AgentPicker';
 import { BgTasks } from '../BgTasks';
-import { Composer, refOf, startReeditToComposer } from '../Composer';
-import { Icon, ToolBadge } from '../Icon';
+import { AsyncAskCard, ChatView, openAsyncAsk, PermissionCard } from '../ChatView';
+import { Composer, startReeditToComposer } from '../Composer';
+import { Icon, StatusSpinner, ToolBadge } from '../Icon';
 import { LimitDock } from '../LimitDock';
-import { ModelMenu } from '../ModelPicker';
-import { pickConfig, prefModel, PREFS_KEY, type ToolPrefs } from '../NewSession';
-import { askText, openMenu } from '../Overlay';
-import { nextPerm, PermPicker } from '../PermPicker';
+import { prefModel, PREFS_KEY, type ToolPrefs } from '../NewSession';
+import { askConfirm, askText, openMenu, type MenuItem } from '../Overlay';
 import { PlanDock } from '../PlanDock';
+import {
+  deleteSideChatSession,
+  SideChatsMenu,
+  type SideChatMenuEntry,
+} from '../SideChatTab';
 import { StatusLine } from '../StatusLine';
 import { MobileSubagentDrawer } from '../SubagentTab';
-import { computeNoteDiff } from './noteDiff';
+import { UsageDialog } from '../UsageDialog';
+import { useSessionPrewarm } from '../useSessionPrewarm';
 import {
   buildCopilotContextPayload,
   buildCopilotSystemPrompt,
@@ -81,14 +81,25 @@ import {
   resolveNoteDocKind,
   type NoteCopilotPolicy,
 } from './noteCopilotContext';
+import { computeNoteDiff } from './noteDiff';
 import type { NoteSelectionContext } from './NoteEditor';
 
 const t = getT('notes');
 const txNs = getT('newSession');
 const tap = getT('agentPicker');
 const txSv = getT('sessionView');
+const txFp = getT('filePanel');
 
 export type { NoteCopilotPolicy };
+
+// Remember the last active copilot side chat per note across tab/note switches.
+const lastActiveSideByNote = new Map<string, { hostId: string; sessionId: string }>();
+// Remember per-side-chat write policy overrides in memory so switching side chats keeps each policy.
+const policyBySideKey = new Map<string, NoteCopilotPolicy>();
+
+function getDefaultPolicy(): NoteCopilotPolicy {
+  return lsGet<string>('notes-copilot-policy', 'confirm') === 'direct' ? 'direct' : 'confirm';
+}
 
 export interface NoteAiSidePaneProps {
   detail: NoteDetail;
@@ -121,60 +132,74 @@ export function NoteAiSidePane({
   onUndoActivity,
   onClose,
 }: NoteAiSidePaneProps) {
-  const [, lang] = useLang();
+  useLang();
   useBack(mobile, onClose);
 
   const hosts = useStore((s) => s.hosts);
   const sessionsByHost = useStore((s) => s.sessions);
   const activities = useNotesState((s) => s.activities);
-
-  const [policy, setPolicy] = useState<NoteCopilotPolicy>(() =>
-    (lsGet<string>('notes-copilot-policy', 'confirm') === 'direct' ? 'direct' : 'confirm'),
+  const activeVault = useNotesState(
+    (s) => s.bootstrap?.vaults.find((v) => v.id === detail.meta.vaultId) ?? null,
   );
+  const vaultRootPath = activeVault?.rootPath?.trim() || '';
+
+  const noteKey = `${src}::${detail.meta.vaultId}::${detail.meta.path}`;
+  const noteKeyRef = useRef(noteKey);
+  noteKeyRef.current = noteKey;
+
+  const [defaultPolicy, setDefaultPolicy] = useState<NoteCopilotPolicy>(getDefaultPolicy);
+  const [policyTick, setPolicyTick] = useState(0);
   const [sheetExpanded, setSheetExpanded] = useState(false);
-  const [draftPrompt, setDraftPrompt] = useState('');
-  const draftPromptRef = useRef(draftPrompt);
-  draftPromptRef.current = draftPrompt;
-  const [draftDrag, setDraftDrag] = useState(false);
   const [creating, setCreating] = useState(false);
-  const inputRef = useRef<HTMLTextAreaElement>(null);
-  const draftNoteKey = `${detail.meta.vaultId}::${detail.meta.path}`;
-  const focusGuard = useComposerFocusGuard(inputRef, draftNoteKey);
-  const imeQueue = useImeInsertQueue(undefined, draftNoteKey);
+  const [usageOpen, setUsageOpen] = useState(false);
+  const [sideMenuAnchor, setSideMenuAnchor] = useState<{ left: number; bottom: number } | null>(null);
+  const sideTriggerRef = useRef<HTMLButtonElement>(null);
 
   const connectedHosts = useMemo(
     () => hosts.filter((h) => h.status.status === 'connected'),
     [hosts],
   );
+  const connectedAiHosts = useMemo(
+    () =>
+      connectedHosts.filter(
+        (h) =>
+          queryAgentCatalog(resolveHostAgentCatalog(h.status.hello), {
+            requireAvailable: true,
+            requireEnabled: true,
+            requireStructured: true,
+            requireMcp: true,
+            category: 'ai',
+          }).flat.length > 0,
+      ),
+    [connectedHosts],
+  );
+  const multiHost = connectedAiHosts.length > 1;
 
-  // Guess best host + cwd from note's `project` property or most recent connected host
-  const defaultTarget = useMemo(() => {
-    const proj = detail.meta.project?.toLowerCase();
-    if (proj) {
-      for (const h of connectedHosts) {
-        const list = sessionsByHost[h.config.id] ?? [];
-        const hit = list.find(
-          (s) =>
-            isHostSession(s) &&
-            (s.cwd.toLowerCase() === proj || s.cwd.replace(/\\/g, '/').split('/').pop()?.toLowerCase() === proj),
-        );
-        if (hit) return { hostId: h.config.id, cwd: hit.cwd };
-      }
+  // The host that owns the notes vault filesystem (local desktop, or mapped paired desktop when remote).
+  const vaultOwnerHostId = useMemo(() => {
+    const knownHost = (id: string) => hosts.some((h) => h.config.id === id);
+    if (src) return mapHost(src, 'local', knownHost) ?? null;
+    return hosts.find((h) => h.config.kind === 'local')?.config.id ?? null;
+  }, [hosts, src]);
+
+  // Prefer the vault-owning host when it has an available MCP AI agent so `cwd` mounts the notes vault directly.
+  const defaultHostId = useMemo(() => {
+    if (vaultOwnerHostId && connectedAiHosts.some((h) => h.config.id === vaultOwnerHostId)) {
+      return vaultOwnerHostId;
     }
-    const first = connectedHosts[0];
-    if (!first) return { hostId: '', cwd: '~' };
-    const recent = (sessionsByHost[first.config.id] ?? []).find((s) => isHostSession(s) && s.cwd);
-    return { hostId: first.config.id, cwd: recent?.cwd || first.status.hello?.home || '~' };
-  }, [connectedHosts, sessionsByHost, detail.meta.project]);
+    return connectedAiHosts[0]?.config.id ?? connectedHosts[0]?.config.id ?? '';
+  }, [vaultOwnerHostId, connectedAiHosts, connectedHosts]);
 
   const [pickedHostId, setPickedHostId] = useState<string>('');
   const [pickedTool, setPickedTool] = useState<AgentId | ''>('');
-  const [pickedCwd, setPickedCwd] = useState<string>('');
   const [activeRef, setActiveRef] = useState<{ hostId: string; sessionId: string } | null>(null);
+  // Keep a freshly created session immediately renderable before `notes.links.add` refreshes `detail.meta.sessions`.
+  const [optimistic, setOptimistic] = useState<{ noteKey: string; hostId: string; info: SessionInfo } | null>(null);
 
-  const hostId = pickedHostId && connectedHosts.some((h) => h.config.id === pickedHostId)
-    ? pickedHostId
-    : defaultTarget.hostId;
+  const hostId =
+    pickedHostId && connectedHosts.some((h) => h.config.id === pickedHostId)
+      ? pickedHostId
+      : defaultHostId;
   const targetHostHello = useMemo(
     () => (hostId ? hosts.find((h) => h.config.id === hostId)?.status.hello : undefined),
     [hostId, hosts],
@@ -204,104 +229,147 @@ export function NoteAiSidePane({
     if (legacyId && availableIds.has(legacyId)) return legacyId;
     return availableAgents[0]?.id ?? '';
   }, [availableAgents, pickedTool]);
-  const cwd = pickedCwd || defaultTarget.cwd;
 
-  // Pre-session & live session AI tool configuration: approval mode, model/effort, Cursor config, and account
-  const [accountSummary, setAccountSummary] = useState<ToolAccountsSummary | null>(null);
-  const [accountId, setAccountId] = useState<string>('');
-  const [modelsReloadTick, setModelsReloadTick] = useState(0);
-  const [perm, setPerm] = useState<string>(() => (tool ? defaultSidePerm(tool, hostId ? hostAgents(hostId) : undefined) : 'default'));
-  const [permOpen, setPermOpen] = useState(false);
-  const [model, setModel] = useState<string>('');
-  const [effort, setEffort] = useState<string>('');
-  const [models, setModels] = useState<ModelOption[] | null>(null);
-  const [cfgOptions, setCfgOptions] = useState<ModelConfigOption[] | null>(null);
-  const [config, setConfig] = useState<Record<string, string>>({});
-
-  // Sync per-tool remembered model/effort/config and default side-chat permission mode when tool changes
-  useEffect(() => {
-    if (!tool) return;
-    const p = lsGet<Record<string, ToolPrefs>>(PREFS_KEY, {})[tool] ?? {};
-    setPerm(defaultSidePerm(tool, hostId ? hostAgents(hostId) : undefined));
-    setModel(prefModel(p));
-    setEffort(p.effort ?? '');
-    setConfig(p.config ?? {});
-  }, [tool, hostId]);
-
-  const noteKeyRef = useRef(`${detail.meta.vaultId}::${detail.meta.path}`);
-  noteKeyRef.current = `${detail.meta.vaultId}::${detail.meta.path}`;
-  const manualNewThreadRef = useRef(false);
-  const draftHostIdRef = useRef(hostId);
-  draftHostIdRef.current = hostId;
-  const creatingRef = useRef(creating);
-  creatingRef.current = creating;
-  const activeRefStateRef = useRef(activeRef);
-  activeRefStateRef.current = activeRef;
-  const draftDropGenRef = useRef(0);
-  const mountedRef = useRef(true);
-  useEffect(() => {
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
-
-  // Reset per-note state when switching notes
-  useEffect(() => {
-    manualNewThreadRef.current = false;
-    draftDropGenRef.current += 1;
-    setActiveRef(null);
-    setPickedCwd('');
-    setDraftDrag(false);
-  }, [detail.meta.vaultId, detail.meta.path]);
-
-  useEffect(() => {
-    if (creating || !hostId || !tool) setDraftDrag(false);
-  }, [creating, hostId, tool]);
-
-  const applyDraftInsertNow = (fragment: string, focus: boolean) => {
-    if (!mountedRef.current || creatingRef.current || activeRefStateRef.current) return;
-    const cur = draftPromptRef.current;
-    const el = inputRef.current;
-    const useSel = !!el && el.value === cur;
-    const { nextText, caret } = computeCaretInsertion(
-      cur,
-      fragment,
-      useSel ? el.selectionStart : null,
-      useSel ? el.selectionEnd : null,
-    );
-    draftPromptRef.current = nextText;
-    setDraftPrompt(nextText);
-    if (!focus) return;
-    requestAnimationFrame(() => {
-      const curEl = inputRef.current;
-      if (!curEl || !curEl.isConnected || curEl.disabled) return;
-      curEl.focus();
-      curEl.setSelectionRange(caret, caret);
-    });
-  };
-
-  const flushDraftIme = (): string => {
-    const pending = imeQueue.takePending();
-    if (pending?.text) applyDraftInsertNow(pending.text, false);
-    return draftPromptRef.current;
-  };
-
-  // Auto-bind to an existing live `copilot` side-chat linked to this note (also catches late-arriving `sessionsByHost`)
-  useEffect(() => {
-    if (activeRef || manualNewThreadRef.current) return;
-    const knownHost = (id: string) => hosts.some((h) => h.config.id === id);
-    const links = detail.meta.sessions.filter((l) => l.role === 'copilot');
-    for (const l of links) {
-      const localHost = src ? mapHost(src, l.hostId, knownHost) ?? l.hostId : l.hostId;
-      const exists = (sessionsByHost[localHost] ?? []).some((s) => s.id === l.sessionId);
-      if (exists) {
-        setActiveRef({ hostId: localHost, sessionId: l.sessionId });
-        return;
+  // Mount the notes vault root when running on the vault-owning host; on remote hosts fall back to host home
+  // so we never mount an unrelated project repository or fail with `fs.dirNotFound`.
+  const resolveWorkspaceCwd = useCallback(
+    (targetHostId: string): string => {
+      if (targetHostId === vaultOwnerHostId && vaultRootPath) {
+        return vaultRootPath;
       }
-    }
-  }, [detail.meta.vaultId, detail.meta.path, detail.meta.sessions, sessionsByHost, hosts, src, activeRef]);
+      return hosts.find((h) => h.config.id === targetHostId)?.status.hello?.home || '~';
+    },
+    [hosts, vaultOwnerHostId, vaultRootPath],
+  );
 
-  // Keep per-session policy synced to backend whenever copilot session or toggle changes
+  // Resolve ALL live `copilot` side chats linked to the active note (most recent first).
+  const liveSideChats = useMemo<SideChatMenuEntry[]>(() => {
+    const knownHost = (id: string) => hosts.some((h) => h.config.id === id);
+    const seen = new Set<string>();
+    const out: SideChatMenuEntry[] = [];
+    const pushEntry = (localHost: string, info: SessionInfo) => {
+      const k = skey(localHost, info.id);
+      if (seen.has(k)) return;
+      seen.add(k);
+      const hName = multiHost ? hosts.find((h) => h.config.id === localHost)?.config.name : undefined;
+      out.push({ hostId: localHost, info, ...(hName ? { hostLabel: hName } : {}) });
+    };
+    if (optimistic && optimistic.noteKey === noteKey) {
+      const storeHit = (sessionsByHost[optimistic.hostId] ?? []).find((s) => s.id === optimistic.info.id);
+      pushEntry(optimistic.hostId, storeHit ?? optimistic.info);
+    }
+    for (const l of detail.meta.sessions) {
+      if (l.role !== 'copilot') continue;
+      const localHost = src ? mapHost(src, l.hostId, knownHost) ?? l.hostId : l.hostId;
+      const info = (sessionsByHost[localHost] ?? []).find((s) => s.id === l.sessionId);
+      if (info) pushEntry(localHost, info);
+    }
+    return out;
+  }, [detail.meta.sessions, hosts, multiHost, noteKey, optimistic, sessionsByHost, src]);
+
+  // Clear optimistic snapshot once the backend link has arrived in `detail.meta.sessions`.
+  useEffect(() => {
+    if (!optimistic) return;
+    if (optimistic.noteKey !== noteKey) {
+      setOptimistic(null);
+      return;
+    }
+    const knownHost = (id: string) => hosts.some((h) => h.config.id === id);
+    const linked = detail.meta.sessions.some((l) => {
+      if (l.role !== 'copilot' || l.sessionId !== optimistic.info.id) return false;
+      const localHost = src ? mapHost(src, l.hostId, knownHost) ?? l.hostId : l.hostId;
+      return localHost === optimistic.hostId;
+    });
+    const inStore = (sessionsByHost[optimistic.hostId] ?? []).some((s) => s.id === optimistic.info.id);
+    if (linked && inStore) setOptimistic(null);
+  }, [detail.meta.sessions, hosts, noteKey, optimistic, sessionsByHost, src]);
+
+  const selectSideChat = useCallback(
+    (targetHostId: string, targetSessionId: string) => {
+      const ref = { hostId: targetHostId, sessionId: targetSessionId };
+      lastActiveSideByNote.set(noteKeyRef.current, ref);
+      setActiveRef(ref);
+      setUsageOpen(false);
+    },
+    [],
+  );
+
+  // Reset transient UI state when switching notes, and restore the remembered or latest side chat.
+  const prevNoteKeyRef = useRef('');
+  useEffect(() => {
+    const noteChanged = prevNoteKeyRef.current !== noteKey;
+    if (noteChanged) {
+      prevNoteKeyRef.current = noteKey;
+      setSideMenuAnchor(null);
+      setUsageOpen(false);
+      setOptimistic(null);
+      const remembered = lastActiveSideByNote.get(noteKey);
+      if (remembered && liveSideChats.some((e) => e.hostId === remembered.hostId && e.info.id === remembered.sessionId)) {
+        setActiveRef(remembered);
+      } else if (liveSideChats.length > 0) {
+        const first = { hostId: liveSideChats[0].hostId, sessionId: liveSideChats[0].info.id };
+        lastActiveSideByNote.set(noteKey, first);
+        setActiveRef(first);
+      } else {
+        setActiveRef(null);
+      }
+      return;
+    }
+
+    // Same note: keep current selection if still alive; otherwise fall back cleanly.
+    if (activeRef) {
+      const stillAlive = liveSideChats.some(
+        (e) => e.hostId === activeRef.hostId && e.info.id === activeRef.sessionId,
+      );
+      if (!stillAlive) {
+        if (liveSideChats.length > 0) {
+          const fallback = { hostId: liveSideChats[0].hostId, sessionId: liveSideChats[0].info.id };
+          lastActiveSideByNote.set(noteKey, fallback);
+          setActiveRef(fallback);
+        } else {
+          lastActiveSideByNote.delete(noteKey);
+          setActiveRef(null);
+          setUsageOpen(false);
+        }
+      }
+      return;
+    }
+
+    if (liveSideChats.length > 0) {
+      const remembered = lastActiveSideByNote.get(noteKey);
+      const hit = remembered
+        ? liveSideChats.find((e) => e.hostId === remembered.hostId && e.info.id === remembered.sessionId)
+        : undefined;
+      const next = hit
+        ? { hostId: hit.hostId, sessionId: hit.info.id }
+        : { hostId: liveSideChats[0].hostId, sessionId: liveSideChats[0].info.id };
+      lastActiveSideByNote.set(noteKey, next);
+      setActiveRef(next);
+    }
+  }, [noteKey, liveSideChats, activeRef]);
+
+  useEffect(() => {
+    if (liveSideChats.length === 0) setSideMenuAnchor(null);
+  }, [liveSideChats.length]);
+
+  const activeInfo: SessionInfo | undefined = useMemo(() => {
+    if (!activeRef) return undefined;
+    const fromStore = (sessionsByHost[activeRef.hostId] ?? []).find((s) => s.id === activeRef.sessionId);
+    if (fromStore) return fromStore;
+    if (optimistic && optimistic.noteKey === noteKey && optimistic.hostId === activeRef.hostId && optimistic.info.id === activeRef.sessionId) {
+      return optimistic.info;
+    }
+    return undefined;
+  }, [activeRef, noteKey, optimistic, sessionsByHost]);
+
+  const activeKey = activeRef ? skey(activeRef.hostId, activeRef.sessionId) : '__none__';
+  const policy: NoteCopilotPolicy = useMemo(() => {
+    void policyTick;
+    if (activeRef) return policyBySideKey.get(activeKey) ?? defaultPolicy;
+    return defaultPolicy;
+  }, [activeRef, activeKey, defaultPolicy, policyTick]);
+
+  // Keep per-session policy synced to backend whenever active copilot session or toggle changes
   useEffect(() => {
     if (!activeRef) return;
     const desktopHost = src ? unmapHost(src, activeRef.hostId) ?? activeRef.hostId : activeRef.hostId;
@@ -312,15 +380,11 @@ export function NoteAiSidePane({
     ).catch(() => {});
   }, [activeRef, policy, src]);
 
-  const activeInfo: SessionInfo | undefined = activeRef
-    ? (sessionsByHost[activeRef.hostId] ?? []).find((s) => s.id === activeRef.sessionId)
-    : undefined;
-
-  const activeKey = activeRef ? skey(activeRef.hostId, activeRef.sessionId) : '__none__';
   const data = useSessionData(activeKey, !!activeInfo);
-  const connected = activeRef
-    ? hosts.some((h) => h.config.id === activeRef.hostId && h.status.status === 'connected')
-    : connectedHosts.length > 0;
+  const activeHostState = useStore((s) =>
+    activeRef ? s.hosts.find((h) => h.config.id === activeRef.hostId)?.status.status : undefined,
+  );
+  const connected = activeRef ? activeHostState === 'connected' : connectedHosts.length > 0;
   const prewarm = useSessionPrewarm(activeRef?.hostId, activeInfo, connected);
   const notesMcpSpec = useNotesState((s) => s.bootstrap?.mcpSpec ?? null);
 
@@ -330,10 +394,27 @@ export function NoteAiSidePane({
   }, [activeRef, activeInfo, connected, notesMcpSpec]);
 
   const effectiveHostId = activeRef ? activeRef.hostId : hostId;
-  const effectiveAgentsList = useStore((s) => (effectiveHostId ? s.hosts.find((h) => h.config.id === effectiveHostId)?.status.hello?.agents : undefined));
-  const effectiveAcpAgents = useStore((s) => (effectiveHostId ? s.hosts.find((h) => h.config.id === effectiveHostId)?.status.hello?.acpAgents : undefined));
-  const effectiveToolsList = useStore((s) => (effectiveHostId ? s.hosts.find((h) => h.config.id === effectiveHostId)?.status.hello?.tools : undefined));
+  const effectiveHostHello = useStore((s) =>
+    effectiveHostId ? s.hosts.find((h) => h.config.id === effectiveHostId)?.status.hello : undefined,
+  );
+  const effectiveAgentsList = effectiveHostHello?.agents;
+  const effectiveAcpAgents = effectiveHostHello?.acpAgents;
+  const effectiveToolsList = effectiveHostHello?.tools;
   const effectiveTool: AgentId | '' = activeInfo ? (sessionAgentId(activeInfo) ?? activeInfo.tool) : tool;
+  const effectiveAvailableAgents = useMemo(
+    () =>
+      effectiveHostId
+        ? queryAgentCatalog(resolveHostAgentCatalog(effectiveHostHello), {
+            requireAvailable: true,
+            requireEnabled: true,
+            requireStructured: true,
+            requireMcp: true,
+            category: 'ai',
+          }).flat
+        : [],
+    [effectiveHostHello, effectiveHostId],
+  );
+
   const authCtxRef = useRef({
     mounted: true,
     hostId: effectiveHostId,
@@ -356,8 +437,15 @@ export function NoteAiSidePane({
   useEffect(() => {
     cancelAgentAuthMenu();
   }, [effectiveHostId, effectiveTool, activeInfo?.id]);
-  const effectiveCaps = useMemo(() => agentCaps(activeInfo ?? (effectiveTool || null), effectiveAgentsList), [activeInfo, effectiveTool, effectiveAgentsList]);
+
+  const effectiveCaps = useMemo(
+    () => agentCaps(activeInfo ?? (effectiveTool || null), effectiveAgentsList),
+    [activeInfo, effectiveTool, effectiveAgentsList],
+  );
   const canPickAccount = !!effectiveHostId && !!effectiveTool && hasAgentAuth(effectiveCaps);
+
+  const [accountSummary, setAccountSummary] = useState<ToolAccountsSummary | null>(null);
+  const [accountId, setAccountId] = useState<string>('');
 
   // Load agent accounts (matches NewSession & SessionView) and stay synced on account manager changes
   useEffect(() => {
@@ -366,9 +454,10 @@ export function NoteAiSidePane({
     if (!effectiveHostId || !connected || !effectiveTool || effectiveCaps.authMode !== 'accounts') return;
     let alive = true;
     const loadAccs = () => {
+      const { tool: legacyTool } = splitAgentId(effectiveTool);
       rpc<{ agents?: ToolAccountsSummary[]; tools: ToolAccountsSummary[] }>(effectiveHostId, 'agents.accounts.list', {
         agent: effectiveTool,
-        tool: effectiveTool,
+        tool: legacyTool,
         checkNative: false,
       })
         .then((r) => {
@@ -391,91 +480,6 @@ export function NoteAiSidePane({
       off();
     };
   }, [effectiveHostId, effectiveTool, effectiveCaps.authMode, connected]);
-
-  // Refresh pre-session available models after background model refreshes complete (provider auth)
-  // or when single-account profiles update.
-  useEffect(() => {
-    if (activeInfo || !effectiveHostId || !connected || !effectiveTool || !hasAgentAuth(effectiveCaps)) return;
-    const matches = (h: string, updated?: string) => h === effectiveHostId && (!updated || updated === effectiveTool);
-    const offModels = onModelsUpdated((h, updatedAgent) => {
-      if (matches(h, updatedAgent)) setModelsReloadTick((n) => n + 1);
-    });
-    const offAcc =
-      effectiveCaps.authMode === 'accounts'
-        ? onAccountsUpdated((h, updatedTool) => {
-            if (matches(h, updatedTool)) setModelsReloadTick((n) => n + 1);
-          })
-        : () => {};
-    return () => {
-      offModels();
-      offAcc();
-    };
-  }, [activeInfo, effectiveHostId, effectiveTool, effectiveCaps.authMode, connected]);
-
-  // Pre-session available models for the chosen agent & account
-  const modelAccount = accountId || undefined;
-  const modelsKeyRef = useRef('');
-  useEffect(() => {
-    const scopeKey = `${activeInfo ? 'live' : 'pre'}|${hostId}|${tool}|${modelAccount ?? ''}`;
-    if (modelsKeyRef.current !== scopeKey) {
-      modelsKeyRef.current = scopeKey;
-      setModels(null);
-    }
-    if (activeInfo || !hostId || !tool || !connected) return;
-    let alive = true;
-    const { tool: legacyTool, acpAgentId } = splitAgentId(tool);
-    rpc<ModelOption[]>(hostId, 'agents.models', {
-      agent: tool,
-      tool: legacyTool,
-      ...(acpAgentId ? { acpAgentId } : {}),
-      accountId: modelAccount,
-    })
-      .then((m) => alive && setModels(m))
-      .catch(() => alive && setModels([]));
-    return () => {
-      alive = false;
-    };
-  }, [activeInfo, hostId, tool, connected, modelAccount, modelsReloadTick]);
-
-  // Pre-session dynamic model parameters (e.g. Cursor, matches NewSession)
-  const cwdRef = useRef(cwd);
-  cwdRef.current = cwd;
-  const cursorModel = !activeInfo && effectiveCaps.modelConfig && connected ? model : '';
-  useEffect(() => {
-    setCfgOptions(null);
-    if (!hostId || !cursorModel || !tool) return;
-    let alive = true;
-    const { tool: legacyTool, acpAgentId } = splitAgentId(tool);
-    rpc<ModelConfigOption[]>(hostId, 'agents.modelConfig', {
-      agent: tool,
-      tool: legacyTool,
-      ...(acpAgentId ? { acpAgentId } : {}),
-      model: cursorModel,
-      cwd: cwdRef.current.trim(),
-      accountId: accountId || undefined,
-    })
-      .then((o) => alive && setCfgOptions(o))
-      .catch(() => alive && setCfgOptions([]));
-    return () => {
-      alive = false;
-    };
-  }, [hostId, tool, cursorModel, accountId]);
-
-  const shownConfig = useMemo(() => {
-    if (!cursorModel || !cfgOptions) return undefined;
-    const chosen = pickConfig(cfgOptions, config);
-    return cfgOptions.map((o) => (chosen[o.id] ? { ...o, currentValue: chosen[o.id] } : o));
-  }, [cursorModel, cfgOptions, config]);
-
-  const modelList = useMemo(() => {
-    if (!models) return null;
-    if (models.some((m) => m.id === 'default')) return models;
-    return [{ id: '', name: txNs('toolDefault'), efforts: models[0]?.efforts, defaultEffort: models[0]?.defaultEffort }, ...models];
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [models, lang]);
-  const curModel = modelList?.find((x) => x.id === model) ?? (!model ? modelList?.[0] : undefined);
-  const effortList = curModel?.efforts ?? [];
-  const sendEffort = effort && (models === null || effortList.includes(effort)) ? effort : '';
 
   const prevLoadCtxRef = useRef('');
   useEffect(() => {
@@ -522,6 +526,38 @@ export function NoteAiSidePane({
   };
   const openAsk = rawAsk && !skippedAsks.includes(rawAsk.id) ? rawAsk : null;
 
+  const busy = activeInfo?.status === 'running' || activeInfo?.status === 'starting';
+  const hasVisibleEvents = useMemo(
+    () =>
+      data.events.some(
+        (e) =>
+          e.kind === 'user_message' ||
+          e.kind === 'assistant_text' ||
+          e.kind === 'thinking' ||
+          e.kind === 'tool_call' ||
+          e.kind === 'async_question' ||
+          e.kind === 'error' ||
+          e.kind === 'system' ||
+          e.kind === 'rate_limit' ||
+          e.kind === 'account_switched' ||
+          e.kind === 'permission_request',
+      ),
+    [data.events, data.events.length],
+  );
+  const sideSyncState = resolveChatSyncState({
+    hostStatus: activeHostState,
+    loaded: data.loaded,
+    loading: data.loading,
+    hydrating: data.hydrating,
+    syncing: data.syncing,
+    syncError: data.syncError,
+    subscribed: data.subscribed,
+    contiguousSeq: data.contiguousSeq,
+    maxSeq: data.maxSeq,
+    infoLastSeq: activeInfo?.lastSeq,
+    hasVisibleContent: hasVisibleEvents,
+  });
+
   const docKind = useMemo(() => resolveNoteDocKind(detail), [detail.meta.docKind, detail.meta.path]);
 
   const diffSummary = useMemo(() => {
@@ -540,15 +576,17 @@ export function NoteAiSidePane({
 
   const recentUndoActivity = useMemo(() => {
     const imgRefs = extractNoteImageRefs(detail.body).map((r) => r.replace(/\\/g, '/').trim().toLowerCase());
-    return activities.find((a) => {
-      if (a.dismissed || !a.undoId || a.vaultId !== detail.meta.vaultId) return false;
-      if (activeRef && a.sessionId !== activeRef.sessionId) return false;
-      if (a.path === detail.meta.path) return true;
-      const ap = a.path.replace(/\\/g, '/').trim().toLowerCase();
-      if (!ap.endsWith('.excalidraw.png')) return false;
-      const base = ap.split('/').pop() ?? ap;
-      return imgRefs.some((r) => r === ap || r === base || r.endsWith(`/${base}`));
-    }) ?? null;
+    return (
+      activities.find((a) => {
+        if (a.dismissed || !a.undoId || a.vaultId !== detail.meta.vaultId) return false;
+        if (activeRef && a.sessionId !== activeRef.sessionId) return false;
+        if (a.path === detail.meta.path) return true;
+        const ap = a.path.replace(/\\/g, '/').trim().toLowerCase();
+        if (!ap.endsWith('.excalidraw.png')) return false;
+        const base = ap.split('/').pop() ?? ap;
+        return imgRefs.some((r) => r === ap || r === base || r.endsWith(`/${base}`));
+      }) ?? null
+    );
   }, [activities, detail.meta.vaultId, detail.meta.path, detail.body, activeRef]);
 
   const formatPromptWithSelection = (rawText: string): string => {
@@ -570,49 +608,94 @@ export function NoteAiSidePane({
     return serializeContextMessage(clean, [ref]);
   };
 
-  const startAndSend = async (promptText: string) => {
-    const clean = promptText.trim();
-    if (!clean || creating) return;
-    if (!hostId || !tool) {
+  // Instant-create a real `sideChat` session aligned with SessionView's `startSideChat`.
+  const createNoteSideChat = async (opts?: {
+    agent?: AgentId;
+    hostId?: string;
+    initialPrompt?: string;
+  }): Promise<SessionInfo | null> => {
+    if (creating) return null;
+    const targetHost = opts?.hostId || (activeRef ? activeRef.hostId : hostId);
+    const targetHostObj = hosts.find((h) => h.config.id === targetHost);
+    if (!targetHost || targetHostObj?.status.status !== 'connected') {
       toast(t('aiSideNoHost'), 'error');
-      return;
+      return null;
     }
-    const originKey = `${detail.meta.vaultId}::${detail.meta.path}`;
+    const targetCatalog = queryAgentCatalog(resolveHostAgentCatalog(targetHostObj.status.hello), {
+      requireAvailable: true,
+      requireEnabled: true,
+      requireStructured: true,
+      requireMcp: true,
+      category: 'ai',
+    }).flat;
+    const targetIds = new Set(targetCatalog.map((a) => a.id));
+    const currentAgent = activeInfo ? (sessionAgentId(activeInfo) ?? activeInfo.tool) : null;
+    let targetAgent: AgentId | '' = '';
+    if (opts?.agent && targetIds.has(opts.agent)) {
+      targetAgent = opts.agent;
+    } else if (currentAgent && targetIds.has(currentAgent)) {
+      targetAgent = currentAgent;
+    } else if (tool && targetIds.has(tool)) {
+      targetAgent = tool;
+    } else {
+      targetAgent = targetCatalog[0]?.id ?? '';
+    }
+    if (!targetAgent) {
+      toast(t('aiSideNoHost'), 'error');
+      return null;
+    }
+
+    const targetCwd = resolveWorkspaceCwd(targetHost);
+    const originKey = noteKey;
     const originVaultId = detail.meta.vaultId;
     const originPath = detail.meta.path;
-    const originTitle = detail.meta.title;
-    const targetHost = hostId;
     const targetSrc = src;
-    draftDropGenRef.current += 1;
+    const targetPolicy = policy;
+
     setCreating(true);
     try {
       const targetAgents = hostAgents(targetHost);
-      const mcpSpec = agentCapsOf(targetHost, tool).mcp ? getNotesClientMcpSpec() : null;
-      const fullPrompt = formatPromptWithSelection(clean);
-      const { tool: legacyTool, acpAgentId } = splitAgentId(tool);
+      const mcpSpec = agentCapsOf(targetHost, targetAgent).mcp ? getNotesClientMcpSpec() : null;
+      const { tool: legacyTool, acpAgentId } = splitAgentId(targetAgent);
+      const sameAgent =
+        !!activeInfo && activeRef?.hostId === targetHost && targetAgent === currentAgent;
+      const savedPrefs = lsGet<Record<string, ToolPrefs>>(PREFS_KEY, {})[targetAgent] ?? {};
+      const resolvedPerm =
+        sameAgent && activeInfo.permissionMode
+          ? inheritPermMode(targetAgent, activeInfo.permissionMode, 'structured', targetAgents)
+          : defaultSidePerm(targetAgent, targetAgents);
+      const resolvedModel = (sameAgent && activeInfo.model) || prefModel(savedPrefs) || undefined;
+      const resolvedEffort = (sameAgent && activeInfo.effort) || savedPrefs.effort || undefined;
+      const resolvedAccountId = !acpAgentId
+        ? (sameAgent && activeInfo.accountId) ||
+          (!activeInfo && targetHost === effectiveHostId && targetAgent === effectiveTool && accountId
+            ? accountId
+            : undefined)
+        : undefined;
+
       const created = await rpc<SessionInfo>(targetHost, 'session.create', {
-        agent: tool,
+        agent: targetAgent,
         tool: legacyTool,
         ...(acpAgentId ? { acpAgentId } : {}),
         mode: 'structured',
-        cwd,
+        cwd: targetCwd,
         sideChat: true,
-        accountId: !acpAgentId && accountId ? accountId : undefined,
-        permissionMode: permModes(tool, 'structured', targetAgents).some((m) => m[0] === perm)
-          ? perm
-          : defaultSidePerm(tool, targetAgents),
-        model: model || undefined,
-        effort: sendEffort || undefined,
-        modelConfig: cursorModel ? pickConfig(cfgOptions, config) : undefined,
+        ...(resolvedAccountId ? { accountId: resolvedAccountId } : {}),
+        permissionMode: resolvedPerm,
+        ...(resolvedModel ? { model: resolvedModel } : {}),
+        ...(resolvedEffort ? { effort: resolvedEffort } : {}),
         clientMcp: mcpSpec ? [mcpSpec] : undefined,
-        appendSystemPrompt: buildCopilotSystemPrompt(detail, policy),
-        title: deriveSideTitle(`Notes · ${originTitle}`),
+        appendSystemPrompt: buildCopilotSystemPrompt(detail, targetPolicy),
       });
-      recordAgentUse(tool);
+      recordAgentUse(targetAgent);
+
+      const createdKey = skey(targetHost, created.id);
+      policyBySideKey.set(createdKey, targetPolicy);
+
       const desktopHost = targetSrc ? unmapHost(targetSrc, targetHost) ?? targetHost : targetHost;
       await notesCall(
         'notes.sessionPolicy.set',
-        { hostId: desktopHost, sessionId: created.id, policy },
+        { hostId: desktopHost, sessionId: created.id, policy: targetPolicy },
         targetSrc,
       ).catch(() => {});
       await notesCall(
@@ -623,7 +706,7 @@ export function NoteAiSidePane({
           hostId: desktopHost,
           sessionId: created.id,
           role: 'copilot',
-          title: created.title || originTitle,
+          title: created.title || '',
           agent: sessionAgentId(created) ?? created.tool,
           tool: created.tool,
         },
@@ -631,33 +714,110 @@ export function NoteAiSidePane({
       ).catch(() => {});
 
       if (noteKeyRef.current === originKey) {
-        manualNewThreadRef.current = false;
-        setActiveRef({ hostId: targetHost, sessionId: created.id });
-        imeQueue.reset();
-        draftPromptRef.current = '';
-        setDraftPrompt('');
-        onClearSelection();
+        setOptimistic({ noteKey: originKey, hostId: targetHost, info: created });
+        selectSideChat(targetHost, created.id);
+        setPickedTool(targetAgent);
       }
-      await rpc(targetHost, 'session.send', { sessionId: created.id, text: fullPrompt });
+
+      if (opts?.initialPrompt?.trim()) {
+        const fullPrompt = formatPromptWithSelection(opts.initialPrompt);
+        if (noteKeyRef.current === originKey) onClearSelection();
+        await rpc(targetHost, 'session.send', { sessionId: created.id, text: fullPrompt });
+      }
+      return created;
     } catch (e) {
       errorToast(e);
+      return null;
     } finally {
       setCreating(false);
     }
   };
 
+  const deleteNoteSideChat = async (targetHostId: string, info: SessionInfo): Promise<boolean> => {
+    const originKey = noteKey;
+    const originVaultId = detail.meta.vaultId;
+    const originPath = detail.meta.path;
+    const targetSrc = src;
+    const ok = await deleteSideChatSession(targetHostId, undefined, info);
+    if (!ok) return false;
+    const desktopHost = targetSrc ? unmapHost(targetSrc, targetHostId) ?? targetHostId : targetHostId;
+    void notesCall(
+      'notes.links.remove',
+      {
+        vaultId: originVaultId,
+        path: originPath,
+        hostId: desktopHost,
+        sessionId: info.id,
+      },
+      targetSrc,
+    ).catch(() => {});
+    policyBySideKey.delete(skey(targetHostId, info.id));
+
+    const remaining = liveSideChats.filter(
+      (e) => !(e.hostId === targetHostId && e.info.id === info.id),
+    );
+    const remembered = lastActiveSideByNote.get(originKey);
+    if (remembered && remembered.hostId === targetHostId && remembered.sessionId === info.id) {
+      if (remaining.length > 0) {
+        lastActiveSideByNote.set(originKey, { hostId: remaining[0].hostId, sessionId: remaining[0].info.id });
+      } else {
+        lastActiveSideByNote.delete(originKey);
+      }
+    }
+
+    if (noteKeyRef.current !== originKey) return true;
+
+    if (optimistic && optimistic.hostId === targetHostId && optimistic.info.id === info.id) {
+      setOptimistic(null);
+    }
+    if (activeRef && activeRef.hostId === targetHostId && activeRef.sessionId === info.id) {
+      if (remaining.length > 0) {
+        selectSideChat(remaining[0].hostId, remaining[0].info.id);
+      } else {
+        setActiveRef(null);
+        setUsageOpen(false);
+      }
+    }
+    return true;
+  };
+
+  const deleteCurrentSideChat = async () => {
+    if (!activeRef || !activeInfo) return;
+    const title = sideChatTitle(activeInfo);
+    const needsConfirm =
+      isSideChatBusy(activeInfo) || sideChatHasMessages(activeRef.hostId, activeInfo.id, activeInfo);
+    if (needsConfirm) {
+      const ok = await askConfirm({
+        title: txFp('sideChatDelete'),
+        message: txFp('sideChatDeleteConfirm', { title }),
+        danger: true,
+      });
+      if (!ok) return;
+    }
+    await deleteNoteSideChat(activeRef.hostId, activeInfo);
+  };
+
+  const renameCurrentSideChat = async () => {
+    if (!activeRef || !activeInfo) return;
+    const next = await askText({ title: txFp('sideChatRenameTitle'), value: activeInfo.title || '' });
+    if (next == null) return;
+    rpc(activeRef.hostId, 'session.rename', { sessionId: activeRef.sessionId, title: next.trim() }).catch(errorToast);
+  };
+
   const sendQuickIntent = async (instruction: string) => {
     if (activeRef && activeInfo) {
+      if (!connected) return;
+      const originKey = noteKey;
       const fullPrompt = formatPromptWithSelection(instruction);
-      onClearSelection();
       try {
         await rpc(activeRef.hostId, 'session.send', { sessionId: activeRef.sessionId, text: fullPrompt });
+        if (noteKeyRef.current === originKey) onClearSelection();
       } catch (e) {
         errorToast(e);
       }
       return;
     }
-    await startAndSend(instruction);
+    await createNoteSideChat({ initialPrompt: instruction });
   };
 
   const quickIntents =
@@ -672,7 +832,7 @@ export function NoteAiSidePane({
             { label: t('quickHtmlPolish'), prompt: t('quickHtmlPolishPrompt') },
             { label: t('quickHtmlInteractive'), prompt: t('quickHtmlInteractivePrompt') },
             { label: t('quickHtmlResponsive'), prompt: t('quickHtmlResponsivePrompt') },
-            { label: t('quickCheckCode'), prompt: t('quickCheckCodePrompt') },
+            { label: t('quickHtmlCheck'), prompt: t('quickHtmlCheckPrompt') },
           ]
       : docKind === 'notebook'
         ? selection
@@ -685,7 +845,7 @@ export function NoteAiSidePane({
               { label: t('quickNbExplain'), prompt: t('quickNbExplainPrompt') },
               { label: t('quickNbDocs'), prompt: t('quickNbDocsPrompt') },
               { label: t('quickNbFixErrors'), prompt: t('quickNbFixErrorsPrompt') },
-              { label: t('quickCheckCode'), prompt: t('quickCheckCodePrompt') },
+              { label: t('quickNbSummary'), prompt: t('quickNbSummaryPrompt') },
             ]
         : selection
           ? [
@@ -696,14 +856,14 @@ export function NoteAiSidePane({
           : [
               { label: t('quickPolish'), prompt: t('quickPolishPrompt') },
               { label: t('quickShorten'), prompt: t('quickShortenPrompt') },
-              { label: t('quickCheckCode'), prompt: t('quickCheckCodePrompt') },
+              { label: t('quickReviewNote'), prompt: t('quickReviewNotePrompt') },
               { label: t('quickMakeTodos'), prompt: t('quickMakeTodosPrompt') },
             ];
 
   const promoteToFullSession = () => {
+    const targetHost = activeRef ? activeRef.hostId : hostId;
     openNewSession({
-      hostId: hostId || undefined,
-      cwd: cwd !== '~' ? cwd : undefined,
+      hostId: targetHost || undefined,
       noteRef: {
         vaultId: detail.meta.vaultId,
         path: detail.meta.path,
@@ -715,20 +875,128 @@ export function NoteAiSidePane({
     });
   };
 
-  const startNewThread = () => {
-    manualNewThreadRef.current = true;
-    setActiveRef(null);
-    setDraftPrompt('');
-    requestAnimationFrame(() => inputRef.current?.focus());
-  };
-
   const togglePolicy = () => {
     const next: NoteCopilotPolicy = policy === 'confirm' ? 'direct' : 'confirm';
-    setPolicy(next);
+    if (activeRef) {
+      // Only mutate the active side chat's policy so other existing side chats are not silently flipped.
+      policyBySideKey.set(activeKey, next);
+      setPolicyTick((n) => n + 1);
+      return;
+    }
+    setDefaultPolicy(next);
     lsSet('notes-copilot-policy', next);
   };
 
-  const cwdShort = cwd.replace(/\\/g, '/').split('/').filter(Boolean).pop() || cwd;
+  const openAccountPicker = (e: React.MouseEvent<HTMLButtonElement>) => {
+    if (!effectiveHostId || !effectiveTool) return;
+    const r = e.currentTarget.getBoundingClientRect();
+    const snapHost = effectiveHostId;
+    const snapAgent = effectiveTool;
+    const snapSessionId = activeInfo?.id ?? null;
+    const legacyTool = activeInfo ? activeInfo.tool : splitAgentId(snapAgent).tool;
+    void openAgentAuthMenu({
+      hostId: snapHost,
+      agentId: snapAgent,
+      legacyTool,
+      caps: effectiveCaps,
+      anchor: { clientX: r.left, clientY: r.bottom + 4 },
+      session: activeInfo,
+      preloadedAccounts: effectiveCaps.authMode === 'accounts' ? accountSummary?.accounts : undefined,
+      selectedAccountId: activeInfo ? activeInfo.accountId : accountId,
+      activeModel: activeInfo ? activeInfo.model : undefined,
+      onPickAccountId: setAccountId,
+      isValid: () =>
+        authCtxRef.current.mounted &&
+        authCtxRef.current.hostId === snapHost &&
+        authCtxRef.current.agentId === snapAgent &&
+        authCtxRef.current.sessionId === snapSessionId,
+      manageLabel: txNs('manageAccounts'),
+    });
+  };
+
+  const openHostPicker = (e: React.MouseEvent<HTMLButtonElement>) => {
+    if (connectedAiHosts.length <= 1) return;
+    openMenu(
+      e,
+      connectedAiHosts.map((h) => ({
+        label: h.config.name,
+        icon: h.config.kind === 'local' ? 'laptop' : 'server',
+        active: h.config.id === hostId,
+        run: () => setPickedHostId(h.config.id),
+      })),
+    );
+  };
+
+  const openMoreMenu = (e: React.MouseEvent<HTMLButtonElement>) => {
+    if (!activeRef || !activeInfo) return;
+    const triggerEl = e.currentTarget;
+    const r = triggerEl.getBoundingClientRect();
+    const otherAgents = effectiveAvailableAgents.filter((a) => a.id !== effectiveTool);
+    const otherHosts = connectedAiHosts.filter((h) => h.config.id !== effectiveHostId);
+    const items: (MenuItem | '-')[] = [
+      {
+        label: txFp('sideChatRenameTitle'),
+        icon: 'edit',
+        disabled: !connected,
+        run: () => void renameCurrentSideChat(),
+      },
+      ...(otherAgents.length > 0
+        ? [
+            {
+              label: tap('otherAgentsSideChat'),
+              icon: 'sideChatPlus',
+              hint: String(otherAgents.length),
+              disabled: !connected,
+              run: () => {
+                openAgentPicker({
+                  items: otherAgents,
+                  align: 'right',
+                  footerNote: tap('mcpOnlyFooterHint'),
+                  anchorEl: triggerEl.isConnected ? triggerEl : undefined,
+                  point: { clientX: r.right, clientY: r.bottom + 4 },
+                  onSelect: (id) => void createNoteSideChat({ agent: id }),
+                });
+              },
+            },
+          ]
+        : []),
+      ...(otherHosts.length > 0
+        ? [
+            '-' as const,
+            ...otherHosts.map((h) => ({
+              label: t('aiSideNewOnHost', { host: h.config.name }),
+              icon: h.config.kind === 'local' ? 'laptop' : 'server',
+              run: () => void createNoteSideChat({ hostId: h.config.id }),
+            })),
+          ]
+        : []),
+      {
+        label: t('aiSidePromote'),
+        icon: 'external',
+        run: promoteToFullSession,
+      },
+      '-',
+      {
+        label: txFp('sideChatDelete'),
+        icon: 'trash',
+        danger: true,
+        disabled: !connected,
+        run: () => void deleteCurrentSideChat(),
+      },
+    ];
+    openMenu({ clientX: r.right - 220, clientY: r.bottom + 4 }, items);
+  };
+
+  const liveRunningCount = liveSideChats.filter(
+    (e) => e.info.status === 'running' || e.info.status === 'starting',
+  ).length;
+  const liveAttnCount = liveSideChats.filter(
+    (e) => e.info.pendingPermissions > 0 || e.info.status === 'waiting-permission',
+  ).length;
+
+  const effectiveHostObj = hosts.find((h) => h.config.id === effectiveHostId);
+  const effectiveHostName = effectiveHostObj?.config.name;
+
   const activeBadge = activeInfo
     ? resolveSessionBadge(activeInfo, effectiveAgentsList, effectiveAcpAgents)
     : tool
@@ -737,7 +1005,23 @@ export function NoteAiSidePane({
           return { tool: splitAgentId(tool).tool, label: d.label, color: d.color };
         })()
       : null;
-  const activeToolLabel = activeBadge?.label || (activeInfo ? activeInfo.tool : tool || t('aiSideNoTool'));
+  const activeToolLabel = activeBadge?.label || (activeInfo ? sessionToolLabel(activeInfo, effectiveAcpAgents, effectiveAgentsList) : tool || t('aiSideNoTool'));
+  const activeAuthLabel = effectiveTool
+    ? resolveAgentActiveAuthLabel({
+        caps: effectiveCaps,
+        agents: effectiveAgentsList,
+        tools: effectiveToolsList,
+        agentId: effectiveTool,
+        legacyTool: activeInfo ? activeInfo.tool : splitAgentId(effectiveTool).tool,
+        sessionAccountLabel: activeInfo?.accountLabel,
+        selectedAccountLabel: activeInfo
+          ? accountSummary?.accounts.find((a) => a.id === activeInfo.accountId)?.label
+          : accountSummary?.accounts.find((a) => a.id === accountId)?.label,
+        defaultLabel: txNs('defaultAccount'),
+      })
+    : '';
+  const usageLabel = activeInfo ? fmtCompactUsage(activeInfo.usage) : '';
+  const fullUsageLabel = activeInfo ? fmtUsage(activeInfo.usage) : '';
 
   const innerContent = (
     <>
@@ -759,16 +1043,6 @@ export function NoteAiSidePane({
             <span>{t('aiSideTitle')}</span>
           </span>
           <div className="nai-hd-acts">
-            {activeRef && (
-              <button
-                type="button"
-                className="icon-btn"
-                title={t('aiSideNewThread')}
-                onClick={startNewThread}
-              >
-                <Icon name="plus" size={14} />
-              </button>
-            )}
             <button
               type="button"
               className="icon-btn"
@@ -789,209 +1063,276 @@ export function NoteAiSidePane({
         </div>
       )}
 
-      {/* Compact Tool / Account / Project Directory / Policy Chips */}
-      <div className="nai-subbar">
-        <AgentPicker
-          items={availableAgents}
-          value={tool}
-          disabled={!!activeInfo || availableAgents.length === 0}
-          footerNote={tap('mcpOnlyFooterHint')}
-          onSelect={(tk) => setPickedTool(tk)}
-          renderTrigger={({ open, toggle, ref }) => (
+      {/* Plan A Header: Row 1 (Side-chat Switcher + New + Usage + More) & Row 2 (Account + Dir + Write Policy) */}
+      {activeRef && activeInfo ? (
+        <>
+          <div className="nai-row-primary">
             <button
-              ref={ref}
+              ref={sideTriggerRef}
               type="button"
-              className={`nai-chip${open ? ' active' : ''}`}
-              disabled={!!activeInfo || availableAgents.length === 0}
-              aria-expanded={open}
-              aria-haspopup="dialog"
-              onClick={toggle}
+              className={`nai-picker-btn${sideMenuAnchor ? ' open' : ''}`}
+              aria-expanded={!!sideMenuAnchor}
+              title={t('aiSideMenuTip')}
+              onClick={(e) => {
+                if (sideMenuAnchor) {
+                  setSideMenuAnchor(null);
+                  return;
+                }
+                const r = e.currentTarget.getBoundingClientRect();
+                setSideMenuAnchor({ left: r.left, bottom: r.bottom + 4 });
+              }}
             >
-              {activeBadge ? <ToolBadge tool={activeBadge.tool} size={12} label={activeBadge.label} color={activeBadge.color} /> : null}
-              <span className="truncate">{activeToolLabel}</span>
-              {!activeInfo && availableAgents.length > 1 && <Icon name="down" size={10} />}
+              {liveAttnCount > 0 ? (
+                <span className="wp-side-dot attn" />
+              ) : liveRunningCount > 0 ? (
+                <StatusSpinner size={12} />
+              ) : null}
+              {activeBadge && (
+                <ToolBadge
+                  tool={activeBadge.tool}
+                  size={13}
+                  label={activeBadge.label}
+                  color={activeBadge.color}
+                />
+              )}
+              <span className="truncate">{sideChatTitle(activeInfo)}</span>
+              <span className="nai-count-pill">{liveSideChats.length}</span>
+              <Icon name="down" size={10} />
             </button>
-          )}
-        />
 
-        {canPickAccount && effectiveTool && (
-          <button
-            type="button"
-            className="nai-chip nai-account-chip"
-            disabled={!connected}
-            title={activeInfo ? txSv('switchAccountTitle') : txNs('account')}
-            onClick={(e) => {
-              const r = e.currentTarget.getBoundingClientRect();
-              const snapHost = effectiveHostId;
-              const snapAgent = effectiveTool;
-              const snapSessionId = activeInfo?.id ?? null;
-              const legacyTool = activeInfo ? activeInfo.tool : splitAgentId(snapAgent).tool;
-              void openAgentAuthMenu({
-                hostId: snapHost,
-                agentId: snapAgent,
-                legacyTool,
-                caps: effectiveCaps,
-                anchor: { clientX: r.left, clientY: r.bottom + 4 },
-                session: activeInfo,
-                preloadedAccounts: effectiveCaps.authMode === 'accounts' ? accountSummary?.accounts : undefined,
-                selectedAccountId: activeInfo ? activeInfo.accountId : accountId,
-                activeModel: activeInfo ? activeInfo.model : model || undefined,
-                onPickAccountId: setAccountId,
-                isValid: () =>
-                  authCtxRef.current.mounted &&
-                  authCtxRef.current.hostId === snapHost &&
-                  authCtxRef.current.agentId === snapAgent &&
-                  authCtxRef.current.sessionId === snapSessionId,
-                manageLabel: txNs('manageAccounts'),
-              });
-            }}
-          >
-            <Icon name="key" size={11} />
-            <span className="truncate">
-              {resolveAgentActiveAuthLabel({
-                caps: effectiveCaps,
-                agents: effectiveAgentsList,
-                tools: effectiveToolsList,
-                agentId: effectiveTool,
-                legacyTool: activeInfo ? activeInfo.tool : splitAgentId(effectiveTool).tool,
-                sessionAccountLabel: activeInfo?.accountLabel,
-                selectedAccountLabel: activeInfo
-                  ? accountSummary?.accounts.find((a) => a.id === activeInfo.accountId)?.label
-                  : accountSummary?.accounts.find((a) => a.id === accountId)?.label,
-                defaultLabel: txNs('defaultAccount'),
-              })}
-            </span>
-            <Icon name="down" size={10} />
-          </button>
-        )}
+            {sideMenuAnchor && (
+              <SideChatsMenu
+                hostId={effectiveHostId}
+                entries={liveSideChats}
+                sideChats={liveSideChats.map((e) => e.info)}
+                activeSideKey={activeKey}
+                defaultAgentId={effectiveTool || tool || undefined}
+                requireMcp
+                agentPickerFooterNote={tap('mcpOnlyFooterHint')}
+                showToolBadges
+                connected={connected}
+                anchor={sideMenuAnchor}
+                triggerEl={sideTriggerRef.current}
+                onClose={() => setSideMenuAnchor(null)}
+                onOpenSideChat={(sc, hId) => selectSideChat(hId, sc.id)}
+                onCreateSideChat={(agent) => void createNoteSideChat({ agent })}
+                onDeleteSideChat={(entry) => deleteNoteSideChat(entry.hostId, entry.info)}
+              />
+            )}
 
-        {!mobile && (
-          <button
-            type="button"
-            className="nai-chip"
-            disabled={!!activeInfo}
-            title={cwd}
-            onClick={async (e) => {
-              const recentCwds = Array.from(
-                new Set(
-                  (sessionsByHost[hostId] ?? [])
-                    .filter((s) => isHostSession(s) && s.cwd)
-                    .map((s) => s.cwd),
-                ),
-              ).slice(0, 6);
-              openMenu(e, [
-                ...recentCwds.map((dir) => ({
-                  label: dir.replace(/\\/g, '/').split('/').filter(Boolean).pop() || dir,
-                  icon: 'folder',
-                  active: dir === cwd,
-                  run: () => setPickedCwd(dir),
-                })),
-                ...(recentCwds.length ? (['-'] as const) : []),
-                {
-                  label: t('aiSidePickDir'),
-                  icon: 'edit',
-                  run: async () => {
-                    const next = (await askText({ title: t('aiSidePickDir'), value: cwd }))?.trim();
-                    if (next) setPickedCwd(next);
-                  },
-                },
-                ...(connectedHosts.length > 1
-                  ? [
-                      '-' as const,
-                      ...connectedHosts.map((h) => ({
-                        label: h.config.name,
-                        icon: h.config.kind === 'local' ? 'laptop' : 'server',
-                        active: h.config.id === hostId,
-                        run: () => setPickedHostId(h.config.id),
-                      })),
-                    ]
-                  : []),
-              ]);
-            }}
-          >
-            <Icon name="folder" size={11} />
-            <span className="truncate">{cwdShort}</span>
-            {!activeInfo && <Icon name="down" size={10} />}
-          </button>
-        )}
-
-        <button
-          type="button"
-          className={`nai-chip ${policy === 'confirm' ? 'accent' : 'direct'}`}
-          title={t('aiSidePolicyHint')}
-          onClick={togglePolicy}
-        >
-          <span>{policy === 'confirm' ? t('aiSidePolicyConfirm') : t('aiSidePolicyDirect')}</span>
-        </button>
-
-        {embedded && !mobile && (
-          <div className="nai-sub-acts">
-            {activeRef && (
+            <div className="nai-primary-acts">
               <button
                 type="button"
-                className="icon-btn"
-                style={{ width: 22, height: 22 }}
+                className="icon-btn xs"
+                disabled={!connected || creating || effectiveAvailableAgents.length === 0}
                 title={t('aiSideNewThread')}
-                onClick={startNewThread}
+                aria-label={t('aiSideNewThread')}
+                onClick={() => void createNoteSideChat()}
               >
                 <Icon name="plus" size={13} />
               </button>
+              {isAiSession(activeInfo) && (
+                <button
+                  type="button"
+                  className="nai-usage-btn"
+                  title={fullUsageLabel ? `${txSv('viewSessionUsageAndAccount')} · ${fullUsageLabel}` : txSv('viewSessionUsageAndAccount')}
+                  aria-label={txSv('usage')}
+                  onClick={() => setUsageOpen(true)}
+                >
+                  <Icon name="chart" size={12} />
+                  {usageLabel && <span className="nai-usage-val">{usageLabel}</span>}
+                </button>
+              )}
+              <button
+                type="button"
+                className="icon-btn xs"
+                title={t('more')}
+                aria-label={t('more')}
+                onClick={openMoreMenu}
+              >
+                <Icon name="more" size={13} />
+              </button>
+            </div>
+          </div>
+
+          <div className="nai-row-meta">
+            {canPickAccount && effectiveTool && (
+              <button
+                type="button"
+                className="nai-meta-btn is-account"
+                disabled={!connected}
+                title={txSv('switchAccountTitle')}
+                onClick={openAccountPicker}
+              >
+                <Icon name="key" size={11} />
+                <span className="truncate">{activeAuthLabel}</span>
+                <Icon name="down" size={9} />
+              </button>
             )}
+
             <button
               type="button"
-              className="icon-btn"
-              style={{ width: 22, height: 22 }}
-              title={t('aiSidePromote')}
-              onClick={promoteToFullSession}
+              className={`nai-policy-btn ${policy === 'confirm' ? 'accent' : 'direct'}`}
+              title={t('aiSidePolicyHint')}
+              onClick={togglePolicy}
             >
-              <Icon name="external" size={12} />
+              <span>{policy === 'confirm' ? t('aiSidePolicyConfirm') : t('aiSidePolicyDirect')}</span>
             </button>
           </div>
-        )}
-      </div>
+        </>
+      ) : (
+        <div className="nai-row-meta">
+          {canPickAccount && effectiveTool && (
+            <button
+              type="button"
+              className="nai-meta-btn is-account"
+              disabled={!connected}
+              title={txNs('account')}
+              onClick={openAccountPicker}
+            >
+              <Icon name="key" size={11} />
+              <span className="truncate">{activeAuthLabel}</span>
+              <Icon name="down" size={9} />
+            </button>
+          )}
 
-      {/* Main Message Stream or Empty Onboarding */}
+          {multiHost && effectiveHostName && (
+            <button
+              type="button"
+              className="nai-meta-btn"
+              title={t('aiSideSwitchHost')}
+              onClick={openHostPicker}
+            >
+              <Icon name={effectiveHostObj?.config.kind === 'local' ? 'laptop' : 'server'} size={11} />
+              <span className="truncate">{effectiveHostName}</span>
+              <Icon name="down" size={9} />
+            </button>
+          )}
+
+          <button
+            type="button"
+            className={`nai-policy-btn ${policy === 'confirm' ? 'accent' : 'direct'}`}
+            title={t('aiSidePolicyHint')}
+            onClick={togglePolicy}
+          >
+            <span>{policy === 'confirm' ? t('aiSidePolicyConfirm') : t('aiSidePolicyDirect')}</span>
+          </button>
+        </div>
+      )}
+
+      {/* Main Message Stream or Instant-Start Empty Onboarding */}
       <div className="nai-body">
         {activeRef && activeInfo ? (
-          <ChatView
-            key={skey(activeRef.hostId, activeRef.sessionId)}
-            events={data.events}
-            live={data.live}
-            liveMeta={data.liveMeta}
-            liveThinking={data.liveThinking}
-            liveThinkingMeta={data.liveThinkingMeta}
-            info={activeInfo}
-            hostId={activeRef.hostId}
-            onAnswer={(requestId, optionId, answers) =>
-              rpc(activeRef.hostId, 'session.permission', {
-                sessionId: activeRef.sessionId,
-                requestId,
-                optionId,
-                answers,
-              }).catch(errorToast)
-            }
-            hasMore={data.hasMore}
-            loadingOlder={data.loadingOlder}
-            loading={data.loading}
-            loaded={data.loaded}
-            hydrating={data.hydrating}
-            syncing={data.syncing}
-            subscribed={data.subscribed}
-            contiguousSeq={data.contiguousSeq}
-            maxSeq={data.maxSeq}
-            syncError={data.syncError}
-            onRetrySync={() => void retrySessionSync(activeRef.hostId, activeRef.sessionId)}
-            onLoadOlder={(seq) => loadOlder(activeRef.hostId, activeRef.sessionId, seq).catch(errorToast)}
-            pendingOutside
-            onReedit={(msg) => startReeditToComposer(activeRef.hostId, activeRef.sessionId, msg)}
-          />
+          !hasVisibleEvents &&
+          !busy &&
+          activeInfo.status !== 'error' &&
+          activeInfo.status !== 'exited' &&
+          data.live.size === 0 &&
+          data.liveThinking.size === 0 &&
+          sideSyncState.phase === 'none' ? (
+            <div className="nai-empty">
+              <div className="nai-empty-ic">
+                {activeBadge ? (
+                  <ToolBadge
+                    tool={activeBadge.tool}
+                    size={18}
+                    label={activeBadge.label}
+                    color={activeBadge.color}
+                  />
+                ) : (
+                  <Icon name="sideChat" size={18} />
+                )}
+              </div>
+              <div className="nai-empty-title">{t('aiSideReadyTitle', { tool: activeToolLabel })}</div>
+              <p className="nai-empty-desc">{t('aiSideReadyDesc')}</p>
+            </div>
+          ) : (
+            <ChatView
+              key={skey(activeRef.hostId, activeRef.sessionId)}
+              events={data.events}
+              live={data.live}
+              liveMeta={data.liveMeta}
+              liveThinking={data.liveThinking}
+              liveThinkingMeta={data.liveThinkingMeta}
+              info={activeInfo}
+              hostId={activeRef.hostId}
+              onAnswer={(requestId, optionId, answers) =>
+                rpc(activeRef.hostId, 'session.permission', {
+                  sessionId: activeRef.sessionId,
+                  requestId,
+                  optionId,
+                  answers,
+                }).catch(errorToast)
+              }
+              hasMore={data.hasMore}
+              loadingOlder={data.loadingOlder}
+              loading={data.loading}
+              loaded={data.loaded}
+              hydrating={data.hydrating}
+              syncing={data.syncing}
+              subscribed={data.subscribed}
+              contiguousSeq={data.contiguousSeq}
+              maxSeq={data.maxSeq}
+              syncError={data.syncError}
+              onRetrySync={() => void retrySessionSync(activeRef.hostId, activeRef.sessionId)}
+              onLoadOlder={(seq) => loadOlder(activeRef.hostId, activeRef.sessionId, seq).catch(errorToast)}
+              pendingOutside
+              onReedit={(msg) => startReeditToComposer(activeRef.hostId, activeRef.sessionId, msg)}
+            />
+          )
         ) : (
           <div className="nai-empty">
             <div className="nai-empty-ic">
               <Icon name="sideChat" size={18} />
             </div>
             <div className="nai-empty-title">{t('aiSideEmptyTitle')}</div>
-            <p className="nai-empty-desc">{t('aiSideEmptyDesc')}</p>
+            <p className="nai-empty-desc">{hostId && tool ? t('aiSideEmptyDesc') : t('aiSideNoHost')}</p>
+            {hostId && tool && activeBadge && (
+              <div className="bs-copilot-cta-row">
+                <button
+                  type="button"
+                  className="bs-copilot-cta-main"
+                  disabled={!connected || creating}
+                  onClick={() => void createNoteSideChat({ agent: tool })}
+                >
+                  <ToolBadge
+                    tool={activeBadge.tool}
+                    size={15}
+                    label={activeBadge.label}
+                    color={activeBadge.color}
+                  />
+                  <span className="truncate">{tap('startWithAgent', { name: activeToolLabel })}</span>
+                </button>
+                {availableAgents.length > 1 && (
+                  <AgentPicker
+                    items={availableAgents}
+                    value={tool}
+                    align="right"
+                    disabled={!connected || creating}
+                    footerNote={tap('mcpOnlyFooterHint')}
+                    onSelect={(id) => {
+                      setPickedTool(id);
+                      void createNoteSideChat({ agent: id });
+                    }}
+                    renderTrigger={({ open, toggle, ref }) => (
+                      <button
+                        ref={ref}
+                        type="button"
+                        className="bs-copilot-cta-pick"
+                        disabled={!connected || creating}
+                        aria-expanded={open}
+                        aria-haspopup="dialog"
+                        aria-label={tap('switchAgent')}
+                        title={tap('switchAgent')}
+                        onClick={toggle}
+                      >
+                        <Icon name="down" size={12} />
+                      </button>
+                    )}
+                  />
+                )}
+              </div>
+            )}
           </div>
         )}
 
@@ -1094,7 +1435,7 @@ export function NoteAiSidePane({
         </div>
       )}
 
-      {/* Selection Reference Chip + Quick Intents + Composer */}
+      {/* Selection Reference Chip + Quick Intents + Live Composer */}
       <div className="nai-comp-wrap">
         {selection && (
           <div className="nai-sel-pill">
@@ -1106,10 +1447,20 @@ export function NoteAiSidePane({
                 preview: selection.text.replace(/\s+/g, ' ').slice(0, 34),
               })}
             </span>
-            <button type="button" className="icon-btn" style={{ width: 18, height: 18 }} onClick={onClearSelection} aria-label={t('close')}>
+            <button
+              type="button"
+              className="icon-btn"
+              style={{ width: 18, height: 18 }}
+              onClick={onClearSelection}
+              aria-label={t('close')}
+            >
               <Icon name="x" size={10} />
             </button>
           </div>
+        )}
+
+        {(!activeRef || !activeInfo) && (
+          <div className="nai-empty-quick-hint">{t('aiSideEmptyQuickHint')}</div>
         )}
 
         <div className="nai-quick-pills">
@@ -1118,7 +1469,7 @@ export function NoteAiSidePane({
               key={q.label}
               type="button"
               className="nai-qpill"
-              disabled={creating || !hostId || !tool}
+              disabled={creating || (activeRef && activeInfo ? !connected : !connected || !hostId || !tool)}
               onClick={() => void sendQuickIntent(q.prompt)}
             >
               {q.label}
@@ -1126,7 +1477,7 @@ export function NoteAiSidePane({
           ))}
         </div>
 
-        {activeRef && activeInfo ? (
+        {activeRef && activeInfo && (
           <div className="nai-live-composer">
             <LimitDock hostId={activeRef.hostId} info={activeInfo} connected={connected} />
             <Composer
@@ -1149,145 +1500,27 @@ export function NoteAiSidePane({
               onInterrupt={() =>
                 rpc(activeRef.hostId, 'session.interrupt', { sessionId: activeRef.sessionId }).catch(errorToast)
               }
+              onRename={renameCurrentSideChat}
               transformSend={(txt) => formatPromptWithSelection(txt)}
               onAfterSend={() => onClearSelection()}
             />
-            {!mobile && <StatusLine hostId={activeRef.hostId} info={activeInfo} events={data.events} compact />}
+            {!mobile && (
+              <StatusLine
+                hostId={activeRef.hostId}
+                info={activeInfo}
+                events={data.events}
+                compact
+                onClick={isAiSession(activeInfo) ? () => setUsageOpen(true) : undefined}
+              />
+            )}
             <MobileSubagentDrawer hostId={activeRef.hostId} info={activeInfo} />
-          </div>
-        ) : (
-          <div
-            className={`composer nai-draft-box ${draftDrag ? 'drag' : ''}`}
-            onDragOver={(e) => {
-              const isLocalDraftHost = hosts.find((h) => h.config.id === hostId)?.config.kind === 'local';
-              if (supportsLocalDropPaths() && isLocalDraftHost && !creating && hostId && tool && hasExternalFiles(e.dataTransfer)) {
-                e.preventDefault();
-                e.dataTransfer.dropEffect = 'copy';
-                setDraftDrag(true);
-              }
-            }}
-            onDragLeave={(e) => {
-              if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDraftDrag(false);
-            }}
-            onDrop={(e) => {
-              setDraftDrag(false);
-              if (!hasExternalFiles(e.dataTransfer)) return;
-              const isLocalDraftHost = hosts.find((h) => h.config.id === hostId)?.config.kind === 'local';
-              if (!supportsLocalDropPaths() || !isLocalDraftHost || creating || !hostId || !tool) return;
-              e.preventDefault();
-              const entries = extractDroppedEntries(e.dataTransfer);
-              if (!entries.length) return;
-              const focusIntent = focusGuard.beginFocusIntent({
-                activateWindow: true,
-                dropPoint: { x: e.clientX, y: e.clientY },
-              });
-              const fs = entries.map((x) => x.file);
-              const originNoteKey = noteKeyRef.current;
-              const originHostId = hostId;
-              const originGen = draftDropGenRef.current;
-              void resolveDroppedLocalPaths(fs).then((resolved) => {
-                if (
-                  !resolved ||
-                  !mountedRef.current ||
-                  noteKeyRef.current !== originNoteKey ||
-                  draftHostIdRef.current !== originHostId ||
-                  draftDropGenRef.current !== originGen ||
-                  creatingRef.current ||
-                  activeRefStateRef.current
-                ) {
-                  return;
-                }
-                const refs = resolved.filter((r): r is { path: string; isDir: boolean } => Boolean(r?.path)).map((r) => refOf(r.path));
-                if (refs.length) {
-                  imeQueue.enqueueOrRun(refs.join(''), focusIntent.isActive(), applyDraftInsertNow);
-                }
-              });
-            }}
-          >
-            <textarea
-              ref={inputRef}
-              rows={mobile ? 2 : 3}
-              value={draftPrompt}
-              placeholder={hostId && tool ? t('aiSidePlaceholder') : t('aiSideNoHost')}
-              disabled={creating || !hostId || !tool}
-              onChange={(e) => {
-                draftPromptRef.current = e.target.value;
-                setDraftPrompt(e.target.value);
-              }}
-              onCompositionStart={() => imeQueue.onCompositionStart()}
-              onCompositionEnd={() => imeQueue.onCompositionEnd((combined, focus) => applyDraftInsertNow(combined, focus))}
-              onFocus={() => imeQueue.onFocus?.()}
-              onBlur={() => imeQueue.onBlur((combined, focus) => applyDraftInsertNow(combined, focus))}
-              onKeyDown={(e) => {
-                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                if (e.key === 'Tab' && e.shiftKey && tool) {
-                  e.preventDefault();
-                  setPerm(nextPerm(tool, 'structured', perm, effectiveAgentsList));
-                  return;
-                }
-                if (e.key === 'Enter' && !e.shiftKey && !mobile) {
-                  e.preventDefault();
-                  void startAndSend(flushDraftIme());
-                }
-              }}
-            />
-            <div className="composer-tools nai-draft-tools">
-              {tool && (
-                <PermPicker
-                  tool={tool}
-                  agents={effectiveAgentsList}
-                  mode="structured"
-                  value={perm}
-                  onChange={setPerm}
-                  open={permOpen}
-                  setOpen={setPermOpen}
-                />
-              )}
-              <span className="composer-spacer" />
-              {tool && (
-                <ModelMenu
-                  tool={tool}
-                  agents={effectiveAgentsList}
-                  model={model}
-                  effort={sendEffort}
-                  models={modelList}
-                  portal
-                  resetKey={`${hostId}/${tool}`}
-                  configOptions={shownConfig}
-                  configPending={!!cursorModel && cfgOptions === null}
-                  onModel={(id) => {
-                    setModel(id);
-                    const m = modelList?.find((x) => x.id === id);
-                    if (effort && m && !(m.efforts ?? []).includes(effort)) setEffort('');
-                  }}
-                  onEffort={setEffort}
-                  onConfig={(id, value) => setConfig((c) => ({ ...c, [id]: value }))}
-                  onCustom={async () => {
-                    const v = (
-                      await askText({
-                        title: txNs('model'),
-                        value: model,
-                        placeholder: txNs('leaveEmptyForToolDefault'),
-                      })
-                    )?.trim();
-                    if (v !== undefined) setModel(v);
-                  }}
-                />
-              )}
-              <button
-                type="button"
-                className={`send-btn ${creating ? 'loading' : ''}`}
-                disabled={creating || !draftPrompt.trim() || !hostId || !tool}
-                onClick={() => void startAndSend(flushDraftIme())}
-                aria-label={t('aiSideSend')}
-                title={t('aiSideSend')}
-              >
-                {creating ? <span className="spinner send-spin" /> : <Icon name="arrowUp" size={16} />}
-              </button>
-            </div>
           </div>
         )}
       </div>
+
+      {usageOpen && activeRef && activeInfo && (
+        <UsageDialog hostId={activeRef.hostId} info={activeInfo} onClose={() => setUsageOpen(false)} />
+      )}
     </>
   );
 

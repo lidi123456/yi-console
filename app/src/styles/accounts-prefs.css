@@ -1469,6 +1469,14 @@
   min-height: 18px;
   font-variant-numeric: tabular-nums;
 }
+.status-line-clickable {
+  cursor: pointer;
+  border-radius: 4px;
+  transition: color 120ms ease;
+}
+.status-line-clickable:hover {
+  color: var(--text-2);
+}
 .status-line .sl-cmd {
   font-family: var(--mono);
   font-size: 11.5px;

@@ -596,6 +596,16 @@ export function fmtUsage(u?: Usage): string {
   return parts.join(' · ');
 }
 
+/** Ultra-compact single-metric usage badge for narrow side-chat headers (full breakdown goes in tooltip / UsageDialog). */
+export function fmtCompactUsage(u?: Usage): string {
+  if (!u) return '';
+  const tokens = u.inputTokens + u.outputTokens + u.cacheReadTokens + u.cacheWriteTokens;
+  if (tokens) return fmtTokens(tokens);
+  if (u.costUsd) return `$${u.costUsd.toFixed(u.costUsd < 1 ? 3 : 2)}`;
+  if (u.credits) return `${u.credits.toFixed(1)}c`;
+  return '';
+}
+
 const STATUS_LABEL_KEYS: Record<SessionStatus, 'statusStarting' | 'statusIdle' | 'statusRunning' | 'statusWaitingPermission' | 'statusExited' | 'statusError'> = {
   starting: 'statusStarting',
   idle: 'statusIdle',

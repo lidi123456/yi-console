@@ -67,6 +67,16 @@
   overflow-y: auto;
 }
 
+.modal-bg.usage-dlg-bg {
+  /* Sit above mobile right-dock (55), AI bottom sheet (60), and FilePanel layers */
+  z-index: 120;
+}
+
+.modal-bg.acc-modal-bg {
+  /* Sit above UsageDialog (120) and mobile sheets (60), below confirm dialogs (500) and toasts (600) */
+  z-index: 140;
+}
+
 .modal {
   background: var(--panel);
   border-radius: 14px;

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type MouseEvent } from 'react';
+import { createPortal } from 'react-dom';
 import { resolveHostAgentCatalog } from '../agentCatalog';
 import { writeClipboard } from '../clipboard';
 import { getT, trErr, useLang } from '../i18n';
@@ -700,8 +701,8 @@ export function AccountManagerModal({
 
   const curCount = countFor(tool);
 
-  return (
-    <div className="modal-bg" onMouseDown={() => { if (!layer && !providerLayerOpen) onClose(); }}>
+  return createPortal(
+    <div className="modal-bg acc-modal-bg" onMouseDown={() => { if (!layer && !providerLayerOpen) onClose(); }}>
       <div className="modal acc2" role="dialog" onMouseDown={(e) => e.stopPropagation()}>
         <AgentRailList
           className="acc2-rail"
@@ -1095,6 +1096,7 @@ export function AccountManagerModal({
         )}
         {layer?.k === 'export' && <ExportDialog text={layer.text} onClose={() => setLayer(null)} />}
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

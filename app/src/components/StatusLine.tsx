@@ -158,12 +158,14 @@ export function StatusLine({
   events,
   compact = false,
   reserveSpace = false,
+  onClick,
 }: {
   hostId: string;
   info: SessionInfo;
   events: HubEvent[];
   compact?: boolean;
   reserveSpace?: boolean;
+  onClick?: () => void;
 }) {
   useLang();
   const [cfg, setCfg] = useState<StatusLineSettings | null>(null);
@@ -297,7 +299,23 @@ export function StatusLine({
         : t('rightSideFromStatuslineCommand')
       : fullTitle || undefined;
   return (
-    <div className="status-line" title={title}>
+    <div
+      className={`status-line${onClick ? ' status-line-clickable' : ''}`}
+      title={title}
+      role={onClick ? 'button' : undefined}
+      tabIndex={onClick ? 0 : undefined}
+      onClick={onClick}
+      onKeyDown={
+        onClick
+          ? (e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                onClick();
+              }
+            }
+          : undefined
+      }
+    >
       {builtin.trim() && (
         <span className="sl-builtin">
           {!compact && cfg.template.includes('{command}') ? <Ansi text={builtin} /> : builtin}

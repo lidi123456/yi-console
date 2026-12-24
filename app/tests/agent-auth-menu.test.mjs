@@ -293,6 +293,7 @@ test('unified auth menu modules contain zero concrete agent ID branches', () => 
   }
   for (const rel of [
     'components/SessionView.tsx',
+    'components/SideChatTab.tsx',
     'components/NewSession.tsx',
     'components/SessionActions.ts',
     'components/LimitDock.tsx',

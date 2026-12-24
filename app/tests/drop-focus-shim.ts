@@ -77,16 +77,22 @@ const tauriInternals = {
         if (method === 'session.attachAppend') {
           return { ok: true };
         }
-        if (method === 'tools.models') {
+        if (method === 'tools.models' || method === 'agents.models') {
           return [
             { id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6', efforts: ['low', 'medium', 'high'], defaultEffort: 'medium' },
           ];
         }
-        if (method === 'tools.accounts.list') {
-          return { tools: [] };
+        if (method === 'tools.accounts.list' || method === 'agents.accounts.list') {
+          return { agents: [], tools: [] };
         }
         if (method === 'session.commands') {
           return [];
+        }
+        if (method === 'session.subscribe' || method === 'session.events') {
+          return { events: [], hasMore: false, oldestSeq: 0, latestSeq: 0, maxSeq: 0 };
+        }
+        if (method === 'settings.get') {
+          return { statusLine: { items: ['model', 'context', 'tokens'], template: '', command: '', useClaude: false } };
         }
         if (method === 'session.send') {
           return { ok: true };

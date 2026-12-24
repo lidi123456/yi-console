@@ -368,21 +368,21 @@ try {
     pass('6. NewSession external file + image drop focuses textarea', `value="${val6}"`);
 
     // =========================================================================
-    // Scenario 7: NoteAiSidePane draft box external file drop & immediate typing
+    // Scenario 7: NoteAiSidePane live Composer external file drop & immediate typing
     // =========================================================================
     await page.evaluate(() => {
       window.setDropFocusTab('note-ai');
     });
-    const noteTa = page.locator('.nai-draft-box textarea');
+    const noteTa = page.locator('.nai-live-composer textarea');
     await noteTa.waitFor();
     await blurBtn.click();
     const beforeCalls7 = await page.evaluate(() => window.__dropFocusTelemetry.focusMainWindowCalls);
 
-    await dispatchExternalDrop(page, '.nai-draft-box', [
+    await dispatchExternalDrop(page, '.nai-live-composer .composer', [
       { name: 'design-note.md', type: 'text/markdown', text: '# Design Note' },
     ]);
     await page.waitForFunction(() =>
-      document.querySelector('.nai-draft-box textarea')?.value.includes('@D:\\workspace\\design-note.md '),
+      document.querySelector('.nai-live-composer textarea')?.value.includes('@D:\\workspace\\design-note.md '),
     );
     await page.waitForTimeout(80);
     assert.equal(
@@ -390,15 +390,15 @@ try {
       beforeCalls7 + 1,
     );
     assert.equal(
-      await page.evaluate(() => document.activeElement === document.querySelector('.nai-draft-box textarea')),
+      await page.evaluate(() => document.activeElement === document.querySelector('.nai-live-composer textarea')),
       true,
-      'NoteAiSidePane draft drop must focus textarea',
+      'NoteAiSidePane live Composer drop must focus textarea',
     );
     await page.keyboard.type('把这份参考文档的核心要点整理到当前笔记中');
     const val7 = await noteTa.inputValue();
     assert.equal(val7, '@D:\\workspace\\design-note.md 把这份参考文档的核心要点整理到当前笔记中');
-    await saveShot(page, '04-note-ai-draft-drop-focus.png');
-    pass('7. NoteAiSidePane draft drop focuses textarea', `value="${val7}"`);
+    await saveShot(page, '04-note-ai-live-drop-focus.png');
+    pass('7. NoteAiSidePane live Composer drop focuses textarea', `value="${val7}"`);
 
     assert.deepEqual(errors, [], `unexpected page errors: ${errors.join('; ')}`);
     await ctx.close();

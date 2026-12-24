@@ -418,8 +418,8 @@ try {
     const copPage = await browser.newPage({ viewport: { width: 920, height: 760 }, deviceScaleFactor: 1.5, locale: 'zh-CN' });
     trackErrors(copPage, errors);
     await copPage.goto(`${BASE}?scene=copilot&theme=light&lang=zh`, { waitUntil: 'networkidle' });
-    await copPage.waitForSelector('.bs-copilot-cta-pick');
-    await copPage.locator('.bs-copilot-cta-pick').click();
+    await copPage.waitForSelector('.bs-copilot-drawer .bs-copilot-cta-pick');
+    await copPage.locator('.bs-copilot-drawer .bs-copilot-cta-pick').click();
     await copPage.waitForSelector('[data-agent-picker]');
     const copItems = await copPage.locator('[data-agent-picker] .ap-item').allInnerTexts();
     assert.ok(copItems.some((t) => t.includes('GitHub Copilot')), 'BrowserCopilot must include passMcpServers:true custom ACP');
@@ -433,19 +433,22 @@ try {
     assert.equal(copCreate?.params?.tool, 'acp', 'BrowserCopilot session.create must dual-write tool: acp');
     assert.equal(copCreate?.params?.acpAgentId, 'copilot', 'BrowserCopilot session.create must dual-write acpAgentId: copilot');
 
-    // NoteAiSidePane picker -> also excludes Trae Agent, includes GitHub Copilot, and dual-writes agents.models
-    await copPage.locator('.nai-chip[aria-haspopup="dialog"]').first().click();
+    // NoteAiSidePane picker -> also excludes Trae Agent, includes GitHub Copilot, and dual-writes session.create
+    await copPage.evaluate(() => {
+      window.__RPC_LOG__.length = 0;
+    });
+    await copPage.locator('.nai-pane .bs-copilot-cta-pick[aria-haspopup="dialog"]').first().click();
     await copPage.waitForSelector('[data-agent-picker]');
     const noteItems = await copPage.locator('[data-agent-picker] .ap-item').allInnerTexts();
     assert.ok(noteItems.some((t) => t.includes('GitHub Copilot')), 'NoteAiSidePane must include passMcpServers:true custom ACP');
     assert.ok(!noteItems.some((t) => t.includes('Trae Agent')), 'NoteAiSidePane must exclude passMcpServers:false custom ACP');
     await copPage.locator('[data-agent-picker] .ap-item', { hasText: 'GitHub Copilot' }).click();
     await copPage.waitForTimeout(200);
-    const noteModels = await copPage.evaluate(() =>
-      window.__RPC_LOG__.find((r) => (r.method === 'agents.models' || r.method === 'tools.models') && r.params?.agent === 'acp:copilot'),
+    const noteCreate = await copPage.evaluate(() =>
+      window.__RPC_LOG__.find((r) => r.method === 'session.create' && r.params?.agent === 'acp:copilot'),
     );
-    assert.equal(noteModels?.params?.tool, 'acp', 'NoteAiSidePane agents.models must dual-write tool: acp');
-    assert.equal(noteModels?.params?.acpAgentId, 'copilot', 'NoteAiSidePane agents.models must dual-write acpAgentId: copilot');
+    assert.equal(noteCreate?.params?.tool, 'acp', 'NoteAiSidePane session.create must dual-write tool: acp');
+    assert.equal(noteCreate?.params?.acpAgentId, 'copilot', 'NoteAiSidePane session.create must dual-write acpAgentId: copilot');
     await copPage.close();
 
     // ---- 10. BotAvatarModal & Overlay Dialog + AgentPicker Escape Isolation ----

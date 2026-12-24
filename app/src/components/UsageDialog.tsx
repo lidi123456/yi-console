@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useBack } from '../back';
 import { getT, trErr } from '../i18n';
 import { isUnknownMethod } from '../rpcError';
@@ -8,7 +9,7 @@ import { isAiSession, resolveSessionBadge, sessionAgentId, sessionToolLabel, typ
 import { fmtTokens } from '../util';
 import { isAccountManagerOpen, openAccountManager } from './AccountManagerModal';
 import { Icon, ToolBadge } from './Icon';
-import { errText, QuotaBody } from './StatsView';
+import { QuotaBody, quotaErrText as errText } from './QuotaBody';
 
 const t = getT('usageDialog');
 
@@ -127,8 +128,8 @@ export function UsageDialog({ hostId, info, onClose }: { hostId: string; info: S
   if (info.contextPercent != null) rows.push([t('context'), `${Math.round(info.contextPercent)}%`]);
   if (info.model) rows.push([t('model'), info.model]);
 
-  return (
-    <div className="modal-bg" onClick={onClose}>
+  return createPortal(
+    <div className="modal-bg usage-dlg-bg" onClick={onClose}>
       <div className="modal usage-dlg" onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <h3>{t('usage')}</h3>
@@ -282,6 +283,7 @@ export function UsageDialog({ hostId, info, onClose }: { hostId: string; info: S
           );
         })()}
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

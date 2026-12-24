@@ -74,6 +74,23 @@ const REMOTE_SESSION: SessionInfo = {
   cwd: '/home/dev/project',
 };
 
+const NOTE_COPILOT_SESSION: SessionInfo = {
+  ...LOCAL_SESSION,
+  id: 'drop-focus-note-sc1',
+  sideChat: true,
+  title: '笔记 AI 旁路',
+  cwd: 'D:\\notes-vault',
+  lastSeq: 0,
+  usage: {
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    costUsd: 0,
+    credits: 0,
+  },
+};
+
 const EVENTS: HubEvent[] = [
   {
     seq: 1,
@@ -113,7 +130,17 @@ const NOTE_DETAIL: NoteDetail = {
     updatedAt: 1733700000000,
     sizeBytes: 1024,
     etag: 'e2e-etag-1',
-    sessions: [],
+    sessions: [
+      {
+        id: 'lnk-drop-1',
+        hostId: 'local',
+        sessionId: NOTE_COPILOT_SESSION.id,
+        role: 'copilot',
+        titleSnapshot: NOTE_COPILOT_SESSION.title,
+        toolSnapshot: 'claude',
+        createdAt: 1733700000000,
+      },
+    ],
     inTrash: false,
   },
   body: '# 拖拽文件焦点恢复设计\n\n支持拖拽本地文件到笔记 AI 侧栏后立即继续输入。',
@@ -130,7 +157,7 @@ setState({
   hostsLoaded: true,
   transport: 'open',
   sessions: {
-    local: [LOCAL_SESSION],
+    local: [LOCAL_SESSION, NOTE_COPILOT_SESSION],
     'remote-ssh': [REMOTE_SESSION],
   },
 });
@@ -416,7 +443,7 @@ function Fixture() {
             <div style={{ flex: 1, padding: '24px 32px', borderRight: '1px solid var(--border)' }}>
               <h2 style={{ margin: '0 0 12px', fontSize: 20 }}>拖拽文件焦点恢复设计</h2>
               <p className="muted" style={{ fontSize: 14, lineHeight: 1.7 }}>
-                右侧是真实的 NoteAiSidePane 草稿输入框。拖入本地文件后，窗口与输入框立即聚焦，用户可直接继续打字无需重新点击。
+                右侧是真实的 NoteAiSidePane 实时 Composer 输入框。拖入本地文件后，窗口与输入框立即聚焦，用户可直接继续打字无需重新点击。
               </p>
             </div>
             <div style={{ width: 420, display: 'flex', flexDirection: 'column', minHeight: 0 }}>
