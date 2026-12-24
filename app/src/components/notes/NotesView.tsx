@@ -292,10 +292,12 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
 
   const { draggingPane, startPaneResize, startSplitRatioResize } = useNotesLayoutResize({
     narrow,
+    suspended: displayMode === 'kanban',
     splitRef,
     panesRowRef,
     listCollapsed,
     listWidth,
+    splitOpen: effectiveSplit,
     dockOpen,
     hasActiveDetail: Boolean(activeDetail),
     dockWidth,
@@ -1879,7 +1881,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
                 aria-orientation="vertical"
                 aria-label={t('resizePane')}
                 title={t('resizePaneHint')}
-                onMouseDown={(e) =>
+                onPointerDown={(e) =>
                   startPaneResize(e, 'list', listWidth, LIST_WIDTH_MIN, LIST_WIDTH_MAX, 1, setListWidth)
                 }
                 onDoubleClick={() => setListWidth(LIST_WIDTH_DEFAULT)}
@@ -2037,7 +2039,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
                       aria-orientation="vertical"
                       aria-label={t('resizePane')}
                       title={t('resizePaneHint')}
-                      onMouseDown={startSplitRatioResize}
+                      onPointerDown={startSplitRatioResize}
                       onDoubleClick={() => setSplitRatio(0.5)}
                     />
                     <div className="ne-pane-slot grow">
@@ -2135,7 +2137,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
                 aria-orientation="vertical"
                 aria-label={t('resizePane')}
                 title={t('resizePaneHint')}
-                onMouseDown={(e) =>
+                onPointerDown={(e) =>
                   startPaneResize(e, 'dock', dockWidth, DOCK_WIDTH_MIN, DOCK_WIDTH_MAX, -1, setDockWidth)
                 }
                 onDoubleClick={() => setDockWidth(DOCK_WIDTH_DEFAULT)}

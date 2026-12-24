@@ -31,6 +31,10 @@ body.resizing-y {
   user-select: none;
 }
 
+body.resizing-y iframe {
+  pointer-events: none;
+}
+
 .term-panel-head {
   display: flex;
   align-items: center;

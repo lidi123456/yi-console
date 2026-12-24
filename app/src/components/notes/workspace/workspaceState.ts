@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type RefObject } from 'react';
+import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type RefObject } from 'react';
 import { extractNoteImageRefs } from '../../../contextRefs';
 import { getT } from '../../../i18n';
 import type { FolderNode, NoteDetail, PendingWrite } from '../../../notes';
@@ -246,10 +246,12 @@ export function formatActiveScopeChip(scope: ScopeFilter): string | null {
 
 export function useNotesLayoutResize(opts: {
   narrow: boolean;
+  suspended?: boolean;
   splitRef: RefObject<HTMLDivElement | null>;
   panesRowRef: RefObject<HTMLDivElement | null>;
   listCollapsed: boolean;
   listWidth: number;
+  splitOpen: boolean;
   dockOpen: boolean;
   hasActiveDetail: boolean;
   dockWidth: number;
@@ -259,8 +261,106 @@ export function useNotesLayoutResize(opts: {
   const cleanupRef = useRef<(() => void) | null>(null);
   useEffect(() => () => cleanupRef.current?.(), []);
 
+  // Tear down an active drag immediately if its resizer unmounts due to viewport narrowing,
+  // panel toggle shortcuts, Kanban switch, or closing/deleting the active note.
+  useEffect(() => {
+    if (!draggingPane) return;
+    const inactive =
+      opts.narrow ||
+      opts.suspended ||
+      (draggingPane === 'list' && opts.listCollapsed) ||
+      (draggingPane === 'split' && !opts.splitOpen) ||
+      (draggingPane === 'dock' && (!opts.dockOpen || !opts.hasActiveDetail));
+    if (inactive) cleanupRef.current?.();
+  }, [
+    draggingPane,
+    opts.narrow,
+    opts.suspended,
+    opts.listCollapsed,
+    opts.splitOpen,
+    opts.dockOpen,
+    opts.hasActiveDetail,
+  ]);
+
+  const beginDrag = (
+    e: ReactPointerEvent<HTMLDivElement>,
+    pane: 'list' | 'dock' | 'split',
+    onDragMove: (ev: PointerEvent) => void,
+  ) => {
+    if (opts.narrow || opts.suspended || e.button !== 0) return;
+    e.preventDefault();
+    cleanupRef.current?.();
+
+    const handle = e.currentTarget;
+    const pointerId = e.pointerId;
+    let captured = false;
+    if (typeof pointerId === 'number' && typeof handle.setPointerCapture === 'function') {
+      try {
+        handle.setPointerCapture(pointerId);
+        captured = typeof handle.hasPointerCapture === 'function' ? handle.hasPointerCapture(pointerId) : true;
+      } catch {
+        captured = false;
+      }
+    }
+
+    const target: EventTarget = captured ? handle : window;
+    let done = false;
+
+    setDraggingPane(pane);
+    document.body.classList.add('resizing');
+
+    const onMove = (ev: Event) => {
+      const pe = ev as PointerEvent;
+      if (typeof pointerId === 'number' && typeof pe.pointerId === 'number' && pe.pointerId !== pointerId) return;
+      onDragMove(pe);
+    };
+    const onEnd = (ev: Event) => {
+      const pe = ev as PointerEvent;
+      if (typeof pointerId === 'number' && typeof pe.pointerId === 'number' && pe.pointerId !== pointerId) return;
+      cleanup();
+    };
+    const cleanup = () => {
+      if (done) return;
+      done = true;
+      target.removeEventListener('pointermove', onMove);
+      target.removeEventListener('pointerup', onEnd);
+      target.removeEventListener('pointercancel', onEnd);
+      if (captured) {
+        window.removeEventListener('pointerup', onEnd);
+        window.removeEventListener('pointercancel', onEnd);
+        handle.removeEventListener('lostpointercapture', onEnd);
+        window.removeEventListener('lostpointercapture', onEnd);
+        try {
+          if (typeof pointerId === 'number' && handle.hasPointerCapture?.(pointerId)) {
+            handle.releasePointerCapture(pointerId);
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+      window.removeEventListener('blur', cleanup);
+      document.body.classList.remove('resizing');
+      setDraggingPane(null);
+      if (cleanupRef.current === cleanup) cleanupRef.current = null;
+    };
+
+    cleanupRef.current = cleanup;
+    target.addEventListener('pointermove', onMove);
+    target.addEventListener('pointerup', onEnd);
+    target.addEventListener('pointercancel', onEnd);
+    if (captured) {
+      // Keep window-level fallback listeners so detaching the handle mid-drag (which routes
+      // implicit lostpointercapture to document -> window) never strands body.resizing.
+      window.addEventListener('pointerup', onEnd);
+      window.addEventListener('pointercancel', onEnd);
+      handle.addEventListener('lostpointercapture', onEnd);
+      window.addEventListener('lostpointercapture', onEnd);
+    }
+    window.addEventListener('blur', cleanup);
+  };
+
   const startPaneResize = (
-    e: ReactMouseEvent,
+    e: ReactPointerEvent<HTMLDivElement>,
     pane: 'list' | 'dock',
     startW: number,
     minW: number,
@@ -268,9 +368,6 @@ export function useNotesLayoutResize(opts: {
     dir: 1 | -1,
     apply: (w: number) => void,
   ) => {
-    if (opts.narrow) return;
-    e.preventDefault();
-    cleanupRef.current?.();
     const startX = e.clientX;
     const splitW = opts.splitRef.current?.getBoundingClientRect().width ?? window.innerWidth;
     const otherW =
@@ -278,53 +375,21 @@ export function useNotesLayoutResize(opts: {
       (pane !== 'dock' && opts.dockOpen && opts.hasActiveDetail ? opts.dockWidth : 0);
     const dynamicMax = Math.max(minW, Math.min(maxW, splitW - otherW - EDITOR_MIN_WIDTH));
 
-    setDraggingPane(pane);
-    document.body.classList.add('resizing');
-
-    const onMove = (ev: MouseEvent) => {
+    beginDrag(e, pane, (ev) => {
       const delta = (ev.clientX - startX) * dir;
       apply(clampNum(startW + delta, minW, dynamicMax));
-    };
-    const cleanup = () => {
-      window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', cleanup);
-      window.removeEventListener('blur', cleanup);
-      document.body.classList.remove('resizing');
-      setDraggingPane(null);
-      if (cleanupRef.current === cleanup) cleanupRef.current = null;
-    };
-    cleanupRef.current = cleanup;
-    window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', cleanup);
-    window.addEventListener('blur', cleanup);
+    });
   };
 
-  const startSplitRatioResize = (e: ReactMouseEvent) => {
-    if (opts.narrow || !opts.panesRowRef.current) return;
-    e.preventDefault();
-    cleanupRef.current?.();
+  const startSplitRatioResize = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!opts.panesRowRef.current) return;
     const rect = opts.panesRowRef.current.getBoundingClientRect();
     if (rect.width <= 0) return;
 
-    setDraggingPane('split');
-    document.body.classList.add('resizing');
-
-    const onMove = (ev: MouseEvent) => {
+    beginDrag(e, 'split', (ev) => {
       const ratio = (ev.clientX - rect.left) / rect.width;
       opts.setSplitRatio(Math.max(0.28, Math.min(0.72, ratio)));
-    };
-    const cleanup = () => {
-      window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', cleanup);
-      window.removeEventListener('blur', cleanup);
-      document.body.classList.remove('resizing');
-      setDraggingPane(null);
-      if (cleanupRef.current === cleanup) cleanupRef.current = null;
-    };
-    cleanupRef.current = cleanup;
-    window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', cleanup);
-    window.addEventListener('blur', cleanup);
+    });
   };
 
   return { draggingPane, startPaneResize, startSplitRatioResize };

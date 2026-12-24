@@ -155,6 +155,11 @@ body.resizing {
   user-select: none;
 }
 
+/* Prevent sandboxed/cross-origin iframes (HTML artifacts, notebooks, PDFs) from swallowing drag events */
+body.resizing iframe {
+  pointer-events: none;
+}
+
 /* Tab bar */
 .wp-tabs {
   display: flex;

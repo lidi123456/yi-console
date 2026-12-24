@@ -1,5 +1,8 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   closeNoteTab,
   closeOtherNoteTabs,
@@ -799,5 +802,38 @@ describe('noteDrafts in-memory unsaved draft model & tab protection', () => {
     assert.equal(patchDraftProperties(nbEdited, { status: 'todo' }), nbEdited);
 
     resetDraftStoreForTests();
+  });
+});
+
+describe('Notes layout resizers stay draggable across sandboxed HTML iframes', () => {
+  const appSrc = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../src');
+
+  it('disables iframe pointer-events during horizontal and vertical layout resizes', () => {
+    const filePanelCss = fs.readFileSync(path.join(appSrc, 'styles/file-panel.css'), 'utf8');
+    const terminalCss = fs.readFileSync(path.join(appSrc, 'styles/terminal.css'), 'utf8');
+    const notesCss = fs.readFileSync(path.join(appSrc, 'styles/notes.css'), 'utf8');
+
+    assert.match(filePanelCss, /body\.resizing\s+iframe\s*\{\s*pointer-events:\s*none;\s*\}/);
+    assert.match(terminalCss, /body\.resizing-y\s+iframe\s*\{\s*pointer-events:\s*none;\s*\}/);
+    assert.match(notesCss, /\.note-col-resizer\s*\{[^}]*touch-action:\s*none;/s);
+  });
+
+  it('uses PointerEvent + setPointerCapture for all Notes pane and split resizers', () => {
+    const wsSrc = fs.readFileSync(path.join(appSrc, 'components/notes/workspace/workspaceState.ts'), 'utf8');
+    const viewSrc = fs.readFileSync(path.join(appSrc, 'components/notes/NotesView.tsx'), 'utf8');
+
+    assert.match(wsSrc, /setPointerCapture/);
+    assert.match(wsSrc, /releasePointerCapture/);
+    assert.match(wsSrc, /handle\.addEventListener\('lostpointercapture',\s*onEnd\)/);
+    assert.match(wsSrc, /window\.addEventListener\('lostpointercapture',\s*onEnd\)/);
+    assert.match(wsSrc, /window\.addEventListener\('pointerup',\s*onEnd\)/);
+    assert.match(wsSrc, /window\.addEventListener\('pointercancel',\s*onEnd\)/);
+    assert.doesNotMatch(wsSrc, /addEventListener\('lostpointercapture',\s*cleanup\)/);
+    assert.doesNotMatch(wsSrc, /addEventListener\(['"](mousemove|mouseup)['"]/);
+
+    assert.match(viewSrc, /onPointerDown=\{\(e\)\s*=>\s*startPaneResize\(e,\s*'list'/);
+    assert.match(viewSrc, /onPointerDown=\{startSplitRatioResize\}/);
+    assert.match(viewSrc, /onPointerDown=\{\(e\)\s*=>\s*startPaneResize\(e,\s*'dock'/);
+    assert.doesNotMatch(viewSrc, /onMouseDown=.*start(Pane|SplitRatio)Resize/);
   });
 });
