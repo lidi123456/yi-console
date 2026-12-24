@@ -388,6 +388,10 @@ class EwsClient:
     def close(self) -> None:
         self._http.close()
 
+    def consume_fresh_auth_flag(self) -> bool:
+        """Return True if the underlying HTTP client completed a fresh NTLM/Basic handshake since last check."""
+        return self._http.consume_fresh_auth_flag()
+
     def _soap_call(
         self,
         body_xml: str,
@@ -444,6 +448,8 @@ class EwsClient:
         status: int = 200,
         retry_after_sec: Optional[int] = None,
     ) -> None:
+        # Clear any fresh-auth marker set on the underlying HTTP 200 transport before raising a SOAP fault.
+        self._http.consume_fresh_auth_flag()
         safe_msg = self._redact(msg)
         if code in _EWS_AUTH_CODES:
             raise EwsAuthError(safe_msg, code=code)

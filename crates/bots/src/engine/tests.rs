@@ -14308,3 +14308,109 @@ async fn sec03_execution_time_allow_stdio_and_standalone_to_managed_rotates_and_
 
     engine.shutdown();
 }
+
+#[tokio::test]
+async fn connector_config_updated_at_tracks_only_create_update_and_delete() {
+    let (engine, _backend) = make_engine();
+    let created = engine
+        .command(
+            yi_proto::methods::CONNECTORS_CREATE,
+            json!({
+                "id": "ext_cfg_ts_1",
+                "name": "Config TS Test",
+                "mode": "standalone",
+                "enabled": true,
+                "config": { "k": "v1" }
+            }),
+        )
+        .await
+        .unwrap();
+    let cid = created["connector"]["id"].as_str().unwrap().to_string();
+    let ts_create: i64 = engine
+        .store
+        .kv_get(crate::ycp::CONFIG_UPDATED_AT_KV_NS, &cid)
+        .unwrap()
+        .expect("create must stamp _connector_config_updated_at")
+        .parse()
+        .unwrap();
+    assert!(ts_create > 0);
+
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+
+    // setEnabled(false) and setEnabled(true) MUST NOT bump _connector_config_updated_at.
+    engine
+        .command(
+            yi_proto::methods::CONNECTORS_SET_ENABLED,
+            json!({ "id": cid, "enabled": false }),
+        )
+        .await
+        .unwrap();
+    let ts_after_disable: i64 = engine
+        .store
+        .kv_get(crate::ycp::CONFIG_UPDATED_AT_KV_NS, &cid)
+        .unwrap()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(ts_after_disable, ts_create);
+
+    engine
+        .command(
+            yi_proto::methods::CONNECTORS_SET_ENABLED,
+            json!({ "id": cid, "enabled": true }),
+        )
+        .await
+        .unwrap();
+    let ts_after_enable: i64 = engine
+        .store
+        .kv_get(crate::ycp::CONFIG_UPDATED_AT_KV_NS, &cid)
+        .unwrap()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(ts_after_enable, ts_create);
+
+    // rotateToken MUST NOT bump _connector_config_updated_at.
+    engine
+        .command(yi_proto::methods::CONNECTORS_ROTATE_TOKEN, json!({ "id": cid }))
+        .await
+        .unwrap();
+    let ts_after_rotate: i64 = engine
+        .store
+        .kv_get(crate::ycp::CONFIG_UPDATED_AT_KV_NS, &cid)
+        .unwrap()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(ts_after_rotate, ts_create);
+
+    // connectors.update MUST monotonically bump _connector_config_updated_at.
+    engine
+        .command(
+            yi_proto::methods::CONNECTORS_UPDATE,
+            json!({ "id": cid, "config": { "k": "v1" } }),
+        )
+        .await
+        .unwrap();
+    let ts_after_update: i64 = engine
+        .store
+        .kv_get(crate::ycp::CONFIG_UPDATED_AT_KV_NS, &cid)
+        .unwrap()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(ts_after_update > ts_create);
+
+    // connectors.delete MUST clean up _connector_config_updated_at.
+    engine
+        .command(yi_proto::methods::CONNECTORS_DELETE, json!({ "id": cid }))
+        .await
+        .unwrap();
+    assert!(engine
+        .store
+        .kv_get(crate::ycp::CONFIG_UPDATED_AT_KV_NS, &cid)
+        .unwrap()
+        .is_none());
+
+    engine.shutdown();
+}

@@ -146,10 +146,37 @@ AUTH_LATCH_STATUS_MSG = (
     "Authentication failed (invalid or expired password). Polling paused to prevent account lockout. "
     "Edit connector credentials and save to resume."
 )
+# Cooldown before re-verifying a single transient auth error on an already-authenticated session.
+AUTH_TRANSIENT_RETRY_COOLDOWN_SEC = 30.0
+# Minimum age (30 min, >= standard AD lockout observation window) before a manual restart/reconnect
+# is permitted to run one recovery probe on unchanged credentials.
+AUTH_LATCH_RESTART_PROBE_COOLDOWN_SEC = 1800.0
+# Number of consecutive auth failures required to trip the persistent latch after prior success.
+AUTH_LATCH_MAX_STRIKES_AFTER_SUCCESS = 2
 
 
 class EmailAuthError(Exception):
     """Deterministic mail-server authentication failure (IMAP LOGIN NO, SMTP 535, EWS 401/403)."""
+
+    def __init__(self, message: str, *, attempts: int = 1) -> None:
+        super().__init__(message)
+        self.attempts = max(0, int(attempts))
+
+
+class EmailAuthBlockedError(EmailAuthError):
+    """Local anti-lockout gate rejection (latched, single-flight probe in flight, or strike-1 cooldown).
+
+    Zero mail-server requests were sent; callers must NOT record a new auth strike or trip the latch.
+    """
+
+    def __init__(self, message: str, *, retryable: bool = False, retry_after_sec: Optional[int] = None) -> None:
+        super().__init__(message, attempts=0)
+        self.retryable = retryable
+        self.retry_after_sec = retry_after_sec
+
+
+class _HandledAuthFailure(Exception):
+    """Internal marker indicating an auth failure has already been recorded atomically in `auth_latch`."""
 
 _FORBIDDEN_HEADER_CHARS = ("\r", "\n", "\x00")
 _EMAIL_ADDR_RE = re.compile(
@@ -1181,22 +1208,127 @@ def make_ews_client(cfg: EmailConfig) -> EwsClient:
     )
 
 
+def _current_config_updated_at() -> str:
+    return os.environ.get("YCP_CONFIG_UPDATED_AT", "").strip()
+
+
+def _parse_positive_int(raw: str) -> Optional[int]:
+    s = str(raw or "").strip()
+    if not s or not s.isascii() or not s.isdigit():
+        return None
+    val = int(s)
+    return val if val > 0 else None
+
+
+def _should_unlock_by_updated_at(saved_updated_at: str, latched_at_sec: int, cur_updated_at: str) -> bool:
+    """Return True strictly when connector config was explicitly re-saved AFTER the latch tripped."""
+    cur_ms = _parse_positive_int(cur_updated_at)
+    if cur_ms is None:
+        return False
+    saved_ms = _parse_positive_int(saved_updated_at)
+    if saved_ms is not None:
+        return cur_ms > saved_ms
+    if latched_at_sec > 0:
+        # Legacy v1 latch rows (or corrupt saved timestamp) have second-precision `at`;
+        # require cur_ms strictly after that whole second to avoid same-second false unlocks.
+        return cur_ms >= (latched_at_sec + 1) * 1000
+    return False
+
+
 class AuthLatch:
-    """Persistent anti-lockout circuit breaker latching on invalid/expired mail credentials."""
+    """Persistent anti-lockout circuit breaker latching on invalid/expired mail credentials.
+
+    Balances strict AD account-lockout protection with resilience against transient Exchange/IMAP
+    auth blips:
+    - Never-succeeded credentials are single-flight gated and latch immediately on the 1st auth error.
+    - Previously authenticated sessions tolerate 1 transient auth error (closing keep-alive sockets,
+      reporting `degraded`, blocking concurrent callers during cooldown, and re-verifying once via a
+      single-flight probe) and latch on the 2nd consecutive failure (strictly <= 2 attempts, well
+      below AD lockout thresholds).
+    - Keep-alive poll ticks (`fresh_auth=False`) NEVER clear an active latch or reset pending strikes,
+      and success on one protocol service (e.g. `imap`) cannot reset a strike recorded on another
+      service (e.g. `smtp`).
+    - Explicitly saving connector settings in UI (monotonically increasing `YCP_CONFIG_UPDATED_AT`,
+      never bumped by enable/disable toggles or token rotation) or changing credentials immediately
+      clears the latch.
+    - Manual restart/reconnect after `AUTH_LATCH_RESTART_PROBE_COOLDOWN_SEC` (30 min) is allowed
+      strictly 1 single-flight recovery probe (deleting the KV latch only if a fresh auth succeeds,
+      or refreshing the latch timestamp for another 30 min if it still fails).
+    """
 
     def __init__(self) -> None:
         self._loaded: bool = False
         self._latched_fp: Optional[str] = None
         self._latched_detail: str = ""
-        self._lock = asyncio.Lock()
+        self._latched_at: int = 0
+        self._latched_updated_at: str = ""
+        self._succeeded_fp: Optional[str] = None
+        self._consecutive_failures: int = 0
+        self._strike_fp: Optional[str] = None
+        self._strike_service: Optional[str] = None
+        self._retry_not_before_mono: float = 0.0
+        self._pending_cooldown_probe: bool = False
+        self._probe_in_flight: bool = False
+        self.transient_retry_cooldown_sec: float = AUTH_TRANSIENT_RETRY_COOLDOWN_SEC
+        self._lock: Optional[asyncio.Lock] = None
+        self._lock_loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def _get_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._lock is None or self._lock_loop is not loop:
+            self._lock = asyncio.Lock()
+            self._lock_loop = loop
+        return self._lock
 
     def reset_for_tests(self) -> None:
         self._loaded = False
         self._latched_fp = None
         self._latched_detail = ""
+        self._latched_at = 0
+        self._latched_updated_at = ""
+        self._succeeded_fp = None
+        self._consecutive_failures = 0
+        self._strike_fp = None
+        self._strike_service = None
+        self._retry_not_before_mono = 0.0
+        self._pending_cooldown_probe = False
+        self._probe_in_flight = False
+        self.transient_retry_cooldown_sec = AUTH_TRANSIENT_RETRY_COOLDOWN_SEC
+        self._lock = None
+        self._lock_loop = None
 
     def is_latched_for(self, cfg: EmailConfig) -> bool:
         return bool(self._latched_fp and self._latched_fp == credential_fingerprint(cfg))
+
+    def has_succeeded_for(self, cfg: EmailConfig) -> bool:
+        return bool(self._succeeded_fp and self._succeeded_fp == credential_fingerprint(cfg))
+
+    def is_cooldown_probe_pending(self) -> bool:
+        return self._pending_cooldown_probe
+
+    def has_pending_auth_strike(self, cfg: EmailConfig, *, service: Optional[str] = None) -> bool:
+        fp = credential_fingerprint(cfg)
+        if self._strike_fp != fp or self._consecutive_failures <= 0:
+            return False
+        if service is None:
+            return True
+        return self._strike_service in (None, service, "mail")
+
+    def strike_cooldown_remaining(self, cfg: EmailConfig) -> float:
+        fp = credential_fingerprint(cfg)
+        if self._strike_fp != fp or self._consecutive_failures <= 0:
+            return 0.0
+        return max(0.0, self._retry_not_before_mono - time.monotonic())
+
+    def format_status_message(self, detail: Optional[str] = None) -> str:
+        raw = self._latched_detail if detail is None else detail
+        clean = " ".join(str(raw or "").split()).strip()[:140]
+        if clean:
+            return (
+                f"Authentication failed ({clean}). Polling paused to prevent account lockout. "
+                "Edit connector and save to retry."
+            )
+        return AUTH_LATCH_STATUS_MSG
 
     def format_latched_error(self) -> str:
         if self._latched_detail:
@@ -1204,7 +1336,7 @@ class AuthLatch:
         return AUTH_LATCH_STATUS_MSG
 
     async def ensure_loaded(self, connector: YcpConnector, cfg: EmailConfig) -> None:
-        async with self._lock:
+        async with self._get_lock():
             if self._loaded:
                 return
             try:
@@ -1220,37 +1352,248 @@ class AuthLatch:
                 return
             if isinstance(data, dict) and isinstance(data.get("fp"), str):
                 saved_fp = data["fp"]
+                saved_detail = str(data.get("detail") or "")
+                saved_at = int(data.get("at") or 0) if isinstance(data.get("at"), (int, float)) else 0
+                saved_updated_at = str(data.get("updatedAt") or "").strip()
                 cur_fp = credential_fingerprint(cfg)
-                if saved_fp == cur_fp:
-                    self._latched_fp = saved_fp
-                    self._latched_detail = str(data.get("detail") or "")
-                else:
-                    # Credentials changed since previous auth failure -> clear stale latch!
+                cur_updated_at = _current_config_updated_at()
+                if saved_fp != cur_fp or _should_unlock_by_updated_at(saved_updated_at, saved_at, cur_updated_at):
+                    # Credentials changed OR user explicitly re-saved the connector -> clear stale latch!
                     self._latched_fp = None
                     self._latched_detail = ""
+                    self._latched_at = 0
+                    self._latched_updated_at = ""
+                    self._pending_cooldown_probe = False
                     with contextlib.suppress(Exception):
                         await connector.kv_set(KV_AUTH_LATCH_KEY, None)
+                    return
+
+                # Same unchanged config: if >= 30 min elapsed since the latch tripped, permit strictly
+                # ONE single-flight recovery probe on this fresh startup (KV stays persisted until fresh auth succeeds).
+                if saved_at > 0 and (time.time() - saved_at) >= AUTH_LATCH_RESTART_PROBE_COOLDOWN_SEC:
+                    self._latched_fp = None
+                    self._latched_detail = saved_detail
+                    self._latched_at = saved_at
+                    self._latched_updated_at = saved_updated_at
+                    self._pending_cooldown_probe = True
+                    return
+
+                self._latched_fp = saved_fp
+                self._latched_detail = saved_detail
+                self._latched_at = saved_at
+                self._latched_updated_at = saved_updated_at
+                self._pending_cooldown_probe = False
 
     async def check_or_raise(self, connector: YcpConnector, cfg: EmailConfig) -> None:
         await self.ensure_loaded(connector, cfg)
         if self.is_latched_for(cfg):
-            raise EmailAuthError(self.format_latched_error())
+            raise EmailAuthBlockedError(self.format_latched_error(), retryable=False)
+
+    async def acquire_auth_slot(
+        self,
+        connector: YcpConnector,
+        cfg: EmailConfig,
+        *,
+        service: Optional[str] = None,
+    ) -> bool:
+        """Enforce persistent latch and single-flight gating for unverified, probe, or strike-1 attempts.
+
+        Returns True when the caller holds the exclusive `_probe_in_flight` slot (must call
+        `release_auth_slot()` in a `finally:` block), or False during healthy steady-state traffic.
+        Raises `EmailAuthBlockedError` (0 mail-server calls) when blocked.
+        """
+        await self.ensure_loaded(connector, cfg)
+        fp = credential_fingerprint(cfg)
+        async with self._get_lock():
+            if self._latched_fp == fp:
+                raise EmailAuthBlockedError(self.format_latched_error(), retryable=False)
+
+            has_any_strike = self._strike_fp == fp and self._consecutive_failures > 0
+            if has_any_strike:
+                # During an active strike-1 cooldown window, pause all services on this credential
+                # so shared corporate AD accounts are never hammered.
+                rem = self._retry_not_before_mono - time.monotonic()
+                if rem > 0:
+                    wait_s = max(1, int(rem + 0.999))
+                    raise EmailAuthBlockedError(
+                        f"Temporarily pausing mail authentication after a transient error; "
+                        f"re-verifying in {wait_s}s to prevent account lockout.",
+                        retryable=True,
+                        retry_after_sec=wait_s,
+                    )
+
+            # Once cooldown elapses, only single-flight services matching the pending strike
+            # so an unretried SMTP strike does not serialize concurrent IMAP reads indefinitely.
+            strike_matches_service = has_any_strike and (
+                service is None or service == "mail" or self._strike_service in (None, service, "mail")
+            )
+            needs_single_flight = (
+                self._pending_cooldown_probe
+                or self._succeeded_fp != fp
+                or strike_matches_service
+            )
+            if not needs_single_flight:
+                return False
+
+            if self._probe_in_flight:
+                raise EmailAuthBlockedError(
+                    "Mail authentication verification is already in progress; pausing concurrent requests "
+                    "to prevent account lockout.",
+                    retryable=True,
+                    retry_after_sec=10,
+                )
+
+            self._probe_in_flight = True
+            return True
+
+    def release_auth_slot(self) -> None:
+        # Synchronous boolean clear is atomic on the single-threaded asyncio event loop and
+        # cannot be interrupted by task cancellation while waiting on an I/O-holding lock.
+        self._probe_in_flight = False
+
+    @contextlib.asynccontextmanager
+    async def auth_attempt(
+        self,
+        connector: YcpConnector,
+        cfg: EmailConfig,
+        *,
+        service: Optional[str] = None,
+    ):
+        held_slot = await self.acquire_auth_slot(connector, cfg, service=service)
+        try:
+            yield held_slot
+        finally:
+            if held_slot:
+                self.release_auth_slot()
+
+    async def mark_auth_ok(
+        self,
+        connector: YcpConnector,
+        cfg: EmailConfig,
+        *,
+        fresh_auth: bool = True,
+        service: str = "mail",
+    ) -> None:
+        """Record live authentication success.
+
+        - NEVER clears an already-active `_latched_fp` (prevents an in-flight keep-alive poll from
+          erasing a latch tripped concurrently by MCP/outbox).
+        - Only fresh authentication handshakes (`fresh_auth=True`) may clear `_pending_cooldown_probe`,
+          mark `_succeeded_fp`, or reset `_consecutive_failures` (and only when no other service owns
+          an active strike, preventing IMAP success from resetting an SMTP auth strike).
+        """
+        fp = credential_fingerprint(cfg)
+        async with self._get_lock():
+            self._loaded = True
+            if self._latched_fp == fp:
+                return
+            if not fresh_auth:
+                return
+            self._succeeded_fp = fp
+            if self._strike_fp != fp or self._strike_service in (None, service, "mail") or service == "mail":
+                self._consecutive_failures = 0
+                self._strike_fp = None
+                self._strike_service = None
+                self._retry_not_before_mono = 0.0
+            if self._pending_cooldown_probe:
+                self._pending_cooldown_probe = False
+                self._latched_detail = ""
+                self._latched_at = 0
+                self._latched_updated_at = ""
+                with contextlib.suppress(Exception):
+                    await connector.kv_set(KV_AUTH_LATCH_KEY, None)
+
+    def _apply_trip_state_locked(self, fp: str, safe_detail: str) -> Tuple[str, str]:
+        now_sec = int(time.time())
+        cur_updated_at = _current_config_updated_at()
+        self._loaded = True
+        self._latched_fp = fp
+        self._latched_detail = safe_detail
+        self._latched_at = now_sec
+        self._latched_updated_at = cur_updated_at
+        self._pending_cooldown_probe = False
+        self._consecutive_failures = AUTH_LATCH_MAX_STRIKES_AFTER_SUCCESS
+        self._strike_fp = fp
+        self._retry_not_before_mono = 0.0
+        payload_obj: Dict[str, Any] = {"v": 2, "fp": fp, "detail": safe_detail, "at": now_sec}
+        if cur_updated_at:
+            payload_obj["updatedAt"] = cur_updated_at
+        return json.dumps(payload_obj, separators=(",", ":")), self.format_status_message(safe_detail)
+
+    async def record_runtime_auth_failure(
+        self,
+        connector: YcpConnector,
+        cfg: EmailConfig,
+        detail: str,
+        *,
+        service: str = "mail",
+        cooldown_sec: Optional[float] = None,
+        strikes: int = 1,
+    ) -> bool:
+        """Atomically record a runtime auth error under a single lock acquisition.
+
+        Returns True if the persistent latch is now tripped (caller must pause), or False if this is
+        the first transient failure on a previously authenticated session (caller should close the
+        connection, report degraded, wait out cooldown, and re-verify once on a fresh connection).
+        """
+        fp = credential_fingerprint(cfg)
+        safe_detail = redact_secret(str(detail or ""), cfg.password)[:240]
+        cd = self.transient_retry_cooldown_sec if cooldown_sec is None else max(0.05, float(cooldown_sec))
+        delta = max(1, int(strikes))
+        status_msg: Optional[str] = None
+        async with self._get_lock():
+            if self._latched_fp == fp:
+                return True
+            if self._succeeded_fp == fp and not self._pending_cooldown_probe:
+                if self._strike_fp != fp:
+                    self._strike_fp = fp
+                    self._strike_service = service
+                    self._consecutive_failures = 0
+                elif self._strike_service is None:
+                    self._strike_service = service
+                self._consecutive_failures += delta
+                if self._consecutive_failures < AUTH_LATCH_MAX_STRIKES_AFTER_SUCCESS:
+                    self._retry_not_before_mono = time.monotonic() + cd
+                    return False
+            payload, status_msg = self._apply_trip_state_locked(fp, safe_detail)
+            with contextlib.suppress(Exception):
+                await connector.kv_set(KV_AUTH_LATCH_KEY, payload)
+        if status_msg is not None:
+            with contextlib.suppress(Exception):
+                await connector.report_status("error", status_msg)
+        return True
+
+    async def try_cooldown_unlatch_on_reconnect(self, connector: YcpConnector, cfg: EmailConfig) -> bool:
+        """Allow a single recovery probe on manual WebSocket reconnect once cooldown has elapsed."""
+        await self.ensure_loaded(connector, cfg)
+        fp = credential_fingerprint(cfg)
+        re_report: Optional[str] = None
+        async with self._get_lock():
+            if self._latched_fp != fp:
+                return False
+            if self._latched_at > 0 and (time.time() - self._latched_at) >= AUTH_LATCH_RESTART_PROBE_COOLDOWN_SEC:
+                self._latched_fp = None
+                self._pending_cooldown_probe = True
+                self._consecutive_failures = 0
+                self._strike_fp = None
+                self._strike_service = None
+                self._retry_not_before_mono = 0.0
+                return True
+            re_report = self.format_status_message()
+        if re_report is not None:
+            with contextlib.suppress(Exception):
+                await connector.report_status("error", re_report)
+        return False
 
     async def trip(self, connector: YcpConnector, cfg: EmailConfig, detail: str) -> None:
         safe_detail = redact_secret(str(detail or ""), cfg.password)[:240]
         fp = credential_fingerprint(cfg)
-        async with self._lock:
-            self._loaded = True
-            self._latched_fp = fp
-            self._latched_detail = safe_detail
-            payload = json.dumps(
-                {"v": 1, "fp": fp, "detail": safe_detail, "at": int(time.time())},
-                separators=(",", ":"),
-            )
+        async with self._get_lock():
+            payload, status_msg = self._apply_trip_state_locked(fp, safe_detail)
             with contextlib.suppress(Exception):
                 await connector.kv_set(KV_AUTH_LATCH_KEY, payload)
         with contextlib.suppress(Exception):
-            await connector.report_status("error", AUTH_LATCH_STATUS_MSG)
+            await connector.report_status("error", status_msg)
 
 
 auth_latch = AuthLatch()
@@ -2657,11 +3000,13 @@ class ImapPoller:
         *,
         idle_renew_sec: float = IMAP_IDLE_RENEW_SEC,
         poll_interval_override_sec: Optional[float] = None,
+        auth_retry_cooldown_sec: float = AUTH_TRANSIENT_RETRY_COOLDOWN_SEC,
     ) -> None:
         self._conn = connector
         self._store = store
         self._idle_renew_sec = idle_renew_sec
         self._poll_interval_override_sec = poll_interval_override_sec
+        self._auth_retry_cooldown_sec = max(0.05, float(auth_retry_cooldown_sec))
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
         self._async_stop: Optional[asyncio.Event] = None
@@ -2980,7 +3325,7 @@ class ImapPoller:
         await auth_latch.ensure_loaded(self._conn, auth_cfg)
         if auth_latch.is_latched_for(auth_cfg):
             with contextlib.suppress(Exception):
-                await self._conn.report_status("error", AUTH_LATCH_STATUS_MSG)
+                await self._conn.report_status("error", auth_latch.format_status_message())
             await self._wait_until_stopped()
             return "auth_latched"
 
@@ -2990,11 +3335,33 @@ class ImapPoller:
             if auth_latch.is_latched_for(auth_cfg):
                 await self._wait_until_stopped()
                 return "auth_latched"
+            if auth_latch.has_pending_auth_strike(auth_cfg, service="imap"):
+                rem = auth_latch.strike_cooldown_remaining(auth_cfg)
+                if rem > 0:
+                    if await self._wait_sleep(rem):
+                        break
+                    continue
             imap: Optional[imaplib.IMAP4] = None
             try:
-                imap = await asyncio.to_thread(
-                    open_imap_connection, cfg, timeout=DEFAULT_IO_TIMEOUT_SEC, unbuffered=True
-                )
+                async with auth_latch.auth_attempt(self._conn, auth_cfg, service="imap"):
+                    try:
+                        imap = await asyncio.to_thread(
+                            open_imap_connection, cfg, timeout=DEFAULT_IO_TIMEOUT_SEC, unbuffered=True
+                        )
+                    except EmailAuthError as auth_exc:
+                        if isinstance(auth_exc, EmailAuthBlockedError):
+                            raise
+                        safe_err = _format_exc_redacted(auth_exc, cfg.password)
+                        await auth_latch.record_runtime_auth_failure(
+                            self._conn,
+                            auth_cfg,
+                            safe_err,
+                            service="imap",
+                            cooldown_sec=self._auth_retry_cooldown_sec,
+                        )
+                        raise _HandledAuthFailure(safe_err) from None
+                    await auth_latch.mark_auth_ok(self._conn, auth_cfg, fresh_auth=True, service="imap")
+
                 self._imap = imap
                 supports_idle = (
                     cfg.use_idle
@@ -3016,9 +3383,24 @@ class ImapPoller:
                         imap = None
                         await self._wait_until_stopped()
                         return "auth_latched"
+                    if auth_latch.has_pending_auth_strike(auth_cfg, service="imap"):
+                        # Close keep-alive socket immediately so a pending auth strike is re-verified
+                        # on a fresh LOGIN after cooldown rather than masked by keep-alive traffic.
+                        await asyncio.to_thread(close_imap_quietly, imap)
+                        imap = None
+                        break
                     self._wake_event.clear()
                     self._async_wake.clear()
                     has_more = await self.sync_once_with_connection(imap, cfg)
+                    if auth_latch.is_latched_for(auth_cfg):
+                        await asyncio.to_thread(close_imap_quietly, imap)
+                        imap = None
+                        await self._wait_until_stopped()
+                        return "auth_latched"
+                    if auth_latch.has_pending_auth_strike(auth_cfg, service="imap"):
+                        await asyncio.to_thread(close_imap_quietly, imap)
+                        imap = None
+                        break
 
                     eff = self._last_effective_folders or list(cfg.folders or [cfg.folder])
                     use_idle_now = supports_idle and len(eff) == 1
@@ -3086,21 +3468,80 @@ class ImapPoller:
                             imap = None
                             await self._wait_until_stopped()
                             return "auth_latched"
+                        if auth_latch.has_pending_auth_strike(auth_cfg, service="imap"):
+                            await asyncio.to_thread(close_imap_quietly, imap)
+                            imap = None
+                            break
                         if wait_res == "timeout":
                             await asyncio.to_thread(imap.noop)
             except asyncio.CancelledError:
                 self._stop_event.set()
                 raise
-            except EmailAuthError as auth_exc:
-                safe_err = _format_exc_redacted(auth_exc, cfg.password)
-                sys.stderr.write(f"[email] IMAP authentication failed; latching to prevent lockout: {safe_err}\n")
-                sys.stderr.flush()
+            except EmailAuthBlockedError as blk:
                 if imap is not None:
                     await asyncio.to_thread(close_imap_quietly, imap)
                     imap = None
-                await auth_latch.trip(self._conn, auth_cfg, safe_err)
-                await self._wait_until_stopped()
-                return "auth_latched"
+                if not blk.retryable or auth_latch.is_latched_for(auth_cfg):
+                    await self._wait_until_stopped()
+                    return "auth_latched"
+                rem = auth_latch.strike_cooldown_remaining(auth_cfg)
+                wait_s = max(0.05, rem) if rem > 0 else min(0.2, self._auth_retry_cooldown_sec)
+                if await self._wait_sleep(wait_s):
+                    break
+                continue
+            except _HandledAuthFailure as handled:
+                safe_err = str(handled)
+                if imap is not None:
+                    await asyncio.to_thread(close_imap_quietly, imap)
+                    imap = None
+                if auth_latch.is_latched_for(auth_cfg):
+                    sys.stderr.write(f"[email] IMAP authentication failed; latching to prevent lockout: {safe_err}\n")
+                    sys.stderr.flush()
+                    await self._wait_until_stopped()
+                    return "auth_latched"
+                sys.stderr.write(
+                    f"[email] Transient IMAP authentication error (strike 1/{AUTH_LATCH_MAX_STRIKES_AFTER_SUCCESS}); "
+                    f"re-verifying after {self._auth_retry_cooldown_sec:.0f}s cooldown: {safe_err}\n"
+                )
+                sys.stderr.flush()
+                with contextlib.suppress(Exception):
+                    await self._conn.report_status(
+                        "degraded",
+                        f"Re-verifying IMAP authentication after transient error: {safe_err[:120]}",
+                    )
+                if await self._wait_sleep(self._auth_retry_cooldown_sec):
+                    break
+                continue
+            except EmailAuthError as auth_exc:
+                safe_err = _format_exc_redacted(auth_exc, cfg.password)
+                if imap is not None:
+                    await asyncio.to_thread(close_imap_quietly, imap)
+                    imap = None
+                tripped = await auth_latch.record_runtime_auth_failure(
+                    self._conn,
+                    auth_cfg,
+                    safe_err,
+                    service="imap",
+                    cooldown_sec=self._auth_retry_cooldown_sec,
+                )
+                if tripped:
+                    sys.stderr.write(f"[email] IMAP authentication failed; latching to prevent lockout: {safe_err}\n")
+                    sys.stderr.flush()
+                    await self._wait_until_stopped()
+                    return "auth_latched"
+                sys.stderr.write(
+                    f"[email] Transient IMAP authentication error (strike 1/{AUTH_LATCH_MAX_STRIKES_AFTER_SUCCESS}); "
+                    f"re-verifying after {self._auth_retry_cooldown_sec:.0f}s cooldown: {safe_err}\n"
+                )
+                sys.stderr.flush()
+                with contextlib.suppress(Exception):
+                    await self._conn.report_status(
+                        "degraded",
+                        f"Re-verifying IMAP authentication after transient error: {safe_err[:120]}",
+                    )
+                if await self._wait_sleep(self._auth_retry_cooldown_sec):
+                    break
+                continue
             except Exception as exc:
                 safe_err = _format_exc_redacted(exc, cfg.password)
                 sys.stderr.write(f"[email] IMAP loop error: {safe_err}\n")
@@ -3131,6 +3572,18 @@ class ImapPoller:
                 backoff = min(backoff * 2.0, 60.0)
         return "stopped"
 
+    async def _wait_sleep(self, timeout_sec: float) -> bool:
+        """Sleep up to `timeout_sec`, returning True if stopped early."""
+        if self._stop_event.is_set():
+            return True
+        if self._async_stop is not None:
+            try:
+                await asyncio.wait_for(self._async_stop.wait(), timeout=max(0.01, float(timeout_sec)))
+                return True
+            except asyncio.TimeoutError:
+                return self._stop_event.is_set()
+        return await asyncio.to_thread(self._stop_event.wait, max(0.01, float(timeout_sec)))
+
     async def _wait_until_stopped(self) -> None:
         if self._async_stop is not None:
             await self._async_stop.wait()
@@ -3147,10 +3600,12 @@ class EwsPoller:
         store: EmailStateStore,
         *,
         poll_interval_override_sec: Optional[float] = None,
+        auth_retry_cooldown_sec: float = AUTH_TRANSIENT_RETRY_COOLDOWN_SEC,
     ) -> None:
         self._conn = connector
         self._store = store
         self._poll_interval_override_sec = poll_interval_override_sec
+        self._auth_retry_cooldown_sec = max(0.05, float(auth_retry_cooldown_sec))
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
         self._async_stop: Optional[asyncio.Event] = None
@@ -3184,6 +3639,17 @@ class EwsPoller:
         self._async_wake = asyncio.Event()
         self._task = asyncio.create_task(self.run_loop(cfg_override=cfg_override))
         return self._task
+
+    async def _wait_sleep(self, timeout_sec: float) -> bool:
+        if self._stop_event.is_set():
+            return True
+        if self._async_stop is not None:
+            try:
+                await asyncio.wait_for(self._async_stop.wait(), timeout=max(0.01, float(timeout_sec)))
+                return True
+            except asyncio.TimeoutError:
+                return self._stop_event.is_set()
+        return await asyncio.to_thread(self._stop_event.wait, max(0.01, float(timeout_sec)))
 
     async def _wait_until_stopped(self) -> None:
         if self._async_stop is not None:
@@ -3431,7 +3897,7 @@ class EwsPoller:
         await auth_latch.ensure_loaded(self._conn, auth_cfg)
         if auth_latch.is_latched_for(auth_cfg):
             with contextlib.suppress(Exception):
-                await self._conn.report_status("error", AUTH_LATCH_STATUS_MSG)
+                await self._conn.report_status("error", auth_latch.format_status_message())
             await self._wait_until_stopped()
             return "auth_latched"
 
@@ -3447,16 +3913,51 @@ class EwsPoller:
                     await asyncio.to_thread(client.close)
                     await self._wait_until_stopped()
                     return "auth_latched"
+                if auth_latch.has_pending_auth_strike(auth_cfg, service="ews"):
+                    # Drop keep-alive socket immediately so a pending auth strike cannot be masked
+                    # by an already-authenticated TCP connection; wait out cooldown then re-verify.
+                    await asyncio.to_thread(client.close)
+                    last_status_folders = None
+                    rem = auth_latch.strike_cooldown_remaining(auth_cfg)
+                    if rem > 0:
+                        if await self._wait_sleep(rem):
+                            break
+                        continue
                 try:
                     self._wake_event.clear()
                     self._async_wake.clear()
-                    has_more = await self.sync_once_with_client(client, cfg)
+                    async with auth_latch.auth_attempt(self._conn, auth_cfg, service="ews"):
+                        try:
+                            has_more = await self.sync_once_with_client(client, cfg)
+                        except (EwsAuthError, NtlmAuthError, EmailAuthError) as auth_exc:
+                            if isinstance(auth_exc, EmailAuthBlockedError):
+                                raise
+                            safe_err = _format_exc_redacted(auth_exc, cfg.password)
+                            await asyncio.to_thread(client.close)
+                            await auth_latch.record_runtime_auth_failure(
+                                self._conn,
+                                auth_cfg,
+                                safe_err,
+                                service="ews",
+                                cooldown_sec=self._auth_retry_cooldown_sec,
+                            )
+                            raise _HandledAuthFailure(safe_err) from None
+                        if client.consume_fresh_auth_flag():
+                            await auth_latch.mark_auth_ok(self._conn, auth_cfg, fresh_auth=True, service="ews")
+
                     consecutive_net_errors = 0
                     backoff = 2.0
                     if auth_latch.is_latched_for(auth_cfg):
                         await asyncio.to_thread(client.close)
                         await self._wait_until_stopped()
                         return "auth_latched"
+                    if auth_latch.has_pending_auth_strike(auth_cfg, service="ews"):
+                        await asyncio.to_thread(client.close)
+                        last_status_folders = None
+                        rem = auth_latch.strike_cooldown_remaining(auth_cfg)
+                        if rem > 0 and await self._wait_sleep(rem):
+                            break
+                        continue
                     eff = tuple(self._last_effective_folders or cfg.folders or [cfg.folder])
                     if eff != last_status_folders:
                         last_status_folders = eff
@@ -3482,14 +3983,67 @@ class EwsPoller:
                 except asyncio.CancelledError:
                     self._stop_event.set()
                     raise
+                except EmailAuthBlockedError as blk:
+                    await asyncio.to_thread(client.close)
+                    last_status_folders = None
+                    if not blk.retryable or auth_latch.is_latched_for(auth_cfg):
+                        await self._wait_until_stopped()
+                        return "auth_latched"
+                    rem = auth_latch.strike_cooldown_remaining(auth_cfg)
+                    wait_s = max(0.05, rem) if rem > 0 else min(0.2, self._auth_retry_cooldown_sec)
+                    if await self._wait_sleep(wait_s):
+                        break
+                    continue
+                except _HandledAuthFailure as handled:
+                    safe_err = str(handled)
+                    if auth_latch.is_latched_for(auth_cfg):
+                        sys.stderr.write(f"[email] Exchange EWS authentication failed; latching to prevent lockout: {safe_err}\n")
+                        sys.stderr.flush()
+                        await self._wait_until_stopped()
+                        return "auth_latched"
+                    sys.stderr.write(
+                        f"[email] Transient Exchange EWS authentication error (strike 1/{AUTH_LATCH_MAX_STRIKES_AFTER_SUCCESS}); "
+                        f"re-verifying after {self._auth_retry_cooldown_sec:.0f}s cooldown: {safe_err}\n"
+                    )
+                    sys.stderr.flush()
+                    last_status_folders = None
+                    with contextlib.suppress(Exception):
+                        await self._conn.report_status(
+                            "degraded",
+                            f"Re-verifying Exchange EWS authentication after transient error: {safe_err[:120]}",
+                        )
+                    if await self._wait_sleep(self._auth_retry_cooldown_sec):
+                        break
+                    continue
                 except (EwsAuthError, NtlmAuthError, EmailAuthError) as auth_exc:
                     safe_err = _format_exc_redacted(auth_exc, cfg.password)
-                    sys.stderr.write(f"[email] Exchange EWS authentication failed; latching to prevent lockout: {safe_err}\n")
-                    sys.stderr.flush()
                     await asyncio.to_thread(client.close)
-                    await auth_latch.trip(self._conn, auth_cfg, safe_err)
-                    await self._wait_until_stopped()
-                    return "auth_latched"
+                    tripped = await auth_latch.record_runtime_auth_failure(
+                        self._conn,
+                        auth_cfg,
+                        safe_err,
+                        service="ews",
+                        cooldown_sec=self._auth_retry_cooldown_sec,
+                    )
+                    if tripped:
+                        sys.stderr.write(f"[email] Exchange EWS authentication failed; latching to prevent lockout: {safe_err}\n")
+                        sys.stderr.flush()
+                        await self._wait_until_stopped()
+                        return "auth_latched"
+                    sys.stderr.write(
+                        f"[email] Transient Exchange EWS authentication error (strike 1/{AUTH_LATCH_MAX_STRIKES_AFTER_SUCCESS}); "
+                        f"re-verifying after {self._auth_retry_cooldown_sec:.0f}s cooldown: {safe_err}\n"
+                    )
+                    sys.stderr.flush()
+                    last_status_folders = None
+                    with contextlib.suppress(Exception):
+                        await self._conn.report_status(
+                            "degraded",
+                            f"Re-verifying Exchange EWS authentication after transient error: {safe_err[:120]}",
+                        )
+                    if await self._wait_sleep(self._auth_retry_cooldown_sec):
+                        break
+                    continue
                 except Exception as exc:
                     safe_err = _format_exc_redacted(exc, cfg.password)
                     sys.stderr.write(f"[email] Exchange EWS poll error: {safe_err}\n")
@@ -3662,7 +4216,10 @@ def _verify_imap_smtp_endpoint_blocking(
         base_msg = last_auth_err or "IMAP authentication failed"
         if hint and hint not in base_msg:
             base_msg = f"{base_msg}. {hint}"
-        raise EmailAuthError(f"IMAP authentication failed ({ep.imap_host}): {base_msg}")
+        raise EmailAuthError(
+            f"IMAP authentication failed ({ep.imap_host}): {base_msg}",
+            attempts=max(1, budget.failed_attempts),
+        )
 
     resolved_ep = replace(ep, username=working_user)
     if verify_smtp and resolved_ep.smtp_host:
@@ -3680,7 +4237,7 @@ def _verify_imap_smtp_endpoint_blocking(
             msg = f"SMTP authentication failed ({resolved_ep.smtp_host}): {err}"
             if hint:
                 msg = f"{msg}. {hint}"
-            raise EmailAuthError(msg) from None
+            raise EmailAuthError(msg, attempts=max(1, budget.failed_attempts)) from None
         except Exception as smtp_exc:
             err = _format_exc_redacted(smtp_exc, cfg.password)
             raise RuntimeError(f"SMTP connection failed ({resolved_ep.smtp_host}:{resolved_ep.smtp_port}): {err}") from None
@@ -3695,13 +4252,14 @@ def discover_and_resolve_endpoint(
     *,
     budget_sec: float = CHECK_CONFIG_AUTO_TOTAL_TIMEOUT_SEC,
     verify_live: bool = True,
+    max_auth_attempts: int = 2,
 ) -> ResolvedEndpoint:
     """Resolve mail protocol & server settings (explicit, preset, MX, EWS, Autodiscover, Autoconfig, probes).
 
-    Enforces `AuthBudget(max_failed_attempts=2)` so wrong passwords can NEVER lock out corporate AD.
+    Enforces `AuthBudget(max_failed_attempts=max_auth_attempts)` so wrong passwords can NEVER lock out corporate AD.
     """
     deadline = time.monotonic() + max(1.0, float(budget_sec))
-    budget = AuthBudget(max_failed_attempts=2)
+    budget = AuthBudget(max_failed_attempts=max(1, int(max_auth_attempts)))
 
     # 1. Explicit Exchange EWS URL -> 0 auto-discovery probes.
     if cfg.explicit_ews_url:
@@ -3752,7 +4310,7 @@ def discover_and_resolve_endpoint(
         if ep is not None:
             return ep
         if auth_err:
-            raise EmailAuthError(auth_err)
+            raise EmailAuthError(auth_err, attempts=max(1, budget.failed_attempts))
         raise RuntimeError(f"Exchange EWS verification failed at {cfg.ews_url}")
 
     # 2. Explicit IMAP host -> 0 auto-discovery probes (strict backward compatibility).
@@ -3842,7 +4400,7 @@ def discover_and_resolve_endpoint(
                     return ep
                 if auth_err:
                     # Anti-lockout rule: NEVER fall back to IMAP after Exchange EWS 401/403!
-                    raise EmailAuthError(auth_err)
+                    raise EmailAuthError(auth_err, attempts=max(1, budget.failed_attempts))
             except EmailAuthError:
                 raise
             except Exception as exc:
@@ -3901,7 +4459,7 @@ def discover_and_resolve_endpoint(
                 if hint:
                     msg = f"{msg} {hint}"
                 # Anti-lockout rule: NEVER fall back to IMAP after Exchange Autodiscover 401/403!
-                raise EmailAuthError(msg)
+                raise EmailAuthError(msg, attempts=max(1, budget.failed_attempts))
             if discovered_url and working_user:
                 if not verify_live:
                     return ResolvedEndpoint(
@@ -3922,7 +4480,7 @@ def discover_and_resolve_endpoint(
                 if ep is not None:
                     return ep
                 if auth_err:
-                    raise EmailAuthError(auth_err)
+                    raise EmailAuthError(auth_err, attempts=max(1, budget.failed_attempts))
 
     # 3d. Mozilla Autoconfig or IMAP/SMTP Banner Probes.
     if cfg.protocol in ("auto", "imap"):
@@ -4008,6 +4566,16 @@ class EndpointManager:
         self._fp = None
         self._ep = None
 
+    def cached_protocol_for(self, cfg: EmailConfig) -> Optional[str]:
+        """Return known protocol ('imap' or 'ews') from explicit settings or in-memory cache without I/O."""
+        if cfg.explicit_imap_host:
+            return "imap"
+        if cfg.explicit_ews_url:
+            return "ews"
+        if self._ep is not None and self._fp == discovery_config_fingerprint(cfg):
+            return self._ep.protocol
+        return None
+
     async def invalidate(self, connector: YcpConnector) -> None:
         async with self._lock:
             self._fp = None
@@ -4015,7 +4583,13 @@ class EndpointManager:
             with contextlib.suppress(Exception):
                 await connector.kv_set(KV_DISCOVERED_KEY, None)
 
-    async def resolve_runtime(self, connector: YcpConnector, cfg: EmailConfig) -> EmailConfig:
+    async def resolve_runtime(
+        self,
+        connector: YcpConnector,
+        cfg: EmailConfig,
+        *,
+        caller_holds_gate: bool = False,
+    ) -> EmailConfig:
         # Fast path for explicit IMAP configurations (0 discovery / KV overhead).
         if cfg.explicit_imap_host:
             return replace(cfg, protocol="imap")
@@ -4046,13 +4620,40 @@ class EndpointManager:
                 except Exception:
                     pass
 
-            await auth_latch.check_or_raise(connector, cfg)
-            ep = await asyncio.to_thread(
-                discover_and_resolve_endpoint,
-                cfg,
-                budget_sec=CHECK_CONFIG_AUTO_TOTAL_TIMEOUT_SEC,
-                verify_live=True,
-            )
+            async def _run_discovery() -> ResolvedEndpoint:
+                max_attempts = (
+                    1
+                    if (auth_latch.is_cooldown_probe_pending() or auth_latch.has_pending_auth_strike(cfg))
+                    else 2
+                )
+                ep_local = await asyncio.to_thread(
+                    discover_and_resolve_endpoint,
+                    cfg,
+                    budget_sec=CHECK_CONFIG_AUTO_TOTAL_TIMEOUT_SEC,
+                    verify_live=True,
+                    max_auth_attempts=max_attempts,
+                )
+                await auth_latch.mark_auth_ok(connector, cfg, fresh_auth=True, service=ep_local.protocol)
+                return ep_local
+
+            if caller_holds_gate:
+                ep = await _run_discovery()
+            else:
+                async with auth_latch.auth_attempt(connector, cfg):
+                    try:
+                        ep = await _run_discovery()
+                    except EmailAuthBlockedError:
+                        raise
+                    except EmailAuthError as auth_exc:
+                        safe_msg = _format_exc_redacted(auth_exc, cfg.password)
+                        await auth_latch.record_runtime_auth_failure(
+                            connector,
+                            cfg,
+                            safe_msg,
+                            strikes=max(1, int(getattr(auth_exc, "attempts", 1))),
+                        )
+                        raise _HandledAuthFailure(safe_msg) from None
+
             self._fp = fp
             self._ep = ep
             if not cfg.explicit_ews_url:
@@ -4079,15 +4680,26 @@ class MailRuntimePoller:
         *,
         idle_renew_sec: float = IMAP_IDLE_RENEW_SEC,
         poll_interval_override_sec: Optional[float] = None,
+        auth_retry_cooldown_sec: float = AUTH_TRANSIENT_RETRY_COOLDOWN_SEC,
     ) -> None:
         self._conn = connector
         self._store = store
         self._idle_renew_sec = idle_renew_sec
         self._poll_interval_override_sec = poll_interval_override_sec
+        self._auth_retry_cooldown_sec = max(0.05, float(auth_retry_cooldown_sec))
         self._stop_event = threading.Event()
         self._async_stop: Optional[asyncio.Event] = None
         self._task: Optional[asyncio.Task[None]] = None
         self._active_sub: Optional[Any] = None
+        self._lifecycle_lock: Optional[asyncio.Lock] = None
+        self._lifecycle_lock_loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def _get_lifecycle_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._lifecycle_lock is None or self._lifecycle_lock_loop is not loop:
+            self._lifecycle_lock = asyncio.Lock()
+            self._lifecycle_lock_loop = loop
+        return self._lifecycle_lock
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -4113,6 +4725,37 @@ class MailRuntimePoller:
             self._task = asyncio.create_task(self.run_loop())
         return self._task
 
+    async def ensure_started(self) -> asyncio.Task[None]:
+        async with self._get_lifecycle_lock():
+            return self.start()
+
+    async def restart(self) -> asyncio.Task[None]:
+        async with self._get_lifecycle_lock():
+            prev = self._task
+            if prev is not None and not prev.done():
+                self.stop()
+                try:
+                    await asyncio.wait_for(prev, timeout=3.0)
+                except asyncio.TimeoutError:
+                    prev.cancel()
+                    with contextlib.suppress(BaseException):
+                        await prev
+                except BaseException:
+                    pass
+            self._task = None
+            return self.start()
+
+    async def _wait_sleep(self, timeout_sec: float) -> bool:
+        if self._stop_event.is_set():
+            return True
+        if self._async_stop is not None:
+            try:
+                await asyncio.wait_for(self._async_stop.wait(), timeout=max(0.01, float(timeout_sec)))
+                return True
+            except asyncio.TimeoutError:
+                return self._stop_event.is_set()
+        return await asyncio.to_thread(self._stop_event.wait, max(0.01, float(timeout_sec)))
+
     async def _wait_until_stopped(self) -> None:
         if self._async_stop is not None:
             await self._async_stop.wait()
@@ -4129,21 +4772,60 @@ class MailRuntimePoller:
         await auth_latch.ensure_loaded(self._conn, base_cfg)
         if auth_latch.is_latched_for(base_cfg):
             with contextlib.suppress(Exception):
-                await self._conn.report_status("error", AUTH_LATCH_STATUS_MSG)
+                await self._conn.report_status("error", auth_latch.format_status_message())
             await self._wait_until_stopped()
             return
 
         backoff = 2.0
         while not self._stop_event.is_set():
             try:
-                eff_cfg = await endpoint_manager.resolve_runtime(self._conn, base_cfg)
+                eff_cfg = await endpoint_manager.resolve_runtime(self._conn, base_cfg, caller_holds_gate=False)
+            except EmailAuthBlockedError as blk:
+                if not blk.retryable or auth_latch.is_latched_for(base_cfg):
+                    await self._wait_until_stopped()
+                    return
+                rem = auth_latch.strike_cooldown_remaining(base_cfg)
+                wait_s = max(0.05, rem) if rem > 0 else min(0.2, self._auth_retry_cooldown_sec)
+                if await self._wait_sleep(wait_s):
+                    return
+                continue
+            except _HandledAuthFailure as handled:
+                safe_err = str(handled)
+                if auth_latch.is_latched_for(base_cfg):
+                    sys.stderr.write(f"[email] Startup authentication failed; latching to prevent lockout: {safe_err}\n")
+                    sys.stderr.flush()
+                    await self._wait_until_stopped()
+                    return
+                with contextlib.suppress(Exception):
+                    await self._conn.report_status(
+                        "degraded",
+                        f"Re-verifying mail authentication after transient error: {safe_err[:120]}",
+                    )
+                if await self._wait_sleep(self._auth_retry_cooldown_sec):
+                    return
+                continue
             except EmailAuthError as auth_exc:
                 safe_err = _format_exc_redacted(auth_exc, base_cfg.password)
-                sys.stderr.write(f"[email] Startup authentication failed; latching to prevent lockout: {safe_err}\n")
-                sys.stderr.flush()
-                await auth_latch.trip(self._conn, base_cfg, safe_err)
-                await self._wait_until_stopped()
-                return
+                tripped = await auth_latch.record_runtime_auth_failure(
+                    self._conn,
+                    base_cfg,
+                    safe_err,
+                    cooldown_sec=self._auth_retry_cooldown_sec,
+                    strikes=max(1, int(getattr(auth_exc, "attempts", 1))),
+                )
+                if tripped:
+                    sys.stderr.write(f"[email] Startup authentication failed; latching to prevent lockout: {safe_err}\n")
+                    sys.stderr.flush()
+                    await self._wait_until_stopped()
+                    return
+                with contextlib.suppress(Exception):
+                    await self._conn.report_status(
+                        "degraded",
+                        f"Re-verifying mail authentication after transient error: {safe_err[:120]}",
+                    )
+                if await self._wait_sleep(self._auth_retry_cooldown_sec):
+                    return
+                continue
             except asyncio.CancelledError:
                 self._stop_event.set()
                 raise
@@ -4171,6 +4853,7 @@ class MailRuntimePoller:
                     self._conn,
                     self._store,
                     poll_interval_override_sec=self._poll_interval_override_sec,
+                    auth_retry_cooldown_sec=self._auth_retry_cooldown_sec,
                 )
             else:
                 sub = ImapPoller(
@@ -4178,6 +4861,7 @@ class MailRuntimePoller:
                     self._store,
                     idle_renew_sec=self._idle_renew_sec,
                     poll_interval_override_sec=self._poll_interval_override_sec,
+                    auth_retry_cooldown_sec=self._auth_retry_cooldown_sec,
                 )
             sub._async_stop = self._async_stop
             sub._stop_event = self._stop_event
@@ -4210,27 +4894,64 @@ def _notify_all_pollers_watch_rules_changed() -> None:
             p.notify_watch_rules_changed()
 
 
-async def _prepare_runtime_config(*, for_outbox: bool = False) -> Tuple[EmailConfig, EmailConfig]:
-    """Load base config, enforce persistent auth-latch (0 network calls if latched), and resolve endpoint."""
+def _infer_known_service(base_cfg: EmailConfig, *, outbound: bool = False) -> Optional[str]:
+    proto = endpoint_manager.cached_protocol_for(base_cfg)
+    if proto == "ews":
+        return "ews"
+    if proto == "imap":
+        return "smtp" if outbound else "imap"
+    return None
+
+
+@contextlib.asynccontextmanager
+async def _runtime_mail_session(*, for_outbox: bool = False, outbound: bool = False):
+    """Load base config, enforce persistent AuthLatch + single-flight gate, and resolve runtime endpoint."""
     try:
         base_cfg = load_active_config()
     except ValueError as exc:
         if for_outbox:
             raise OutboxError(f"Invalid email configuration: {exc}", disposition="permanent") from exc
         raise
+
+    svc_hint = _infer_known_service(base_cfg, outbound=(for_outbox or outbound))
     try:
-        await auth_latch.check_or_raise(conn, base_cfg)
-        eff_cfg = await endpoint_manager.resolve_runtime(conn, base_cfg)
-        return base_cfg, eff_cfg
-    except EmailAuthError as auth_exc:
-        if not auth_latch.is_latched_for(base_cfg):
-            await auth_latch.trip(conn, base_cfg, str(auth_exc))
+        async with auth_latch.auth_attempt(conn, base_cfg, service=svc_hint):
+            try:
+                eff_cfg = await endpoint_manager.resolve_runtime(conn, base_cfg, caller_holds_gate=True)
+            except EmailAuthBlockedError:
+                raise
+            except EmailAuthError as auth_exc:
+                safe_msg = _format_exc_redacted(auth_exc, base_cfg.password)
+                await auth_latch.record_runtime_auth_failure(
+                    conn,
+                    base_cfg,
+                    safe_msg,
+                    strikes=max(1, int(getattr(auth_exc, "attempts", 1))),
+                )
+                raise
+            except Exception as exc:
+                if for_outbox:
+                    raise OutboxError(_format_exc_redacted(exc, base_cfg.password), disposition="retryable") from exc
+                raise
+            yield base_cfg, eff_cfg
+    except EmailAuthBlockedError as blk:
         if for_outbox:
-            raise OutboxError(str(auth_exc), disposition="permanent") from auth_exc
+            raise OutboxError(
+                str(blk),
+                disposition="retryable" if blk.retryable else "permanent",
+                retry_after_sec=blk.retry_after_sec,
+            ) from None
         raise
-    except Exception as exc:
+    except OutboxError:
+        raise
+    except EmailAuthError as auth_exc:
         if for_outbox:
-            raise OutboxError(_format_exc_redacted(exc, base_cfg.password), disposition="retryable") from exc
+            tripped = auth_latch.is_latched_for(base_cfg)
+            raise OutboxError(
+                _format_exc_redacted(auth_exc, base_cfg.password),
+                disposition="permanent" if tripped else "retryable",
+                retry_after_sec=None if tripped else int(AUTH_TRANSIENT_RETRY_COOLDOWN_SEC),
+            ) from None
         raise
 
 
@@ -4431,14 +5152,19 @@ async def send_email_outbound(
                 in_reply_to=clean_in_reply_to,
                 references=clean_refs,
             )
+        await auth_latch.mark_auth_ok(conn, auth_cfg, fresh_auth=True, service="ews" if is_ews else "smtp")
     except OutboxError:
         state_store.remove_sent_message_id(msg_id)
         raise
     except (EwsAuthError, NtlmAuthError) as auth_exc:
         state_store.remove_sent_message_id(msg_id)
         safe_msg = _format_exc_redacted(auth_exc, cfg.password)
-        await auth_latch.trip(conn, auth_cfg, safe_msg)
-        raise OutboxError(f"Exchange EWS authentication failed: {safe_msg}", disposition="permanent") from None
+        tripped = await auth_latch.record_runtime_auth_failure(conn, auth_cfg, safe_msg, service="ews")
+        raise OutboxError(
+            f"Exchange EWS authentication failed: {safe_msg}",
+            disposition="permanent" if tripped else "retryable",
+            retry_after_sec=None if tripped else int(AUTH_TRANSIENT_RETRY_COOLDOWN_SEC),
+        ) from None
     except EwsError as ews_exc:
         state_store.remove_sent_message_id(msg_id)
         safe_msg = _format_exc_redacted(ews_exc, cfg.password)
@@ -4450,8 +5176,12 @@ async def send_email_outbound(
     except smtplib.SMTPAuthenticationError as smtp_auth:
         state_store.remove_sent_message_id(msg_id)
         safe_msg = _format_exc_redacted(smtp_auth, cfg.password)
-        await auth_latch.trip(conn, auth_cfg, safe_msg)
-        raise OutboxError(f"SMTP authentication failed: {safe_msg}", disposition="permanent") from None
+        tripped = await auth_latch.record_runtime_auth_failure(conn, auth_cfg, safe_msg, service="smtp")
+        raise OutboxError(
+            f"SMTP authentication failed: {safe_msg}",
+            disposition="permanent" if tripped else "retryable",
+            retry_after_sec=None if tripped else int(AUTH_TRANSIENT_RETRY_COOLDOWN_SEC),
+        ) from None
     except Exception as exc:
         state_store.remove_sent_message_id(msg_id)
         if is_ews:
@@ -4543,8 +5273,11 @@ def _format_confirm_email(bot_name: str, inter: Dict[str, Any], fallback_text: s
 
 @conn.on_outbox
 async def handle_outbox(env: Dict[str, Any]) -> Optional[str]:
-    base_cfg, cfg = await _prepare_runtime_config(for_outbox=True)
+    async with _runtime_mail_session(for_outbox=True) as (base_cfg, cfg):
+        return await _handle_outbox_with_cfg(env, base_cfg, cfg)
 
+
+async def _handle_outbox_with_cfg(env: Dict[str, Any], base_cfg: EmailConfig, cfg: EmailConfig) -> Optional[str]:
     if cfg.protocol != "ews" and not cfg.smtp_host:
         raise OutboxError("SMTP host is not configured (`smtpHost` is required to send emails)", disposition="permanent")
 
@@ -4812,10 +5545,10 @@ def _context_read_ews_blocking(
     folder: str,
     limit: int,
     cursor_offset: int,
-) -> Dict[str, Any]:
+) -> Tuple[Dict[str, Any], bool]:
     client = make_ews_client(cfg)
     try:
-        return client.get_thread_messages(
+        res = client.get_thread_messages(
             cached_item_ids=cached_item_ids,
             channel_id=channel_id,
             folder=folder,
@@ -4824,58 +5557,69 @@ def _context_read_ews_blocking(
             max_body_chars=cfg.max_body_chars,
             timeout=DEFAULT_IO_TIMEOUT_SEC,
         )
+        return res, client.consume_fresh_auth_flag()
     finally:
         client.close()
 
 
 @conn.on_context
 async def handle_context(params: Dict[str, Any]) -> Dict[str, Any]:
-    base_cfg, cfg = await _prepare_runtime_config()
-    thread_id = validate_no_crlf_nul(str(params.get("threadId") or ""), "threadId").strip()
-    channel_id = validate_no_crlf_nul(str(params.get("channelId") or ""), "channelId").strip()
-    if not thread_id and not channel_id:
-        return {"messages": [], "nextCursor": None}
-    try:
-        limit = max(1, min(50, int(params.get("limit") or 20)))
-    except (TypeError, ValueError):
-        limit = 20
-    cursor_offset = 0
-    raw_cursor = params.get("cursor")
-    if raw_cursor is not None and str(raw_cursor).strip():
+    async with _runtime_mail_session() as (base_cfg, cfg):
+        thread_id = validate_no_crlf_nul(str(params.get("threadId") or ""), "threadId").strip()
+        channel_id = validate_no_crlf_nul(str(params.get("channelId") or ""), "channelId").strip()
+        if not thread_id and not channel_id:
+            return {"messages": [], "nextCursor": None}
         try:
-            cursor_offset = max(0, int(str(raw_cursor).strip()))
-        except ValueError:
-            raise ValueError(f"Invalid context/read cursor: {raw_cursor!r}")
+            limit = max(1, min(50, int(params.get("limit") or 20)))
+        except (TypeError, ValueError):
+            limit = 20
+        cursor_offset = 0
+        raw_cursor = params.get("cursor")
+        if raw_cursor is not None and str(raw_cursor).strip():
+            try:
+                cursor_offset = max(0, int(str(raw_cursor).strip()))
+            except ValueError:
+                raise ValueError(f"Invalid context/read cursor: {raw_cursor!r}")
 
-    await state_store.ensure_loaded(conn)
-    thread_meta = state_store.get_thread(thread_id) if thread_id else None
-    thread_folder = str((thread_meta or {}).get("folder") or "").strip() or cfg.folder
-    try:
-        if cfg.protocol == "ews":
-            cached_ews_ids = list(thread_meta.get("ewsItemIds") or []) if thread_meta else []
-            return await asyncio.to_thread(
-                _context_read_ews_blocking,
+        await state_store.ensure_loaded(conn)
+        thread_meta = state_store.get_thread(thread_id) if thread_id else None
+        thread_folder = str((thread_meta or {}).get("folder") or "").strip() or cfg.folder
+        svc = "ews" if cfg.protocol == "ews" else "imap"
+        try:
+            if cfg.protocol == "ews":
+                cached_ews_ids = list(thread_meta.get("ewsItemIds") or []) if thread_meta else []
+                res, did_fresh_auth = await asyncio.to_thread(
+                    _context_read_ews_blocking,
+                    cfg,
+                    cached_item_ids=cached_ews_ids,
+                    channel_id=channel_id,
+                    folder=thread_folder,
+                    limit=limit,
+                    cursor_offset=cursor_offset,
+                )
+                if did_fresh_auth:
+                    await auth_latch.mark_auth_ok(conn, base_cfg, fresh_auth=True, service=svc)
+                return res
+            cached_uids = list(thread_meta.get("uids") or []) if thread_meta else []
+            res = await asyncio.to_thread(
+                _context_read_blocking,
                 cfg,
-                cached_item_ids=cached_ews_ids,
+                thread_id=thread_id,
                 channel_id=channel_id,
+                cached_uids=cached_uids,
                 folder=thread_folder,
                 limit=limit,
                 cursor_offset=cursor_offset,
             )
-        cached_uids = list(thread_meta.get("uids") or []) if thread_meta else []
-        return await asyncio.to_thread(
-            _context_read_blocking,
-            cfg,
-            thread_id=thread_id,
-            channel_id=channel_id,
-            cached_uids=cached_uids,
-            folder=thread_folder,
-            limit=limit,
-            cursor_offset=cursor_offset,
-        )
-    except (EmailAuthError, EwsAuthError, NtlmAuthError) as auth_exc:
-        await auth_latch.trip(conn, base_cfg, str(auth_exc))
-        raise
+            await auth_latch.mark_auth_ok(conn, base_cfg, fresh_auth=True, service=svc)
+            return res
+        except EmailAuthBlockedError:
+            raise
+        except (EmailAuthError, EwsAuthError, NtlmAuthError) as auth_exc:
+            await auth_latch.record_runtime_auth_failure(
+                conn, base_cfg, _format_exc_redacted(auth_exc, base_cfg.password), service=svc
+            )
+            raise
 
 
 def _parse_media_ref(fetch_ref: str, default_folder: str) -> Tuple[str, int, int]:
@@ -4943,48 +5687,57 @@ def _media_fetch_ews_blocking(cfg: EmailConfig, *, attachment_id: str, max_bytes
 
 @conn.on_media
 async def handle_media(params: Dict[str, Any]) -> Dict[str, Any]:
-    base_cfg, cfg = await _prepare_runtime_config()
-    fetch_ref = validate_no_crlf_nul(str(params.get("fetchRef") or ""), "fetchRef").strip()
+    async with _runtime_mail_session() as (base_cfg, cfg):
+        fetch_ref = validate_no_crlf_nul(str(params.get("fetchRef") or ""), "fetchRef").strip()
 
-    raw_max = params.get("maxBytes")
-    if raw_max is None:
-        max_bytes = MAX_INLINE_MEDIA_BYTES
-    else:
-        if isinstance(raw_max, bool):
-            raise ValueError("maxBytes must be a positive integer")
-        max_bytes = int(raw_max)
-        if max_bytes < 1:
-            raise ValueError("maxBytes must be a positive integer")
-        max_bytes = min(max_bytes, MAX_INLINE_MEDIA_BYTES)
+        raw_max = params.get("maxBytes")
+        if raw_max is None:
+            max_bytes = MAX_INLINE_MEDIA_BYTES
+        else:
+            if isinstance(raw_max, bool):
+                raise ValueError("maxBytes must be a positive integer")
+            max_bytes = int(raw_max)
+            if max_bytes < 1:
+                raise ValueError("maxBytes must be a positive integer")
+            max_bytes = min(max_bytes, MAX_INLINE_MEDIA_BYTES)
 
-    try:
-        if fetch_ref.startswith("ews:"):
-            att_id = fetch_ref[4:].strip()
-            if not att_id:
-                raise ValueError("Invalid EWS fetchRef (missing attachment ID)")
-            if cfg.protocol != "ews":
-                raise ValueError("EWS fetchRef requires an Exchange EWS email connection")
-            return await asyncio.to_thread(
-                _media_fetch_ews_blocking,
+        svc = "ews" if cfg.protocol == "ews" else "imap"
+        try:
+            if fetch_ref.startswith("ews:"):
+                att_id = fetch_ref[4:].strip()
+                if not att_id:
+                    raise ValueError("Invalid EWS fetchRef (missing attachment ID)")
+                if cfg.protocol != "ews":
+                    raise ValueError("EWS fetchRef requires an Exchange EWS email connection")
+                res = await asyncio.to_thread(
+                    _media_fetch_ews_blocking,
+                    cfg,
+                    attachment_id=att_id,
+                    max_bytes=max_bytes,
+                )
+                await auth_latch.mark_auth_ok(conn, base_cfg, fresh_auth=True, service=svc)
+                return res
+
+            folder, uid, part_idx = _parse_media_ref(fetch_ref, cfg.folder)
+            if cfg.protocol == "ews":
+                raise ValueError("Invalid fetchRef for Exchange EWS (expected 'ews:<attachment_id>')")
+            res = await asyncio.to_thread(
+                _media_fetch_blocking,
                 cfg,
-                attachment_id=att_id,
+                folder=folder,
+                uid=uid,
+                part_idx=part_idx,
                 max_bytes=max_bytes,
             )
-
-        folder, uid, part_idx = _parse_media_ref(fetch_ref, cfg.folder)
-        if cfg.protocol == "ews":
-            raise ValueError("Invalid fetchRef for Exchange EWS (expected 'ews:<attachment_id>')")
-        return await asyncio.to_thread(
-            _media_fetch_blocking,
-            cfg,
-            folder=folder,
-            uid=uid,
-            part_idx=part_idx,
-            max_bytes=max_bytes,
-        )
-    except (EmailAuthError, EwsAuthError, NtlmAuthError) as auth_exc:
-        await auth_latch.trip(conn, base_cfg, str(auth_exc))
-        raise
+            await auth_latch.mark_auth_ok(conn, base_cfg, fresh_auth=True, service=svc)
+            return res
+        except EmailAuthBlockedError:
+            raise
+        except (EmailAuthError, EwsAuthError, NtlmAuthError) as auth_exc:
+            await auth_latch.record_runtime_auth_failure(
+                conn, base_cfg, _format_exc_redacted(auth_exc, base_cfg.password), service=svc
+            )
+            raise
 
 
 # ---------- MCP Tools (Short-Lived Isolated IMAP & Validated SMTP) ----------
@@ -5062,14 +5815,22 @@ def _list_folders_ews_blocking(cfg: EmailConfig) -> Dict[str, Any]:
     input_schema={"type": "object", "properties": {}},
 )
 async def tool_list_folders(_inp: Dict[str, Any]) -> Dict[str, Any]:
-    base_cfg, cfg = await _prepare_runtime_config()
-    try:
-        if cfg.protocol == "ews":
-            return await asyncio.to_thread(_list_folders_ews_blocking, cfg)
-        return await asyncio.to_thread(_list_folders_blocking, cfg)
-    except (EmailAuthError, EwsAuthError, NtlmAuthError) as auth_exc:
-        await auth_latch.trip(conn, base_cfg, str(auth_exc))
-        raise
+    async with _runtime_mail_session() as (base_cfg, cfg):
+        svc = "ews" if cfg.protocol == "ews" else "imap"
+        try:
+            if cfg.protocol == "ews":
+                res = await asyncio.to_thread(_list_folders_ews_blocking, cfg)
+            else:
+                res = await asyncio.to_thread(_list_folders_blocking, cfg)
+            await auth_latch.mark_auth_ok(conn, base_cfg, fresh_auth=True, service=svc)
+            return res
+        except EmailAuthBlockedError:
+            raise
+        except (EmailAuthError, EwsAuthError, NtlmAuthError) as auth_exc:
+            await auth_latch.record_runtime_auth_failure(
+                conn, base_cfg, _format_exc_redacted(auth_exc, base_cfg.password), service=svc
+            )
+            raise
 
 
 async def _fetch_live_folder_catalog(cfg: EmailConfig) -> List[Dict[str, Any]]:
@@ -5116,47 +5877,54 @@ def _format_available_folder_summary(catalog: Sequence[Dict[str, Any]], *, proto
     },
 )
 async def tool_get_watch_folders(inp: Dict[str, Any]) -> Dict[str, Any]:
-    base_cfg, cfg = await _prepare_runtime_config()
-    raw_inc_avail = inp.get("include_available_folders")
-    if raw_inc_avail is None:
-        raw_inc_avail = inp.get("includeAvailableFolders")
-    include_avail = True if raw_inc_avail is None else bool(raw_inc_avail)
+    async with _runtime_mail_session() as (base_cfg, cfg):
+        raw_inc_avail = inp.get("include_available_folders")
+        if raw_inc_avail is None:
+            raw_inc_avail = inp.get("includeAvailableFolders")
+        include_avail = True if raw_inc_avail is None else bool(raw_inc_avail)
+        svc = "ews" if cfg.protocol == "ews" else "imap"
 
-    try:
-        await watch_rules_store.ensure_loaded(conn)
-        rule = watch_rules_store.current_rule(cfg)
-        catalog: Optional[List[Dict[str, Any]]] = None
-        if include_avail or rule["includeSubfolders"] or rule["excludeFolders"]:
-            catalog = await _fetch_live_folder_catalog(cfg)
-        effective, truncated = expand_watch_folders(
-            rule["folders"],
-            include_subfolders=bool(rule["includeSubfolders"]),
-            exclude_folders=rule["excludeFolders"],
-            catalog=catalog,
-            protocol=cfg.protocol,
-            max_folders=MAX_WATCHED_FOLDERS,
-        )
-        result: Dict[str, Any] = {
-            "source": rule["source"],
-            "protocol": cfg.protocol,
-            "folders": rule["folders"],
-            "includeSubfolders": rule["includeSubfolders"],
-            "excludeFolders": rule["excludeFolders"],
-            "effectiveFolders": effective,
-            "truncated": truncated,
-            "maxWatchedFolders": MAX_WATCHED_FOLDERS,
-            "configDefault": {
-                "folders": list(cfg.folders or [cfg.folder]),
-                "includeSubfolders": bool(cfg.include_subfolders),
-            },
-            "updatedAt": rule["updatedAt"],
-        }
-        if include_avail and catalog is not None:
-            result["availableFolders"] = _format_available_folder_summary(catalog, protocol=cfg.protocol)
-        return result
-    except (EmailAuthError, EwsAuthError, NtlmAuthError) as auth_exc:
-        await auth_latch.trip(conn, base_cfg, str(auth_exc))
-        raise
+        try:
+            await watch_rules_store.ensure_loaded(conn)
+            rule = watch_rules_store.current_rule(cfg)
+            catalog: Optional[List[Dict[str, Any]]] = None
+            if include_avail or rule["includeSubfolders"] or rule["excludeFolders"]:
+                catalog = await _fetch_live_folder_catalog(cfg)
+            effective, truncated = expand_watch_folders(
+                rule["folders"],
+                include_subfolders=bool(rule["includeSubfolders"]),
+                exclude_folders=rule["excludeFolders"],
+                catalog=catalog,
+                protocol=cfg.protocol,
+                max_folders=MAX_WATCHED_FOLDERS,
+            )
+            result: Dict[str, Any] = {
+                "source": rule["source"],
+                "protocol": cfg.protocol,
+                "folders": rule["folders"],
+                "includeSubfolders": rule["includeSubfolders"],
+                "excludeFolders": rule["excludeFolders"],
+                "effectiveFolders": effective,
+                "truncated": truncated,
+                "maxWatchedFolders": MAX_WATCHED_FOLDERS,
+                "configDefault": {
+                    "folders": list(cfg.folders or [cfg.folder]),
+                    "includeSubfolders": bool(cfg.include_subfolders),
+                },
+                "updatedAt": rule["updatedAt"],
+            }
+            if include_avail and catalog is not None:
+                result["availableFolders"] = _format_available_folder_summary(catalog, protocol=cfg.protocol)
+            if catalog is not None:
+                await auth_latch.mark_auth_ok(conn, base_cfg, fresh_auth=True, service=svc)
+            return result
+        except EmailAuthBlockedError:
+            raise
+        except (EmailAuthError, EwsAuthError, NtlmAuthError) as auth_exc:
+            await auth_latch.record_runtime_auth_failure(
+                conn, base_cfg, _format_exc_redacted(auth_exc, base_cfg.password), service=svc
+            )
+            raise
 
 
 @conn.mcp_tool(
@@ -5199,8 +5967,12 @@ async def tool_get_watch_folders(inp: Dict[str, Any]) -> Dict[str, Any]:
     },
 )
 async def tool_set_watch_folders(inp: Dict[str, Any]) -> Dict[str, Any]:
-    base_cfg, cfg = await _prepare_runtime_config()
+    async with _runtime_mail_session() as (base_cfg, cfg):
+        return await _tool_set_watch_folders_with_cfg(inp, base_cfg, cfg)
 
+
+async def _tool_set_watch_folders_with_cfg(inp: Dict[str, Any], base_cfg: EmailConfig, cfg: EmailConfig) -> Dict[str, Any]:
+    svc = "ews" if cfg.protocol == "ews" else "imap"
     raw_mode = inp.get("mode")
     mode = "replace" if raw_mode is None or not str(raw_mode).strip() else str(raw_mode).strip().lower()
     if mode not in ("replace", "add", "remove", "reset"):
@@ -5229,6 +6001,7 @@ async def tool_set_watch_folders(inp: Dict[str, Any]) -> Dict[str, Any]:
             catalog: Optional[List[Dict[str, Any]]] = None
             if rule["includeSubfolders"] or rule["excludeFolders"]:
                 catalog = await _fetch_live_folder_catalog(cfg)
+                await auth_latch.mark_auth_ok(conn, base_cfg, fresh_auth=True, service=svc)
             effective, truncated = expand_watch_folders(
                 rule["folders"],
                 include_subfolders=bool(rule["includeSubfolders"]),
@@ -5399,6 +6172,7 @@ async def tool_set_watch_folders(inp: Dict[str, Any]) -> Dict[str, Any]:
                 exclude_folders=new_excludes,
             )
             _notify_all_pollers_watch_rules_changed()
+            await auth_latch.mark_auth_ok(conn, base_cfg, fresh_auth=True, service=svc)
             return {
                 "updated": True,
                 "mode": mode,
@@ -5414,8 +6188,12 @@ async def tool_set_watch_folders(inp: Dict[str, Any]) -> Dict[str, Any]:
                     "(historical emails are not re-pushed)."
                 ),
             }
+    except EmailAuthBlockedError:
+        raise
     except (EmailAuthError, EwsAuthError, NtlmAuthError) as auth_exc:
-        await auth_latch.trip(conn, base_cfg, str(auth_exc))
+        await auth_latch.record_runtime_auth_failure(
+            conn, base_cfg, _format_exc_redacted(auth_exc, base_cfg.password), service=svc
+        )
         raise
 
 
@@ -5567,25 +6345,39 @@ def _search_emails_ews_blocking(
     },
 )
 async def tool_search_emails(inp: Dict[str, Any]) -> Dict[str, Any]:
-    base_cfg, cfg = await _prepare_runtime_config()
-    query = validate_no_crlf_nul(str(inp.get("query") or ""), "query").strip()
-    sender = validate_no_crlf_nul(str(inp.get("from") or ""), "from").strip()
-    subject = validate_no_crlf_nul(str(inp.get("subject") or ""), "subject").strip()
-    unseen = bool(inp.get("unseen", False))
-    since = validate_no_crlf_nul(str(inp.get("since") or ""), "since").strip()
-    folder = validate_folder(inp.get("folder"), cfg.folder)
-    raw_limit = inp.get("limit")
-    if raw_limit is None:
-        limit = 20
-    elif isinstance(raw_limit, bool):
-        raise ValueError("limit must be an integer")
-    else:
-        limit = max(1, min(50, int(raw_limit)))
+    async with _runtime_mail_session() as (base_cfg, cfg):
+        query = validate_no_crlf_nul(str(inp.get("query") or ""), "query").strip()
+        sender = validate_no_crlf_nul(str(inp.get("from") or ""), "from").strip()
+        subject = validate_no_crlf_nul(str(inp.get("subject") or ""), "subject").strip()
+        unseen = bool(inp.get("unseen", False))
+        since = validate_no_crlf_nul(str(inp.get("since") or ""), "since").strip()
+        folder = validate_folder(inp.get("folder"), cfg.folder)
+        raw_limit = inp.get("limit")
+        if raw_limit is None:
+            limit = 20
+        elif isinstance(raw_limit, bool):
+            raise ValueError("limit must be an integer")
+        else:
+            limit = max(1, min(50, int(raw_limit)))
 
-    try:
-        if cfg.protocol == "ews":
-            return await asyncio.to_thread(
-                _search_emails_ews_blocking,
+        svc = "ews" if cfg.protocol == "ews" else "imap"
+        try:
+            if cfg.protocol == "ews":
+                res = await asyncio.to_thread(
+                    _search_emails_ews_blocking,
+                    cfg,
+                    query=query,
+                    sender=sender,
+                    subject=subject,
+                    unseen=unseen,
+                    since=since,
+                    folder=folder,
+                    limit=limit,
+                )
+                await auth_latch.mark_auth_ok(conn, base_cfg, fresh_auth=True, service=svc)
+                return res
+            res = await asyncio.to_thread(
+                _search_emails_blocking,
                 cfg,
                 query=query,
                 sender=sender,
@@ -5595,20 +6387,15 @@ async def tool_search_emails(inp: Dict[str, Any]) -> Dict[str, Any]:
                 folder=folder,
                 limit=limit,
             )
-        return await asyncio.to_thread(
-            _search_emails_blocking,
-            cfg,
-            query=query,
-            sender=sender,
-            subject=subject,
-            unseen=unseen,
-            since=since,
-            folder=folder,
-            limit=limit,
-        )
-    except (EmailAuthError, EwsAuthError, NtlmAuthError) as auth_exc:
-        await auth_latch.trip(conn, base_cfg, str(auth_exc))
-        raise
+            await auth_latch.mark_auth_ok(conn, base_cfg, fresh_auth=True, service=svc)
+            return res
+        except EmailAuthBlockedError:
+            raise
+        except (EmailAuthError, EwsAuthError, NtlmAuthError) as auth_exc:
+            await auth_latch.record_runtime_auth_failure(
+                conn, base_cfg, _format_exc_redacted(auth_exc, base_cfg.password), service=svc
+            )
+            raise
 
 
 def _read_email_blocking(cfg: EmailConfig, *, uid: int, folder: str) -> Dict[str, Any]:
@@ -5696,34 +6483,43 @@ def _read_email_ews_blocking(cfg: EmailConfig, *, item_id: str, folder: str) -> 
     },
 )
 async def tool_read_email(inp: Dict[str, Any]) -> Dict[str, Any]:
-    base_cfg, cfg = await _prepare_runtime_config()
-    raw_uid = inp.get("uid")
-    raw_item_id = inp.get("itemId")
-    if raw_item_id is None:
-        raw_item_id = inp.get("item_id")
-    folder = validate_folder(inp.get("folder"), cfg.folder)
+    async with _runtime_mail_session() as (base_cfg, cfg):
+        raw_uid = inp.get("uid")
+        raw_item_id = inp.get("itemId")
+        if raw_item_id is None:
+            raw_item_id = inp.get("item_id")
+        folder = validate_folder(inp.get("folder"), cfg.folder)
+        svc = "ews" if cfg.protocol == "ews" else "imap"
 
-    try:
-        if cfg.protocol == "ews":
-            item_id = validate_no_crlf_nul(str(raw_item_id or ""), "itemId").strip()
-            if not item_id:
-                raise ValueError("itemId is required to read an email over Exchange EWS")
-            return await asyncio.to_thread(_read_email_ews_blocking, cfg, item_id=item_id, folder=folder)
-
-        if raw_uid is None and raw_item_id is not None and str(raw_item_id).strip():
-            raw_uid = str(raw_item_id).strip()
-        if isinstance(raw_uid, bool) or raw_uid is None:
-            raise ValueError("uid (or itemId) must be a positive integer")
         try:
-            uid = int(raw_uid)
-        except (TypeError, ValueError) as exc:
-            raise ValueError("uid (or itemId) must be a positive integer") from exc
-        if uid < 1:
-            raise ValueError("uid (or itemId) must be a positive integer")
-        return await asyncio.to_thread(_read_email_blocking, cfg, uid=uid, folder=folder)
-    except (EmailAuthError, EwsAuthError, NtlmAuthError) as auth_exc:
-        await auth_latch.trip(conn, base_cfg, str(auth_exc))
-        raise
+            if cfg.protocol == "ews":
+                item_id = validate_no_crlf_nul(str(raw_item_id or ""), "itemId").strip()
+                if not item_id:
+                    raise ValueError("itemId is required to read an email over Exchange EWS")
+                res = await asyncio.to_thread(_read_email_ews_blocking, cfg, item_id=item_id, folder=folder)
+                await auth_latch.mark_auth_ok(conn, base_cfg, fresh_auth=True, service=svc)
+                return res
+
+            if raw_uid is None and raw_item_id is not None and str(raw_item_id).strip():
+                raw_uid = str(raw_item_id).strip()
+            if isinstance(raw_uid, bool) or raw_uid is None:
+                raise ValueError("uid (or itemId) must be a positive integer")
+            try:
+                uid = int(raw_uid)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("uid (or itemId) must be a positive integer") from exc
+            if uid < 1:
+                raise ValueError("uid (or itemId) must be a positive integer")
+            res = await asyncio.to_thread(_read_email_blocking, cfg, uid=uid, folder=folder)
+            await auth_latch.mark_auth_ok(conn, base_cfg, fresh_auth=True, service=svc)
+            return res
+        except EmailAuthBlockedError:
+            raise
+        except (EmailAuthError, EwsAuthError, NtlmAuthError) as auth_exc:
+            await auth_latch.record_runtime_auth_failure(
+                conn, base_cfg, _format_exc_redacted(auth_exc, base_cfg.password), service=svc
+            )
+            raise
 
 
 @conn.mcp_tool(
@@ -5748,42 +6544,42 @@ async def tool_read_email(inp: Dict[str, Any]) -> Dict[str, Any]:
     },
 )
 async def tool_send_email(inp: Dict[str, Any]) -> Dict[str, Any]:
-    base_cfg, cfg = await _prepare_runtime_config()
-    to_addrs = parse_recipient_list(inp.get("to"), "to", required=True)
-    cc_addrs = parse_recipient_list(inp.get("cc"), "cc", required=False)
-    subject = validate_header_value(inp.get("subject"), "subject")
-    if not subject:
-        raise ValueError("subject is required")
-    body = str(inp.get("body") if inp.get("body") is not None else "")
+    async with _runtime_mail_session(outbound=True) as (base_cfg, cfg):
+        to_addrs = parse_recipient_list(inp.get("to"), "to", required=True)
+        cc_addrs = parse_recipient_list(inp.get("cc"), "cc", required=False)
+        subject = validate_header_value(inp.get("subject"), "subject")
+        if not subject:
+            raise ValueError("subject is required")
+        body = str(inp.get("body") if inp.get("body") is not None else "")
 
-    raw_reply_mid = inp.get("reply_to_message_id")
-    if raw_reply_mid is None:
-        raw_reply_mid = inp.get("replyToMessageId")
-    in_reply_to: Optional[str] = None
-    refs: List[str] = []
-    if raw_reply_mid is not None:
-        validate_no_crlf_nul(raw_reply_mid, "reply_to_message_id")
-        if raw_reply_mid.strip():
-            in_reply_to = validate_message_id(raw_reply_mid, "reply_to_message_id")
-            refs = [in_reply_to]
+        raw_reply_mid = inp.get("reply_to_message_id")
+        if raw_reply_mid is None:
+            raw_reply_mid = inp.get("replyToMessageId")
+        in_reply_to: Optional[str] = None
+        refs: List[str] = []
+        if raw_reply_mid is not None:
+            validate_no_crlf_nul(raw_reply_mid, "reply_to_message_id")
+            if raw_reply_mid.strip():
+                in_reply_to = validate_message_id(raw_reply_mid, "reply_to_message_id")
+                refs = [in_reply_to]
 
-    msg_id = await send_email_outbound(
-        cfg,
-        to_addrs=to_addrs,
-        cc_addrs=cc_addrs,
-        subject=subject,
-        body=body,
-        in_reply_to=in_reply_to,
-        references=refs,
-        latch_cfg=base_cfg,
-    )
-    return {
-        "sent": True,
-        "messageId": msg_id,
-        "to": to_addrs,
-        "cc": cc_addrs,
-        "subject": subject,
-    }
+        msg_id = await send_email_outbound(
+            cfg,
+            to_addrs=to_addrs,
+            cc_addrs=cc_addrs,
+            subject=subject,
+            body=body,
+            in_reply_to=in_reply_to,
+            references=refs,
+            latch_cfg=base_cfg,
+        )
+        return {
+            "sent": True,
+            "messageId": msg_id,
+            "to": to_addrs,
+            "cc": cc_addrs,
+            "subject": subject,
+        }
 
 
 # ---------- Lifecycle & `--check-config` CLI ----------
@@ -5791,7 +6587,15 @@ async def tool_send_email(inp: Dict[str, Any]) -> Dict[str, Any]:
 
 @conn.on_ready
 async def on_ready() -> None:
-    poller.start()
+    try:
+        base_cfg = load_active_config()
+    except ValueError:
+        await poller.ensure_started()
+        return
+    if await auth_latch.try_cooldown_unlatch_on_reconnect(conn, base_cfg):
+        await poller.restart()
+    else:
+        await poller.ensure_started()
 
 
 @conn.on_shutdown

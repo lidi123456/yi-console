@@ -32,6 +32,10 @@ use tokio_tungstenite::tungstenite::Message;
 
 pub const DEFAULT_PORT: u16 = 19800;
 pub const GATEWAY_PATH: &str = "/ycp/v1";
+/// Internal KV namespace tracking timestamps bumped strictly on explicit connector
+/// creation/config saves (`connectors.create` / `connectors.update`), never on
+/// enable/disable toggles or token rotations.
+pub(crate) const CONFIG_UPDATED_AT_KV_NS: &str = "_connector_config_updated_at";
 const MAX_WS_CONNECTIONS: usize = 64;
 pub(crate) const MAX_STDIO_LINE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_STDERR_LINE_BYTES: usize = 64 * 1024;
@@ -524,6 +528,12 @@ impl YcpGateway {
                     .flatten()
                     .or(current_token);
                 let gateway_url = engine.ycp.status().url;
+                let config_updated_at = engine
+                    .store
+                    .kv_get(CONFIG_UPDATED_AT_KV_NS, &cid_task)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| current_row.created_at.to_string());
 
                 let (prog, extra_prefix) = resolve_managed_program(&current_row.command[0]);
                 let args = &current_row.command[1..];
@@ -542,7 +552,8 @@ impl YcpGateway {
                     .env("YCP_CONNECTOR_ID", &current_row.id)
                     .env("YCP_DATA_DIR", engine.backend.data_dir())
                     .env("YCP_GATEWAY_URL", &gateway_url)
-                    .env("YCP_CONFIG_JSON", current_row.config.to_string());
+                    .env("YCP_CONFIG_JSON", current_row.config.to_string())
+                    .env("YCP_CONFIG_UPDATED_AT", &config_updated_at);
                 if let Some(ref tok) = current_token {
                     cmd.env("YCP_TOKEN", tok);
                 }

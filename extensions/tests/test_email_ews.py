@@ -288,6 +288,12 @@ class MockExchangeServer:
         self.forced_http_status: Optional[int] = None
         self.forced_http_headers: Dict[str, str] = {}
         self.find_item_display_to_only: bool = False
+        self.inject_ntlm_401_count: int = 0
+        self.type2_set_cookie: Optional[str] = None
+        self.type2_set_cookies: List[str] = []
+        self.resp_set_cookies: List[str] = []
+        self.auth_delay_sec: float = 0.0
+        self.seen_cookies: List[str] = []
         self.last_aqs_query: str = ""
         self.return_xxe: bool = False
         self.oversized_body_size: int = 0
@@ -328,6 +334,8 @@ class MockExchangeServer:
                 self.send_header("Connection", "keep-alive")
                 for k, v in (headers or {}).items():
                     self.send_header(k, v)
+                for ck in list(parent.resp_set_cookies):
+                    self.send_header("Set-Cookie", ck)
                 self.end_headers()
                 if body:
                     self.wfile.write(body)
@@ -339,6 +347,10 @@ class MockExchangeServer:
                 self.send_header("Connection", "keep-alive")
                 if challenge_b64:
                     self.send_header("WWW-Authenticate", f"NTLM {challenge_b64}")
+                    if parent.type2_set_cookie:
+                        self.send_header("Set-Cookie", parent.type2_set_cookie)
+                    for ck in list(parent.type2_set_cookies):
+                        self.send_header("Set-Cookie", ck)
                 else:
                     if parent.allow_ntlm:
                         self.send_header("WWW-Authenticate", "Negotiate")
@@ -349,10 +361,22 @@ class MockExchangeServer:
                 self.wfile.flush()
 
             def _authenticate(self) -> Optional[str]:
+                delay = parent.auth_delay_sec
+                if delay > 0:
+                    time.sleep(delay)
                 with parent.lock:
                     parent.total_requests += 1
+                    cookie_hdr = self.headers.get("Cookie")
+                    if cookie_hdr:
+                        parent.seen_cookies.append(cookie_hdr)
                 auth_hdr = self.headers.get("Authorization") or ""
                 if getattr(self, "_ntlm_authed_user", None) and not auth_hdr:
+                    with parent.lock:
+                        if parent.inject_ntlm_401_count > 0:
+                            # Simulate keep-alive context drop so client falls through to fresh NTLM handshake
+                            self._ntlm_authed_user = None  # type: ignore[attr-defined]
+                            self._send_401()
+                            return None
                     return self._ntlm_authed_user  # type: ignore[attr-defined]
 
                 if not auth_hdr:
@@ -403,6 +427,12 @@ class MockExchangeServer:
                         self._send_401(base64.b64encode(t2).decode("ascii"))
                         return None
                     if mtype == 3:
+                        with parent.lock:
+                            if parent.inject_ntlm_401_count > 0:
+                                parent.inject_ntlm_401_count -= 1
+                                parent.failed_auth_attempts += 1
+                                self._send_401()
+                                return None
                         t1 = getattr(self, "_ntlm_t1", b"")
                         t2 = getattr(self, "_ntlm_t2", b"")
                         with parent.lock:
@@ -2537,6 +2567,579 @@ class TestExchangeEwsE2E(unittest.TestCase):
                 finally:
                     self.ews_srv.forced_http_status = None
                     self.ews_srv.forced_http_headers = {}
+
+        asyncio.run(_run())
+
+
+    def test_transient_401_cooldown_recovery_updated_at_unlock_cooldown_probe_and_ntlm_cookies(self):
+        async def _run():
+            p1, p2, p3, p4 = self._patch_ycp()
+            with p1, p2, p3, p4:
+                # 1) NTLM L7 Set-Cookie affinity is forwarded on Type 3 and keep-alive reuse, then cleared on close()
+                self.ews_srv.type2_set_cookie = "BIGipServerEWS=node21; Path=/; HttpOnly"
+                self.ews_srv.seen_cookies.clear()
+                self._set_config(password="CorpPass!2026", username="CORP\\bot")
+                c_cookie = email_mod.make_ews_client(email_mod.load_active_config())
+                try:
+                    c_cookie.get_folder("INBOX")
+                    c_cookie.get_folder("INBOX")
+                    self.assertGreaterEqual(len(self.ews_srv.seen_cookies), 2)
+                    self.assertTrue(all("BIGipServerEWS=node21" in ck for ck in self.ews_srv.seen_cookies))
+                finally:
+                    c_cookie.close()
+                    self.ews_srv.type2_set_cookie = None
+
+                # 2) Transient single 401 on an already-authenticated EwsPoller recovers without latching!
+                email_mod.auth_latch.reset_for_tests()
+                self.kv_store.clear()
+                self.reported_statuses.clear()
+                poller = email_mod.MailRuntimePoller(
+                    email_mod.conn,
+                    email_mod.state_store,
+                    poll_interval_override_sec=0.05,
+                    auth_retry_cooldown_sec=0.08,
+                )
+                task = poller.start()
+                try:
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline and not any(st == "ok" for st, _ in self.reported_statuses):
+                        await asyncio.sleep(0.03)
+                    self.assertTrue(any(st == "ok" for st, _ in self.reported_statuses))
+                    self.assertTrue(email_mod.auth_latch.has_succeeded_for(email_mod.load_active_config()))
+
+                    # Inject strictly ONE transient NTLM Type 3 401
+                    self.reported_statuses.clear()
+                    self.ews_srv.inject_ntlm_401_count = 1
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline and not (
+                        any(st == "degraded" for st, _ in self.reported_statuses)
+                        and any(st == "ok" for st, _ in self.reported_statuses)
+                    ):
+                        await asyncio.sleep(0.03)
+                    self.assertTrue(any(st == "degraded" for st, _ in self.reported_statuses))
+                    self.assertTrue(any(st == "ok" for st, _ in self.reported_statuses))
+                    self.assertFalse(any(st == "error" for st, _ in self.reported_statuses))
+                    self.assertNotIn(email_mod.KV_AUTH_LATCH_KEY, self.kv_store)
+
+                    # Inject TWO consecutive 401s -> MUST latch on 2nd strike and surface real detail in status!
+                    self.reported_statuses.clear()
+                    self.ews_srv.inject_ntlm_401_count = 2
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline and not any(st == "error" for st, _ in self.reported_statuses):
+                        await asyncio.sleep(0.03)
+                    err_msgs = [msg for st, msg in self.reported_statuses if st == "error"]
+                    self.assertTrue(err_msgs, "2 consecutive 401s must trip auth_latch")
+                    self.assertIn("HTTP 401 authentication failed (NTLMv2)", err_msgs[-1])
+                    latch_data = json.loads(self.kv_store[email_mod.KV_AUTH_LATCH_KEY])
+                    self.assertEqual(latch_data["v"], 2)
+                finally:
+                    self.ews_srv.inject_ntlm_401_count = 0
+                    poller.stop()
+                    await asyncio.wait_for(task, timeout=5.0)
+
+                # 3) Edit & Save with SAME valid password (`YCP_CONFIG_UPDATED_AT` changes) immediately unlocks!
+                base_cfg = email_mod.load_active_config()
+                with patch.dict(os.environ, {"YCP_CONFIG_UPDATED_AT": "1700000000000"}):
+                    email_mod.auth_latch.reset_for_tests()
+                    await email_mod.auth_latch.trip(email_mod.conn, base_cfg, "HTTP 401 authentication failed (NTLMv2)")
+                    # Same updatedAt -> stays latched (0 requests)
+                    email_mod.auth_latch.reset_for_tests()
+                    reqs_before = self.ews_srv.total_requests
+                    with self.assertRaises(email_mod.EmailAuthError):
+                        await email_mod.tool_list_folders({})
+                    self.assertEqual(self.ews_srv.total_requests, reqs_before)
+
+                # Invalid, negative, zero, non-ASCII digit, or older timestamps MUST NOT unlock!
+                for bad_ts in ("invalid", "-1", "0", "1699999999999", "١٧٠٠٠٠٠٠٠٥٠٠٠"):
+                    with patch.dict(os.environ, {"YCP_CONFIG_UPDATED_AT": bad_ts}):
+                        email_mod.auth_latch.reset_for_tests()
+                        reqs_before = self.ews_srv.total_requests
+                        with self.assertRaises(email_mod.EmailAuthError):
+                            await email_mod.tool_list_folders({})
+                        self.assertEqual(self.ews_srv.total_requests, reqs_before, f"bad ts {bad_ts!r} must stay latched")
+
+                # Strictly newer updatedAt (same password!) -> clears latch and succeeds!
+                with patch.dict(os.environ, {"YCP_CONFIG_UPDATED_AT": "1700000005000"}):
+                    email_mod.auth_latch.reset_for_tests()
+                    fl = await email_mod.tool_list_folders({})
+                    self.assertGreaterEqual(len(fl["folders"]), 1)
+                    self.assertNotIn(email_mod.KV_AUTH_LATCH_KEY, self.kv_store)
+
+                # Legacy v1 latch row (no updatedAt): older OR same-second timestamps stay latched; next whole second unlocks!
+                now_sec = int(time.time())
+                self.kv_store[email_mod.KV_AUTH_LATCH_KEY] = json.dumps(
+                    {"v": 1, "fp": email_mod.credential_fingerprint(base_cfg), "detail": "legacy 401", "at": now_sec}
+                )
+                for stay_ts in (str((now_sec - 10) * 1000), str(now_sec * 1000 + 800)):
+                    with patch.dict(os.environ, {"YCP_CONFIG_UPDATED_AT": stay_ts}):
+                        email_mod.auth_latch.reset_for_tests()
+                        with self.assertRaises(email_mod.EmailAuthError):
+                            await email_mod.tool_list_folders({})
+                with patch.dict(os.environ, {"YCP_CONFIG_UPDATED_AT": str((now_sec + 1) * 1000)}):
+                    email_mod.auth_latch.reset_for_tests()
+                    fl = await email_mod.tool_list_folders({})
+                    self.assertGreaterEqual(len(fl["folders"]), 1)
+                    self.assertNotIn(email_mod.KV_AUTH_LATCH_KEY, self.kv_store)
+
+                # 4) Cooldown recovery probe after >= 30 min on manual restart/reconnect:
+                # 4a) If still failing -> strictly 1 probe and immediately re-latches with fresh timestamp!
+                old_ts = int(time.time()) - 2000
+                self.kv_store[email_mod.KV_AUTH_LATCH_KEY] = json.dumps(
+                    {"v": 2, "fp": email_mod.credential_fingerprint(base_cfg), "detail": "stale 401", "at": old_ts}
+                )
+                email_mod.auth_latch.reset_for_tests()
+                self.ews_srv.inject_ntlm_401_count = 1
+                with self.assertRaises(ews.EwsAuthError):
+                    await email_mod.tool_list_folders({})
+                self.assertTrue(email_mod.auth_latch.is_latched_for(base_cfg))
+                re_latched = json.loads(self.kv_store[email_mod.KV_AUTH_LATCH_KEY])
+                self.assertGreater(re_latched["at"], old_ts + 1000)
+
+                # 4b) If valid again after >= 30 min -> try_cooldown_unlatch_on_reconnect unlocks & clears KV on success!
+                email_mod.auth_latch._latched_at = old_ts
+                self.kv_store[email_mod.KV_AUTH_LATCH_KEY] = json.dumps(
+                    {"v": 2, "fp": email_mod.credential_fingerprint(base_cfg), "detail": "stale 401", "at": old_ts}
+                )
+                self.ews_srv.inject_ntlm_401_count = 0
+                should_restart = await email_mod.auth_latch.try_cooldown_unlatch_on_reconnect(email_mod.conn, base_cfg)
+                self.assertTrue(should_restart)
+                fl2 = await email_mod.tool_list_folders({})
+                self.assertGreaterEqual(len(fl2["folders"]), 1)
+                self.assertNotIn(email_mod.KV_AUTH_LATCH_KEY, self.kv_store)
+
+        asyncio.run(_run())
+
+    def test_auth_latch_concurrency_keepalive_isolation_on_ready_and_ntlm_cookie_hardening(self):
+        # 1) NTLM cookie parser & header merger hardening: deletion, control chars, caps, mixed-case Cookie, close() reset
+        self.assertIsNone(ntlm._parse_set_cookie_header("bad\x07name=val"))
+        self.assertIsNone(ntlm._parse_set_cookie_header("ok=bad\x1fval"))
+        self.assertIsNone(ntlm._parse_set_cookie_header("ok=bad\x7fval"))
+        self.assertIsNone(ntlm._parse_set_cookie_header("ok=" + ("x" * (ntlm.MAX_SINGLE_COOKIE_BYTES + 10))))
+        self.assertEqual(ntlm._parse_set_cookie_header("A=1; Max-Age=0"), ("A", None))
+        self.assertEqual(ntlm._parse_set_cookie_header("A=1; Max-Age=-5"), ("A", None))
+        self.assertEqual(
+            ntlm._parse_set_cookie_header("A=1; Expires=Thu, 01 Jan 1970 00:00:00 GMT"),
+            ("A", None),
+        )
+        # Max-Age > 0 overrides past Expires per RFC 6265
+        self.assertEqual(
+            ntlm._parse_set_cookie_header("A=1; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=600"),
+            ("A", "1"),
+        )
+        # Mixed-case duplicate Cookie keys are both popped and merged without mutating caller dict
+        orig_hdrs = {"Cookie": "caller1=a", "cookie": "caller2=b; BIGip=old"}
+        hdrs_copy = dict(orig_hdrs)
+        ntlm._apply_cookie_header(hdrs_copy, {"BIGip": "new21", "extra": "ok"})
+        cookie_keys = [k for k in hdrs_copy if k.lower() == "cookie"]
+        self.assertEqual(cookie_keys, ["Cookie"])
+        self.assertIn("caller1=a", hdrs_copy["Cookie"])
+        self.assertIn("caller2=b", hdrs_copy["Cookie"])
+        self.assertIn("BIGip=new21", hdrs_copy["Cookie"])
+        self.assertIn("extra=ok", hdrs_copy["Cookie"])
+        self.assertEqual(orig_hdrs, {"Cookie": "caller1=a", "cookie": "caller2=b; BIGip=old"})
+
+        # Live NTLM HTTP cookie lifecycle: multi Set-Cookie, Max-Age=0 deletion, cap enforcement, clear on close()
+        self.ews_srv.type2_set_cookies = [
+            "BIGip=node21; Path=/",
+            "SessionA=alpha; HttpOnly",
+            "Bad\x0bName=ignored",
+        ]
+        self.ews_srv.resp_set_cookies = []
+        self.ews_srv.seen_cookies.clear()
+        self._set_config(password="CorpPass!2026", username="CORP\\bot")
+        cli = email_mod.make_ews_client(email_mod.load_active_config())
+        try:
+            cli.get_folder("INBOX")
+            self.assertTrue(cli.consume_fresh_auth_flag(), "First NTLM handshake must report fresh_auth=True")
+            self.assertTrue(any("BIGip=node21" in c and "SessionA=alpha" in c for c in self.ews_srv.seen_cookies))
+
+            # Server deletes SessionA via Max-Age=0 on keep-alive response; next request must not send SessionA!
+            self.ews_srv.resp_set_cookies = ["SessionA=; Max-Age=0; Path=/"]
+            cli.get_folder("INBOX")
+            self.assertFalse(cli.consume_fresh_auth_flag(), "Keep-alive reuse must report fresh_auth=False")
+            self.ews_srv.resp_set_cookies = []
+            self.ews_srv.seen_cookies.clear()
+            cli.get_folder("INBOX")
+            self.assertEqual(len(self.ews_srv.seen_cookies), 1)
+            self.assertIn("BIGip=node21", self.ews_srv.seen_cookies[0])
+            self.assertNotIn("SessionA", self.ews_srv.seen_cookies[0])
+
+            # Cap enforcement: rotating > MAX_SESSION_COOKIES never exceeds count or byte limits
+            self.ews_srv.resp_set_cookies = [f"LB{i:02d}={'v' * 200}" for i in range(45)]
+            cli.get_folder("INBOX")
+            self.assertLessEqual(len(cli._http._session_cookies), ntlm.MAX_SESSION_COOKIES)
+            self.assertLessEqual(ntlm._cookie_header_size(cli._http._session_cookies), ntlm.MAX_COOKIE_HEADER_BYTES)
+
+            # close() clears session cookies so fresh reconnect does not leak stale affinity cookies
+            cli.close()
+            self.assertEqual(cli._http._session_cookies, {})
+        finally:
+            self.ews_srv.type2_set_cookies = []
+            self.ews_srv.resp_set_cookies = []
+            cli.close()
+
+        async def _run():
+            p1, p2, p3, p4 = self._patch_ycp()
+            with p1, p2, p3, p4:
+                base_cfg = email_mod.load_active_config()
+
+                # 2) Keep-alive tick (`fresh_auth=False`) MUST NOT reset a pending strike or erase a tripped latch,
+                #    and IMAP fresh success MUST NOT clear an SMTP auth strike!
+                email_mod.auth_latch.reset_for_tests()
+                await email_mod.auth_latch.mark_auth_ok(email_mod.conn, base_cfg, fresh_auth=True, service="ews")
+                tripped_1 = await email_mod.auth_latch.record_runtime_auth_failure(
+                    email_mod.conn, base_cfg, "HTTP 401", service="ews", cooldown_sec=10.0
+                )
+                self.assertFalse(tripped_1)
+                self.assertTrue(email_mod.auth_latch.has_pending_auth_strike(base_cfg, service="ews"))
+
+                # Keep-alive tick must NOT reset strike-1!
+                await email_mod.auth_latch.mark_auth_ok(email_mod.conn, base_cfg, fresh_auth=False, service="ews")
+                self.assertTrue(email_mod.auth_latch.has_pending_auth_strike(base_cfg, service="ews"))
+
+                # Second failure trips latch; subsequent keep-alive or even fresh mark_auth_ok MUST NOT clear it!
+                tripped_2 = await email_mod.auth_latch.record_runtime_auth_failure(
+                    email_mod.conn, base_cfg, "HTTP 401", service="ews", cooldown_sec=10.0
+                )
+                self.assertTrue(tripped_2)
+                await email_mod.auth_latch.mark_auth_ok(email_mod.conn, base_cfg, fresh_auth=False, service="ews")
+                await email_mod.auth_latch.mark_auth_ok(email_mod.conn, base_cfg, fresh_auth=True, service="ews")
+                self.assertTrue(email_mod.auth_latch.is_latched_for(base_cfg))
+
+                # Cross-service strike isolation: IMAP login cannot reset SMTP strike-1
+                email_mod.auth_latch.reset_for_tests()
+                self.kv_store.clear()
+                await email_mod.auth_latch.mark_auth_ok(email_mod.conn, base_cfg, fresh_auth=True, service="imap")
+                self.assertFalse(
+                    await email_mod.auth_latch.record_runtime_auth_failure(
+                        email_mod.conn, base_cfg, "SMTP 535", service="smtp", cooldown_sec=0.05
+                    )
+                )
+                await email_mod.auth_latch.mark_auth_ok(email_mod.conn, base_cfg, fresh_auth=True, service="imap")
+                self.assertTrue(email_mod.auth_latch.has_pending_auth_strike(base_cfg, service="smtp"))
+                self.assertTrue(
+                    await email_mod.auth_latch.record_runtime_auth_failure(
+                        email_mod.conn, base_cfg, "SMTP 535", service="smtp", cooldown_sec=0.05
+                    ),
+                    "2nd SMTP auth failure must trip latch even after IMAP fresh login",
+                )
+
+                # 3) Single-flight concurrency gate during `_pending_cooldown_probe`:
+                #    4 concurrent MCP calls -> strictly 1 reaches AD, other 3 fail locally with EmailAuthBlockedError!
+                email_mod.auth_latch.reset_for_tests()
+                old_ts = int(time.time()) - 2000
+                self.kv_store[email_mod.KV_AUTH_LATCH_KEY] = json.dumps(
+                    {"v": 2, "fp": email_mod.credential_fingerprint(base_cfg), "detail": "stale 401", "at": old_ts}
+                )
+                self.ews_srv.failed_auth_attempts = 0
+                self.ews_srv.inject_ntlm_401_count = 10
+                self.ews_srv.auth_delay_sec = 0.08
+                try:
+                    results = await asyncio.gather(
+                        *(email_mod.tool_list_folders({}) for _ in range(4)),
+                        return_exceptions=True,
+                    )
+                    remaining_injected = self.ews_srv.inject_ntlm_401_count
+                finally:
+                    self.ews_srv.auth_delay_sec = 0.0
+                    self.ews_srv.inject_ntlm_401_count = 0
+
+                self.assertEqual(self.ews_srv.failed_auth_attempts, 1, "Cooldown probe must allow strictly 1 AD attempt")
+                self.assertEqual(remaining_injected, 9)
+                self.assertTrue(email_mod.auth_latch.is_latched_for(base_cfg))
+                blocked_count = sum(1 for r in results if isinstance(r, email_mod.EmailAuthBlockedError))
+                ews_auth_count = sum(1 for r in results if isinstance(r, ews.EwsAuthError))
+                self.assertEqual(ews_auth_count, 1)
+                self.assertEqual(blocked_count, 3)
+
+                # 3b) Live keep-alive EwsPoller MUST NOT mask an expired password after concurrent MCP strike-1:
+                #     It must drop its keep-alive socket, wait out cooldown, and latch cleanly on strike 2!
+                self._set_config(password="CorpPass!2026", username="CORP\\bot")
+                good_cfg_ka = email_mod.load_active_config()
+                email_mod.auth_latch.reset_for_tests()
+                email_mod.auth_latch.transient_retry_cooldown_sec = 0.08
+                self.kv_store.clear()
+                self.reported_statuses.clear()
+                ka_poller = email_mod.EwsPoller(
+                    email_mod.conn,
+                    email_mod.state_store,
+                    poll_interval_override_sec=0.04,
+                    auth_retry_cooldown_sec=0.08,
+                )
+                ka_task = ka_poller.start(cfg_override=good_cfg_ka)
+                try:
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline and not any(st == "ok" for st, _ in self.reported_statuses):
+                        await asyncio.sleep(0.02)
+                    self.assertTrue(any(st == "ok" for st, _ in self.reported_statuses))
+                    # Simulate AD password expiry (server now rejects fresh logins, while poller holds keep-alive)
+                    self.ews_srv.failed_auth_attempts = 0
+                    self.ews_srv.accepted_users["CORP\\bot"] = "RotatedNewPass!99"
+                    # Short-lived MCP call opens fresh connection -> fails (strike 1)!
+                    with self.assertRaises(ews.EwsAuthError):
+                        await email_mod.tool_list_folders({})
+                    self.assertEqual(self.ews_srv.failed_auth_attempts, 1)
+                    self.assertFalse(email_mod.auth_latch.is_latched_for(good_cfg_ka))
+                    # EwsPoller must drop its keep-alive socket, wait cooldown, re-verify fresh -> strike 2 -> LATCH!
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline and not email_mod.auth_latch.is_latched_for(good_cfg_ka):
+                        await asyncio.sleep(0.03)
+                    self.assertTrue(email_mod.auth_latch.is_latched_for(good_cfg_ka))
+                    self.assertEqual(
+                        self.ews_srv.failed_auth_attempts,
+                        2,
+                        "Keep-alive poller must drop socket on strike-1 and latch strictly on attempt #2",
+                    )
+                finally:
+                    self.ews_srv.accepted_users["CORP\\bot"] = "CorpPass!2026"
+                    ka_poller.stop()
+                    await asyncio.wait_for(ka_task, timeout=5.0)
+
+                # 4) Single-flight gate during strike-1 cooldown:
+                #    Concurrent MCP + outbox calls are rejected locally (retryable) with 0 AD requests and NO premature latch!
+                email_mod.auth_latch.reset_for_tests()
+                self.kv_store.clear()
+                await email_mod.auth_latch.mark_auth_ok(email_mod.conn, base_cfg, fresh_auth=True, service="ews")
+                self.assertFalse(
+                    await email_mod.auth_latch.record_runtime_auth_failure(
+                        email_mod.conn, base_cfg, "transient 401", service="ews", cooldown_sec=5.0
+                    )
+                )
+                reqs_before = self.ews_srv.total_requests
+                with self.assertRaises(email_mod.EmailAuthBlockedError) as ctx_blk:
+                    await email_mod.tool_list_folders({})
+                self.assertTrue(ctx_blk.exception.retryable)
+                with self.assertRaises(OutboxError) as ctx_out:
+                    await email_mod.handle_outbox({
+                        "action": "send",
+                        "target": {"channelId": "alice@corp.example.com"},
+                        "payload": {"text": "queued during cooldown"},
+                    })
+                self.assertEqual(ctx_out.exception.disposition, "retryable")
+                self.assertEqual(self.ews_srv.total_requests, reqs_before)
+                self.assertFalse(email_mod.auth_latch.is_latched_for(base_cfg), "Local gate block must not trip strike 2")
+
+                # 5) Cooldown recovery probe during discovery (explicit EWS without explicit username) uses AuthBudget(1)!
+                self._set_config(password="WrongPass!99", username="")
+                disc_cfg = email_mod.load_active_config()
+                email_mod.auth_latch.reset_for_tests()
+                email_mod.endpoint_manager.reset_for_tests()
+                self.kv_store[email_mod.KV_AUTH_LATCH_KEY] = json.dumps(
+                    {"v": 2, "fp": email_mod.credential_fingerprint(disc_cfg), "detail": "stale 401", "at": old_ts}
+                )
+                self.ews_srv.failed_auth_attempts = 0
+                with self.assertRaises(email_mod.EmailAuthError):
+                    await email_mod.tool_list_folders({})
+                self.assertEqual(
+                    self.ews_srv.failed_auth_attempts,
+                    1,
+                    "Discovery during cooldown probe must spend strictly 1 AD auth attempt (not 2)",
+                )
+                self.assertTrue(email_mod.auth_latch.is_latched_for(disc_cfg))
+
+                # 6) Concurrent `on_ready()` / `poller.restart()` flaps after live latched cooldown expiry
+                #    genuinely exercise `try_cooldown_unlatch_on_reconnect -> poller.restart()` vs `ensure_started()`!
+                self._set_config(password="CorpPass!2026", username="CORP\\bot")
+                good_cfg = email_mod.load_active_config()
+                email_mod.auth_latch.reset_for_tests()
+                email_mod.endpoint_manager.reset_for_tests()
+                fresh_ts = int(time.time())
+                self.kv_store[email_mod.KV_AUTH_LATCH_KEY] = json.dumps(
+                    {"v": 2, "fp": email_mod.credential_fingerprint(good_cfg), "detail": "fresh 401", "at": fresh_ts}
+                )
+                test_poller = email_mod.MailRuntimePoller(
+                    email_mod.conn,
+                    email_mod.state_store,
+                    poll_interval_override_sec=0.05,
+                    auth_retry_cooldown_sec=0.05,
+                )
+                orig_run_loop = test_poller.run_loop
+                orig_restart = test_poller.restart
+                active_loops = 0
+                max_concurrent_loops = 0
+                started_loops = 0
+                restart_calls = 0
+
+                async def _tracked_run_loop():
+                    nonlocal active_loops, max_concurrent_loops, started_loops
+                    active_loops += 1
+                    started_loops += 1
+                    max_concurrent_loops = max(max_concurrent_loops, active_loops)
+                    try:
+                        await orig_run_loop()
+                    finally:
+                        active_loops -= 1
+
+                async def _tracked_restart():
+                    nonlocal restart_calls
+                    restart_calls += 1
+                    return await orig_restart()
+
+                test_poller.run_loop = _tracked_run_loop  # type: ignore[method-assign]
+                test_poller.restart = _tracked_restart  # type: ignore[method-assign]
+                with patch.object(email_mod, "poller", test_poller):
+                    try:
+                        # First start enters live latched waiting state (fresh_ts < 30 min -> stays latched)
+                        await email_mod.on_ready()
+                        deadline = time.monotonic() + 3.0
+                        while time.monotonic() < deadline and (
+                            started_loops < 1 or not email_mod.auth_latch.is_latched_for(good_cfg)
+                        ):
+                            await asyncio.sleep(0.02)
+                        self.assertTrue(email_mod.auth_latch.is_latched_for(good_cfg))
+                        self.assertEqual(started_loops, 1)
+                        self.assertEqual(restart_calls, 0)
+
+                        # Roll back _latched_at past 30 min and fire 5 concurrent reconnect `on_ready()` calls!
+                        email_mod.auth_latch._latched_at = old_ts
+                        await asyncio.gather(*(email_mod.on_ready() for _ in range(5)))
+                        await asyncio.sleep(0.15)
+                        self.assertEqual(restart_calls, 1, "Exactly 1 reconnect must trigger poller.restart()")
+                        self.assertEqual(max_concurrent_loops, 1, "Rapid on_ready() flaps must never spawn concurrent pollers")
+                        self.assertEqual(started_loops, 2, "Must transition cleanly from 1 latched task to 1 recovery task")
+                    finally:
+                        test_poller.stop()
+                        if test_poller._task is not None:
+                            await asyncio.wait_for(test_poller._task, timeout=5.0)
+
+                # 7) EWS `context/read` with zero Exchange network calls MUST NOT mark_auth_ok or clear cooldown latch!
+                self._set_config(password="CorpPass!2026", username="CORP\\bot")
+                good_cfg = email_mod.load_active_config()
+                email_mod.auth_latch.reset_for_tests()
+                email_mod.state_store.load_from_json(None)
+                self.kv_store[email_mod.KV_AUTH_LATCH_KEY] = json.dumps(
+                    {"v": 2, "fp": email_mod.credential_fingerprint(good_cfg), "detail": "stale 401", "at": old_ts}
+                )
+                reqs_before = self.ews_srv.total_requests
+                empty_ctx = await email_mod.handle_context({"threadId": "email:unknown@corp.example.com", "limit": 10})
+                self.assertEqual(empty_ctx["messages"], [])
+                self.assertEqual(self.ews_srv.total_requests, reqs_before)
+                self.assertTrue(
+                    email_mod.auth_latch.is_cooldown_probe_pending(),
+                    "No-op EWS context/read must not clear _pending_cooldown_probe",
+                )
+                self.assertIn(email_mod.KV_AUTH_LATCH_KEY, self.kv_store)
+                self.assertFalse(email_mod.auth_latch.has_succeeded_for(good_cfg))
+
+                # Also verify cursor_offset >= len(cached_item_ids) sends 0 SOAP requests and does not mark_auth_ok
+                email_mod.state_store.record_thread(
+                    thread_id="email:cursor-eof@corp.example.com",
+                    root_id="<cursor-eof@corp.example.com>",
+                    message_id="<cursor-eof@corp.example.com>",
+                    subject="Cursor EOF",
+                    reply_to="alice@corp.example.com",
+                    ews_item_id="ITEM-EOF",
+                    folder="INBOX",
+                )
+                eof_ctx = await email_mod.handle_context(
+                    {"threadId": "email:cursor-eof@corp.example.com", "cursor": "5", "limit": 10}
+                )
+                self.assertEqual(eof_ctx["messages"], [])
+                self.assertEqual(self.ews_srv.total_requests, reqs_before)
+                self.assertTrue(email_mod.auth_latch.is_cooldown_probe_pending())
+
+                # 8) Synchronous `release_auth_slot()`: task cancellation while auth_latch._lock is contended
+                #    MUST NEVER leak `_probe_in_flight = True`!
+                email_mod.auth_latch.reset_for_tests()
+                self.kv_store.clear()
+                slot_acquired = asyncio.Event()
+
+                async def _cancelled_probe():
+                    async with email_mod.auth_latch.auth_attempt(email_mod.conn, good_cfg):
+                        slot_acquired.set()
+                        await asyncio.sleep(10.0)
+
+                probe_task = asyncio.create_task(_cancelled_probe())
+                await slot_acquired.wait()
+                self.assertTrue(email_mod.auth_latch._probe_in_flight)
+                # Hold auth_latch's lock from another task while cancelling probe_task!
+                async with email_mod.auth_latch._get_lock():
+                    probe_task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await probe_task
+                    self.assertFalse(
+                        email_mod.auth_latch._probe_in_flight,
+                        "release_auth_slot() must clear _probe_in_flight synchronously without awaiting _lock",
+                    )
+
+                # 9) Already-authenticated rediscover with expired password spends strictly <= 2 AD attempts & latches!
+                self._set_config(password="ExpiredAfterRediscover!99", username="")
+                redisc_cfg = email_mod.load_active_config()
+                email_mod.auth_latch.reset_for_tests()
+                email_mod.endpoint_manager.reset_for_tests()
+                self.kv_store.clear()
+                # Mark as previously succeeded so 2-strike policy is active
+                await email_mod.auth_latch.mark_auth_ok(email_mod.conn, redisc_cfg, fresh_auth=True, service="ews")
+                self.ews_srv.failed_auth_attempts = 0
+                with self.assertRaises(email_mod.EmailAuthError):
+                    await email_mod.tool_list_folders({})
+                self.assertEqual(self.ews_srv.failed_auth_attempts, 2)
+                self.assertTrue(
+                    email_mod.auth_latch.is_latched_for(redisc_cfg),
+                    "2 failed AD attempts during rediscovery must trip latch immediately (never allow a 3rd attempt)",
+                )
+
+                # 10) NtlmHttpClient non-2xx (302/503) and HTTP 200 SOAP Fault must NOT set `_saw_fresh_auth = True`,
+                #     and `_open_connection()` resets any stale flag!
+                self._set_config(password="CorpPass!2026", username="CORP\\bot")
+                for non_2xx in (302, 503):
+                    self.ews_srv.forced_http_status = non_2xx
+                    c_non2xx = ntlm.NtlmHttpClient(self.ews_srv.ews_url)
+                    try:
+                        st, _, _ = c_non2xx.request("POST", b"<ping/>", username="CORP\\bot", password="CorpPass!2026")
+                        self.assertEqual(st, non_2xx)
+                        self.assertFalse(c_non2xx.consume_fresh_auth_flag(), f"NTLM HTTP {non_2xx} must not set fresh_auth")
+                        st_b, _, _ = c_non2xx.request(
+                            "POST", b"<ping/>", username="CORP\\bot", password="CorpPass!2026", auth_mode="basic"
+                        )
+                        self.assertEqual(st_b, non_2xx)
+                        self.assertFalse(c_non2xx.consume_fresh_auth_flag(), f"Basic HTTP {non_2xx} must not set fresh_auth")
+                    finally:
+                        self.ews_srv.forced_http_status = None
+                        c_non2xx.close()
+
+                # HTTP 200 SOAP Fault clears fresh_auth, and _open_connection resets stale True
+                c_fault = email_mod.make_ews_client(email_mod.load_active_config())
+                try:
+                    self.ews_srv.soap_fault_code = "ErrorAccessDenied"
+                    with self.assertRaises(ews.EwsAuthError):
+                        c_fault.get_folder("INBOX")
+                    self.assertFalse(c_fault.consume_fresh_auth_flag(), "SOAP Fault must not leave fresh_auth=True")
+                    # Simulate stale True before reconnect -> _open_connection resets it
+                    c_fault._http._saw_fresh_auth = True
+                    c_fault._http._open_connection(2.0)
+                    self.assertFalse(c_fault.consume_fresh_auth_flag(), "_open_connection must reset stale _saw_fresh_auth")
+                finally:
+                    self.ews_srv.soap_fault_code = None
+                    c_fault.close()
+
+                # 11) Post-cooldown SMTP strike-1 does NOT single-flight concurrent IMAP reads,
+                #     while still single-flighting SMTP sends!
+                email_mod.auth_latch.reset_for_tests()
+                self.kv_store.clear()
+                await email_mod.auth_latch.mark_auth_ok(email_mod.conn, good_cfg, fresh_auth=True, service="imap")
+                self.assertFalse(
+                    await email_mod.auth_latch.record_runtime_auth_failure(
+                        email_mod.conn, good_cfg, "SMTP 535", service="smtp", cooldown_sec=0.05
+                    )
+                )
+                # During cooldown, IMAP is still paused to protect shared AD
+                with self.assertRaises(email_mod.EmailAuthBlockedError):
+                    await email_mod.auth_latch.acquire_auth_slot(email_mod.conn, good_cfg, service="imap")
+                # Once cooldown expires, concurrent IMAP reads run freely (held_slot=False)
+                await asyncio.sleep(0.06)
+                held_imap_1 = await email_mod.auth_latch.acquire_auth_slot(email_mod.conn, good_cfg, service="imap")
+                held_imap_2 = await email_mod.auth_latch.acquire_auth_slot(email_mod.conn, good_cfg, service="imap")
+                self.assertFalse(held_imap_1)
+                self.assertFalse(held_imap_2)
+                # Meanwhile SMTP send IS single-flighted (second concurrent SMTP is blocked)
+                held_smtp = await email_mod.auth_latch.acquire_auth_slot(email_mod.conn, good_cfg, service="smtp")
+                self.assertTrue(held_smtp)
+                try:
+                    with self.assertRaises(email_mod.EmailAuthBlockedError):
+                        await email_mod.auth_latch.acquire_auth_slot(email_mod.conn, good_cfg, service="smtp")
+                finally:
+                    email_mod.auth_latch.release_auth_slot()
 
         asyncio.run(_run())
 

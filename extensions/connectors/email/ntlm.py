@@ -15,9 +15,11 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import email.utils
 import hashlib
 import hmac
 import http.client
+import re
 import secrets
 import socket
 import ssl
@@ -25,6 +27,7 @@ import struct
 import time
 import urllib.parse
 from dataclasses import dataclass, field
+from datetime import timezone
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 # ---------- NTLMSSP Constants (MS-NLMP) ----------
@@ -568,6 +571,103 @@ def _get_header_list(resp: http.client.HTTPResponse, name: str) -> List[str]:
     return [single] if single else []
 
 
+MAX_SESSION_COOKIES = 32
+MAX_SINGLE_COOKIE_BYTES = 4096
+MAX_COOKIE_HEADER_BYTES = 8192
+_COOKIE_NAME_RE = re.compile(r"\A[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,256}\Z")
+_MAX_AGE_RE = re.compile(r"\A-?\d+\Z")
+
+
+def _has_ascii_ctl(text: str) -> bool:
+    return any(ord(ch) <= 0x1F or ord(ch) == 0x7F for ch in text)
+
+
+def _cookie_pair_size(name: str, value: str) -> int:
+    return len(name.encode("utf-8")) + 1 + len(value.encode("utf-8"))
+
+
+def _cookie_header_size(cookies: Dict[str, str]) -> int:
+    if not cookies:
+        return 0
+    return sum(_cookie_pair_size(k, v) for k, v in cookies.items()) + (2 * (len(cookies) - 1))
+
+
+def _parse_set_cookie_header(raw: str, *, now_ts: Optional[float] = None) -> Optional[Tuple[str, Optional[str]]]:
+    """Parse a single `Set-Cookie` header into `(name, value)` or `(name, None)` for deletion.
+
+    Validates RFC 6265 cookie names, rejects ASCII control characters (`0x00..0x1F`, `0x7F`),
+    enforces per-cookie byte caps, and honors `Max-Age <= 0` and past `Expires` deletions.
+    """
+    text = str(raw or "")
+    if not text:
+        return None
+    parts = text.split(";")
+    head = parts[0].strip()
+    if "=" not in head:
+        return None
+    name, val = head.split("=", 1)
+    name = name.strip()
+    val = val.strip()
+    if not _COOKIE_NAME_RE.fullmatch(name) or _has_ascii_ctl(val):
+        return None
+    if _cookie_pair_size(name, val) > MAX_SINGLE_COOKIE_BYTES:
+        return None
+
+    now = time.time() if now_ts is None else float(now_ts)
+    has_max_age = False
+    should_delete = False
+    for attr in parts[1:]:
+        piece = attr.strip()
+        if "=" not in piece:
+            continue
+        ak, av = piece.split("=", 1)
+        ak_low = ak.strip().lower()
+        av_clean = av.strip()
+        if ak_low == "max-age" and _MAX_AGE_RE.fullmatch(av_clean):
+            has_max_age = True
+            should_delete = int(av_clean) <= 0
+        elif ak_low == "expires" and not has_max_age and av_clean:
+            try:
+                dt = email.utils.parsedate_to_datetime(av_clean)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                if dt.timestamp() <= now:
+                    should_delete = True
+            except Exception:
+                pass
+
+    if should_delete:
+        return (name, None)
+    return (name, val)
+
+
+def _apply_cookie_header(headers: Dict[str, str], session_cookies: Dict[str, str]) -> None:
+    """Merge session affinity cookies into `headers`, removing all case variants of `Cookie`."""
+    if not session_cookies:
+        return
+    cookie_keys = [k for k in list(headers.keys()) if k.lower() == "cookie"]
+    merged: Dict[str, str] = {}
+    for ck in cookie_keys:
+        raw_val = headers.pop(ck, "")
+        for part in str(raw_val).split(";"):
+            part = part.strip()
+            if "=" not in part:
+                continue
+            k, v = part.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if _COOKIE_NAME_RE.fullmatch(k) and not _has_ascii_ctl(v) and _cookie_pair_size(k, v) <= MAX_SINGLE_COOKIE_BYTES:
+                merged[k] = v
+    for k, v in session_cookies.items():
+        if _COOKIE_NAME_RE.fullmatch(k) and not _has_ascii_ctl(v) and _cookie_pair_size(k, v) <= MAX_SINGLE_COOKIE_BYTES:
+            merged.pop(k, None)
+            merged[k] = v
+    while len(merged) > MAX_SESSION_COOKIES or (len(merged) > 1 and _cookie_header_size(merged) > MAX_COOKIE_HEADER_BYTES):
+        merged.pop(next(iter(merged)))
+    if merged:
+        headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in merged.items())
+
+
 def _read_bounded_response(resp: http.client.HTTPResponse, max_bytes: int) -> bytes:
     chunks: List[bytes] = []
     total = 0
@@ -627,6 +727,31 @@ class NtlmHttpClient:
         self.user_agent = user_agent
         self._conn: Optional[http.client.HTTPConnection] = None
         self._authenticated_ntlm: bool = False
+        self._session_cookies: Dict[str, str] = {}
+        self._saw_fresh_auth: bool = False
+
+    def consume_fresh_auth_flag(self) -> bool:
+        """Return True if a fresh NTLM Type 3 or Basic auth succeeded since the last call, then reset."""
+        val = self._saw_fresh_auth
+        self._saw_fresh_auth = False
+        return val
+
+    def _update_session_cookies(self, resp: http.client.HTTPResponse, *, now_ts: Optional[float] = None) -> None:
+        """Update bounded per-connection affinity cookies from `Set-Cookie` headers."""
+        for raw in _get_header_list(resp, "Set-Cookie"):
+            parsed = _parse_set_cookie_header(raw, now_ts=now_ts)
+            if parsed is None:
+                continue
+            name, val = parsed
+            if val is None:
+                self._session_cookies.pop(name, None)
+                continue
+            self._session_cookies.pop(name, None)
+            self._session_cookies[name] = val
+            while len(self._session_cookies) > MAX_SESSION_COOKIES or (
+                len(self._session_cookies) > 1 and _cookie_header_size(self._session_cookies) > MAX_COOKIE_HEADER_BYTES
+            ):
+                self._session_cookies.pop(next(iter(self._session_cookies)))
 
     def _open_connection(self, timeout: float) -> http.client.HTTPConnection:
         self.close()
@@ -641,6 +766,8 @@ class NtlmHttpClient:
             conn = http.client.HTTPConnection(self.hostname, self.port, timeout=timeout)
         self._conn = conn
         self._authenticated_ntlm = False
+        self._session_cookies = {}
+        self._saw_fresh_auth = False
         return conn
 
     def _ensure_connection(self, timeout: float) -> http.client.HTTPConnection:
@@ -654,6 +781,7 @@ class NtlmHttpClient:
         conn = self._conn
         self._conn = None
         self._authenticated_ntlm = False
+        self._session_cookies = {}
         if conn is not None:
             with contextlib.suppress(Exception):
                 conn.close()
@@ -753,11 +881,13 @@ class NtlmHttpClient:
             try:
                 conn = self._ensure_connection(_rem())
                 hdrs = dict(base_headers)
+                _apply_cookie_header(hdrs, self._session_cookies)
                 hdrs["Content-Length"] = str(len(body))
                 conn.request(method, req_path, body=body, headers=hdrs)
                 resp = conn.getresponse()
                 data = _read_bounded_response(resp, max_bytes)
                 resp_hdrs = {k.lower(): v for k, v in resp.getheaders()}
+                self._update_session_cookies(resp)
                 if resp.will_close:
                     self.close()
                 if resp.status != 401:
@@ -788,12 +918,14 @@ class NtlmHttpClient:
             if resp.will_close:
                 self.close()
             if resp.status in (401, 403):
+                self._saw_fresh_auth = False
                 self.close()
                 raise NtlmAuthError(
                     f"HTTP {resp.status} authentication failed (Basic)",
                     status_code=resp.status,
                     schemes=schemes,
                 )
+            self._saw_fresh_auth = 200 <= resp.status < 300
             return resp.status, resp_hdrs, data
 
         # NTLM / Auto path: start with Type 1 (0 credentials sent, Content-Length: 0).
@@ -846,6 +978,9 @@ class NtlmHttpClient:
             self.close()
             raise NtlmError("Server closed connection after NTLM Type 2 challenge; keep-alive is required")
 
+        # Preserve any L7 load-balancer affinity cookies emitted on the Type 2 401 response.
+        self._update_session_cookies(resp1)
+
         challenge = parse_type2_message(chal_raw)
         peer_cert = _extract_peer_cert_der(conn) if self.scheme == "https" else None
         type3 = build_type3_message(
@@ -862,6 +997,7 @@ class NtlmHttpClient:
             if conn.sock is not None:
                 conn.sock.settimeout(_rem())
         t3_headers = dict(base_headers)
+        _apply_cookie_header(t3_headers, self._session_cookies)
         t3_headers["Authorization"] = "NTLM " + base64.b64encode(type3).decode("ascii")
         t3_headers["Content-Length"] = str(len(body))
         try:
@@ -875,6 +1011,7 @@ class NtlmHttpClient:
         schemes3 = parse_www_authenticate(_get_header_list(resp3, "WWW-Authenticate"))
 
         if resp3.status in (401, 403):
+            self._saw_fresh_auth = False
             self.close()
             raise NtlmAuthError(
                 f"HTTP {resp3.status} authentication failed (NTLMv2)",
@@ -882,6 +1019,8 @@ class NtlmHttpClient:
                 schemes=schemes3,
             )
 
+        self._saw_fresh_auth = 200 <= resp3.status < 300
+        self._update_session_cookies(resp3)
         if resp3.will_close:
             self.close()
         else:

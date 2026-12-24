@@ -933,6 +933,7 @@ impl Engine {
                 let prev_row = self.store.external_connector(id).ok();
                 // Delete DB row BEFORE stopping/kicking so a concurrent reconnect cannot re-register live.
                 let _ = self.store.kv_set("_managed_tokens", id, None);
+                let _ = self.store.kv_set(ycp::CONFIG_UPDATED_AT_KV_NS, id, None);
                 self.store.delete_external_connector(id)?;
                 self.invalidate_mcp_tools_cache(id);
                 self.ycp.stop_managed(id);
@@ -2059,6 +2060,9 @@ impl Engine {
             updated_at: now,
         };
         self.store.save_external_connector(&row)?;
+        let _ = self
+            .store
+            .kv_set(ycp::CONFIG_UPDATED_AT_KV_NS, &id, Some(&now.to_string()));
         self.invalidate_mcp_tools_cache(&id);
 
         if mode == "managed" {
@@ -2585,6 +2589,19 @@ impl Engine {
         }
         row.updated_at = now_ms();
         self.store.save_external_connector(&row)?;
+        // Bump config-updated marker strictly on explicit create/update (monotonically > previous),
+        // never on enable/disable toggles or token rotations.
+        let prev_cfg_ts = self
+            .store
+            .kv_get(ycp::CONFIG_UPDATED_AT_KV_NS, &row.id)
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(row.created_at);
+        let cfg_updated_at = row.updated_at.max(prev_cfg_ts.saturating_add(1));
+        let _ = self
+            .store
+            .kv_set(ycp::CONFIG_UPDATED_AT_KV_NS, &row.id, Some(&cfg_updated_at.to_string()));
 
         // Consume interactive auth session ONLY AFTER DB save succeeds.
         if let Some(ref sid) = auth_sid {
