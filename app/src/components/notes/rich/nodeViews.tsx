@@ -71,20 +71,31 @@ export function WhiteboardNodeView({ node, deleteNode, selected }: NodeViewProps
   }, [ctx.notesSrc, ctx.vaultId, ctx.notePath, src, ctx.assetRev, isInlineData, isRemote, webAllowedNow]);
 
   return (
-    <NodeViewWrapper className={`nw-block-wrap ${selected ? 'is-selected' : ''}`} contentEditable={false}>
+    <NodeViewWrapper className={`nw-block-wrap ${!ctx.readOnly && selected ? 'is-selected' : ''}`} contentEditable={false}>
       <div
-        className="nw-board-card cm-lp-board-card"
+        className={`nw-board-card cm-lp-board-card${ctx.readOnly ? ' is-readonly' : ''}`}
         data-whiteboard-src={src}
-        title={t('whiteboardEditTitle')}
+        title={ctx.readOnly ? (url ? t('zoomImage') : undefined) : t('whiteboardEditTitle')}
         onClick={(e) => {
           e.preventDefault();
           e.stopPropagation();
+          if (ctx.readOnly) {
+            if (url) openImage(url);
+            return;
+          }
           ctx.onEditWhiteboard(src);
+        }}
+        onContextMenu={(e) => {
+          if (ctx.readOnly && url) {
+            e.preventDefault();
+            e.stopPropagation();
+            imageMenu(e, url);
+          }
         }}
       >
         {url ? (
           <img
-            className="cm-lp-img cm-lp-board-img"
+            className={`cm-lp-img cm-lp-board-img${ctx.readOnly ? ' nw-zoomable-img' : ''}`}
             src={url}
             alt={alt || t('whiteboardAlt')}
             referrerPolicy="no-referrer"
@@ -112,32 +123,34 @@ export function WhiteboardNodeView({ node, deleteNode, selected }: NodeViewProps
         ) : (
           <span className="cm-lp-img-loading">{t('whiteboardLoading')}</span>
         )}
-        <div
-          className="nw-card-acts"
-          onMouseDown={(e) => {
-            e.preventDefault();
-            e.stopPropagation();
-          }}
-          onClick={(e) => e.stopPropagation()}
-        >
-          <button
-            type="button"
-            className="nw-card-act-btn"
-            onClick={() => ctx.onEditWhiteboard(src)}
+        {!ctx.readOnly && (
+          <div
+            className="nw-card-acts"
+            onMouseDown={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }}
+            onClick={(e) => e.stopPropagation()}
           >
-            <Icon name="edit" size={11} />
-            <span>{t('whiteboardEditBadge')}</span>
-          </button>
-          <button
-            type="button"
-            className="nw-card-act-btn danger"
-            title={t('deleteBlock')}
-            aria-label={t('deleteBlock')}
-            onClick={() => deleteNode()}
-          >
-            <Icon name="trash" size={11} />
-          </button>
-        </div>
+            <button
+              type="button"
+              className="nw-card-act-btn"
+              onClick={() => ctx.onEditWhiteboard(src)}
+            >
+              <Icon name="edit" size={11} />
+              <span>{t('whiteboardEditBadge')}</span>
+            </button>
+            <button
+              type="button"
+              className="nw-card-act-btn danger"
+              title={t('deleteBlock')}
+              aria-label={t('deleteBlock')}
+              onClick={() => deleteNode()}
+            >
+              <Icon name="trash" size={11} />
+            </button>
+          </div>
+        )}
       </div>
     </NodeViewWrapper>
   );
@@ -185,7 +198,7 @@ export function ImageNodeView({ node, deleteNode, selected }: NodeViewProps) {
   }, [ctx.notesSrc, ctx.vaultId, ctx.notePath, src, ctx.assetRev, isInlineData, isRemote, webAllowedNow]);
 
   return (
-    <NodeViewWrapper className={`nw-block-wrap ${selected ? 'is-selected' : ''}`} contentEditable={false}>
+    <NodeViewWrapper className={`nw-block-wrap ${!ctx.readOnly && selected ? 'is-selected' : ''}`} contentEditable={false}>
       <div className="nw-img-card">
         {url ? (
           <img
@@ -227,38 +240,40 @@ export function ImageNodeView({ node, deleteNode, selected }: NodeViewProps) {
         ) : (
           <span className="cm-lp-img-loading">{alt || src}</span>
         )}
-        <div
-          className="nw-card-acts"
-          onMouseDown={(e) => {
-            e.preventDefault();
-            e.stopPropagation();
-          }}
-          onClick={(e) => e.stopPropagation()}
-        >
-          {url && (
+        {!ctx.readOnly && (
+          <div
+            className="nw-card-acts"
+            onMouseDown={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            {url && (
+              <button
+                type="button"
+                className="nw-card-act-btn"
+                title={t('zoomImage')}
+                aria-label={t('zoomImage')}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  openImage(url);
+                }}
+              >
+                <Icon name="zoom" size={11} />
+              </button>
+            )}
             <button
               type="button"
-              className="nw-card-act-btn"
-              title={t('zoomImage')}
-              aria-label={t('zoomImage')}
-              onClick={(e) => {
-                e.stopPropagation();
-                openImage(url);
-              }}
+              className="nw-card-act-btn danger"
+              title={t('deleteBlock')}
+              aria-label={t('deleteBlock')}
+              onClick={() => deleteNode()}
             >
-              <Icon name="zoom" size={11} />
+              <Icon name="trash" size={11} />
             </button>
-          )}
-          <button
-            type="button"
-            className="nw-card-act-btn danger"
-            title={t('deleteBlock')}
-            aria-label={t('deleteBlock')}
-            onClick={() => deleteNode()}
-          >
-            <Icon name="trash" size={11} />
-          </button>
-        </div>
+          </div>
+        )}
       </div>
     </NodeViewWrapper>
   );
@@ -269,9 +284,13 @@ export function MermaidNodeView({ node, updateAttributes, deleteNode, selected, 
   const [, appDark] = useTheme();
   const ctx = useContext(RichEditorCtx);
   const code = String(node.attrs.code ?? '');
-  const [editing, setEditing] = useState(!code.trim());
+  const [editing, setEditing] = useState(!ctx.readOnly && !code.trim());
   const [svgUrl, setSvgUrl] = useState<string | null>(null);
   const [renderErr, setRenderErr] = useState(false);
+
+  useEffect(() => {
+    if (ctx.readOnly) setEditing(false);
+  }, [ctx.readOnly]);
 
   useEffect(() => {
     let alive = true;
@@ -307,15 +326,21 @@ export function MermaidNodeView({ node, updateAttributes, deleteNode, selected, 
   const isFindActive = typeof nodePos === 'number' && ctx.activeCardFindPos === nodePos;
 
   return (
-    <NodeViewWrapper className={`nw-block-wrap ${selected ? 'is-selected' : ''}`} contentEditable={false}>
+    <NodeViewWrapper className={`nw-block-wrap ${!ctx.readOnly && selected ? 'is-selected' : ''}`} contentEditable={false}>
       <div
         className={`nw-mermaid-card cm-lp-diagram${isFindHit ? ' is-find-hit' : ''}${isFindActive ? ' is-find-active' : ''}`}
         data-find-active={isFindActive ? '1' : undefined}
       >
         <div
-          className="nw-mermaid-stage"
-          onClick={() => setEditing(true)}
-          title={t('editSource')}
+          className={`nw-mermaid-stage${ctx.readOnly && svgUrl ? ' nw-zoomable-img' : ctx.readOnly ? ' is-readonly' : ''}`}
+          onClick={() => {
+            if (ctx.readOnly) {
+              if (svgUrl) openImage(svgUrl);
+              return;
+            }
+            setEditing(true);
+          }}
+          title={ctx.readOnly ? (svgUrl ? t('zoomImage') : undefined) : t('editSource')}
         >
           {svgUrl ? (
             <img className="cm-lp-diagram-img" src={svgUrl} alt={t('slashMermaid')} draggable={false} />
@@ -325,45 +350,47 @@ export function MermaidNodeView({ node, updateAttributes, deleteNode, selected, 
             <span className="cm-lp-img-loading">{t('slashMermaid')}</span>
           )}
         </div>
-        <div
-          className="nw-card-acts"
-          onMouseDown={(e) => {
-            e.preventDefault();
-            e.stopPropagation();
-          }}
-          onClick={(e) => e.stopPropagation()}
-        >
-          <button
-            type="button"
-            className="nw-card-act-btn"
-            title={t('mermaidToBoard')}
-            onClick={() => {
-              const pos = typeof getPos === 'function' ? getPos() : undefined;
-              if (typeof pos === 'number') ctx.onConvertMermaid(code, pos);
+        {!ctx.readOnly && (
+          <div
+            className="nw-card-acts"
+            onMouseDown={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
             }}
+            onClick={(e) => e.stopPropagation()}
           >
-            <Icon name="edit" size={11} />
-            <span>{t('mermaidToBoard')}</span>
-          </button>
-          <button
-            type="button"
-            className="nw-card-act-btn"
-            onClick={() => setEditing((v) => !v)}
-          >
-            <Icon name="code" size={11} />
-            <span>{editing ? t('doneEditing') : t('editSource')}</span>
-          </button>
-          <button
-            type="button"
-            className="nw-card-act-btn danger"
-            title={t('deleteBlock')}
-            aria-label={t('deleteBlock')}
-            onClick={() => deleteNode()}
-          >
-            <Icon name="trash" size={11} />
-          </button>
-        </div>
-        {editing && (
+            <button
+              type="button"
+              className="nw-card-act-btn"
+              title={t('mermaidToBoard')}
+              onClick={() => {
+                const pos = typeof getPos === 'function' ? getPos() : undefined;
+                if (typeof pos === 'number') ctx.onConvertMermaid(code, pos);
+              }}
+            >
+              <Icon name="edit" size={11} />
+              <span>{t('mermaidToBoard')}</span>
+            </button>
+            <button
+              type="button"
+              className="nw-card-act-btn"
+              onClick={() => setEditing((v) => !v)}
+            >
+              <Icon name="code" size={11} />
+              <span>{editing ? t('doneEditing') : t('editSource')}</span>
+            </button>
+            <button
+              type="button"
+              className="nw-card-act-btn danger"
+              title={t('deleteBlock')}
+              aria-label={t('deleteBlock')}
+              onClick={() => deleteNode()}
+            >
+              <Icon name="trash" size={11} />
+            </button>
+          </div>
+        )}
+        {!ctx.readOnly && editing && (
           <div className="nw-inline-src" onClick={(e) => e.stopPropagation()}>
             <textarea
               className="nw-inline-textarea mono"
@@ -390,8 +417,12 @@ export function MathNodeView({ node, updateAttributes, deleteNode, selected, get
   useLang();
   const ctx = useContext(RichEditorCtx);
   const tex = String(node.attrs.tex ?? '');
-  const [editing, setEditing] = useState(!tex.trim());
+  const [editing, setEditing] = useState(!ctx.readOnly && !tex.trim());
   const [html, setHtml] = useState('');
+
+  useEffect(() => {
+    if (ctx.readOnly) setEditing(false);
+  }, [ctx.readOnly]);
 
   useEffect(() => {
     let alive = true;
@@ -424,40 +455,44 @@ export function MathNodeView({ node, updateAttributes, deleteNode, selected, get
   const isFindActive = typeof nodePos === 'number' && ctx.activeCardFindPos === nodePos;
 
   return (
-    <NodeViewWrapper className={`nw-block-wrap ${selected ? 'is-selected' : ''}`} contentEditable={false}>
+    <NodeViewWrapper className={`nw-block-wrap ${!ctx.readOnly && selected ? 'is-selected' : ''}`} contentEditable={false}>
       <div
         className={`nw-math-card cm-lp-math${isFindHit ? ' is-find-hit' : ''}${isFindActive ? ' is-find-active' : ''}`}
         data-find-active={isFindActive ? '1' : undefined}
       >
         <div
-          className="nw-math-stage"
-          onClick={() => setEditing(true)}
-          title={t('editSource')}
+          className={`nw-math-stage${ctx.readOnly ? ' is-readonly' : ''}`}
+          onClick={() => {
+            if (!ctx.readOnly) setEditing(true);
+          }}
+          title={ctx.readOnly ? undefined : t('editSource')}
           dangerouslySetInnerHTML={{ __html: html || `<span class="muted small">${t('mathPlaceholder')}</span>` }}
         />
-        <div
-          className="nw-card-acts"
-          onMouseDown={(e) => {
-            e.preventDefault();
-            e.stopPropagation();
-          }}
-          onClick={(e) => e.stopPropagation()}
-        >
-          <button type="button" className="nw-card-act-btn" onClick={() => setEditing((v) => !v)}>
-            <Icon name="edit" size={11} />
-            <span>{editing ? t('doneEditing') : t('editSource')}</span>
-          </button>
-          <button
-            type="button"
-            className="nw-card-act-btn danger"
-            title={t('deleteBlock')}
-            aria-label={t('deleteBlock')}
-            onClick={() => deleteNode()}
+        {!ctx.readOnly && (
+          <div
+            className="nw-card-acts"
+            onMouseDown={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }}
+            onClick={(e) => e.stopPropagation()}
           >
-            <Icon name="trash" size={11} />
-          </button>
-        </div>
-        {editing && (
+            <button type="button" className="nw-card-act-btn" onClick={() => setEditing((v) => !v)}>
+              <Icon name="edit" size={11} />
+              <span>{editing ? t('doneEditing') : t('editSource')}</span>
+            </button>
+            <button
+              type="button"
+              className="nw-card-act-btn danger"
+              title={t('deleteBlock')}
+              aria-label={t('deleteBlock')}
+              onClick={() => deleteNode()}
+            >
+              <Icon name="trash" size={11} />
+            </button>
+          </div>
+        )}
+        {!ctx.readOnly && editing && (
           <div className="nw-inline-src" onClick={(e) => e.stopPropagation()}>
             <textarea
               className="nw-inline-input mono"
@@ -538,6 +573,7 @@ export function WikilinkNodeView({ node, updateAttributes }: NodeViewProps) {
         }
       }}
       onContextMenu={(e: React.MouseEvent<HTMLSpanElement>) => {
+        if (ctx.readOnly) return;
         e.preventDefault();
         e.stopPropagation();
         if (hoverTimerRef.current) window.clearTimeout(hoverTimerRef.current);
@@ -581,6 +617,7 @@ function calloutKindIcon(kind: CalloutKind): string {
 
 export function CalloutNodeView({ node, updateAttributes, deleteNode }: NodeViewProps) {
   useLang();
+  const ctx = useContext(RichEditorCtx);
   const rawKind = String(node.attrs.kind ?? 'note').toLowerCase();
   const kind: CalloutKind = (CALLOUT_KINDS as readonly string[]).includes(rawKind) ? (rawKind as CalloutKind) : 'note';
   const title = String(node.attrs.title ?? '');
@@ -588,43 +625,56 @@ export function CalloutNodeView({ node, updateAttributes, deleteNode }: NodeView
   return (
     <NodeViewWrapper className={`nw-callout kind-${kind}`}>
       <div className="nw-callout-hd" contentEditable={false}>
-        <button
-          type="button"
-          className="nw-callout-kind-btn"
-          title={calloutKindLabel(kind)}
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={(e) => {
-            openMenu(
-              e,
-              CALLOUT_KINDS.map((k) => ({
-                label: calloutKindLabel(k),
-                icon: calloutKindIcon(k),
-                active: k === kind,
-                run: () => updateAttributes({ kind: k }),
-              })),
-            );
-          }}
-        >
-          <Icon name={calloutKindIcon(kind)} size={13} />
-          <span>{calloutKindLabel(kind)}</span>
-        </button>
-        <input
-          type="text"
-          className="nw-callout-title-in"
-          value={title}
-          placeholder={t('calloutTitlePh')}
-          onChange={(e) => updateAttributes({ title: e.target.value })}
-        />
-        <button
-          type="button"
-          className="nw-callout-del"
-          title={t('deleteBlock')}
-          aria-label={t('deleteBlock')}
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={() => deleteNode()}
-        >
-          <Icon name="trash" size={11} />
-        </button>
+        {ctx.readOnly ? (
+          <span className="nw-callout-kind-btn is-readonly">
+            <Icon name={calloutKindIcon(kind)} size={13} />
+            <span>{calloutKindLabel(kind)}</span>
+          </span>
+        ) : (
+          <button
+            type="button"
+            className="nw-callout-kind-btn"
+            title={calloutKindLabel(kind)}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={(e) => {
+              openMenu(
+                e,
+                CALLOUT_KINDS.map((k) => ({
+                  label: calloutKindLabel(k),
+                  icon: calloutKindIcon(k),
+                  active: k === kind,
+                  run: () => updateAttributes({ kind: k }),
+                })),
+              );
+            }}
+          >
+            <Icon name={calloutKindIcon(kind)} size={13} />
+            <span>{calloutKindLabel(kind)}</span>
+          </button>
+        )}
+        {ctx.readOnly ? (
+          <span className="nw-callout-title-ro">{title}</span>
+        ) : (
+          <input
+            type="text"
+            className="nw-callout-title-in"
+            value={title}
+            placeholder={t('calloutTitlePh')}
+            onChange={(e) => updateAttributes({ title: e.target.value })}
+          />
+        )}
+        {!ctx.readOnly && (
+          <button
+            type="button"
+            className="nw-callout-del"
+            title={t('deleteBlock')}
+            aria-label={t('deleteBlock')}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => deleteNode()}
+          >
+            <Icon name="trash" size={11} />
+          </button>
+        )}
       </div>
       <NodeViewContent className="nw-callout-body" />
     </NodeViewWrapper>

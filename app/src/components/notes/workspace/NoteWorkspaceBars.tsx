@@ -4,9 +4,10 @@ import { openQuickCapture, type NoteMeta, type NoteStatus, type VaultConfig } fr
 import { Icon } from '../../Icon';
 import { askText } from '../../Overlay';
 import { MOD } from '../../Palette';
+import { NoteTabBar } from '../NoteTabBar';
 import { NotesKanban } from '../NotesKanban';
 import { statusLabel } from '../PropertiesPanel';
-import { deriveDraftTabTitle, type NoteDraft } from '../noteDrafts';
+import type { NoteDraft } from '../noteDrafts';
 import type { NoteDockTab, NotePaneId, NoteTab } from '../noteWorkspace';
 
 const t = getT('notes');
@@ -124,115 +125,52 @@ export function NoteTabsBar({
   onToggleRightDock,
 }: NoteTabsBarProps) {
   return (
-    <div className="ne-tabs-bar">
-      <div className="ne-tabs-strip" role="tablist">
-        {tabs.map((tab) => {
-          const draft = draftById.get(tab.path);
-          const isDraftTab = Boolean(draft);
-          const meta = isDraftTab ? undefined : noteByPath.get(tab.path);
-          const title = draft
-            ? deriveDraftTabTitle(draft, t('draftUntitledPrefix'))
-            : meta?.title ??
-              tab.path
-                .split('/')
-                .pop()
-                ?.replace(/\.(?:md|ipynb|html?)$/i, '') ??
-              tab.path;
-          const isTabActive =
-            (effectiveSplit && activePane === 'secondary' && secondaryPath === tab.path) ||
-            ((!effectiveSplit || activePane === 'primary') && primaryPath === tab.path);
-          const tabIsNotebook = meta?.docKind === 'notebook' || tab.path.toLowerCase().endsWith('.ipynb');
-          const tabIsHtml = !tabIsNotebook && (meta?.docKind === 'html' || /\.html?$/i.test(tab.path));
-          return (
-            <div
-              key={tab.path}
-              role="tab"
-              aria-selected={isTabActive}
-              className={`ne-tab${isTabActive ? ' active' : ''}${tab.pinned ? ' pinned' : ''}${isDraftTab ? ' is-draft' : ''}${tabIsHtml ? ' is-html-tab' : ''}${tabIsNotebook ? ' is-nb-tab' : ''}`}
-              title={isDraftTab ? `${title} (${t('draftUnsaved')})` : tab.path}
-              onClick={() => onOpenNote(tab.path, { pane: effectiveSplit ? activePane : 'primary' })}
-              onAuxClick={(e) => {
-                if (e.button === 1 && !tab.pinned) {
-                  e.preventDefault();
-                  onCloseTab(tab.path);
-                }
-              }}
-              onContextMenu={(e) => onOpenTabContextMenu(e, tab)}
-            >
-              {tab.pinned && (
-                <span className="ne-tab-pin">
-                  <Icon name="pin" size={10} />
-                </span>
-              )}
-              {isDraftTab && <span className="ne-tab-dirty-dot" aria-hidden="true" />}
-              {(tabIsHtml || tabIsNotebook) && (
-                <span className="ne-tab-doc-ic" aria-hidden="true">
-                  <Icon name={tabIsHtml ? 'globe' : 'code'} size={12} />
-                </span>
-              )}
-              <span className="ne-tab-title truncate">{title}</span>
-              {!tab.pinned && (
-                <button
-                  type="button"
-                  className="ne-tab-x"
-                  aria-label={t('tabClose')}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onCloseTab(tab.path);
-                  }}
-                >
-                  <Icon name="x" size={10} />
-                </button>
-              )}
-            </div>
-          );
-        })}
-        <button
-          type="button"
-          className="icon-btn ne-tab-add"
-          title={t('newNote')}
-          aria-label={t('newNote')}
-          onClick={onInstantCreate}
-        >
-          <Icon name="plus" size={13} />
-        </button>
-      </div>
+    <NoteTabBar
+      tabs={tabs}
+      activeTabPath={effectiveSplit && activePane === 'secondary' ? secondaryPath : primaryPath}
+      draftById={draftById}
+      noteByPath={noteByPath}
+      onSelectTab={(path) => onOpenNote(path, { pane: effectiveSplit ? activePane : 'primary' })}
+      onCloseTab={onCloseTab}
+      onTabContextMenu={onOpenTabContextMenu}
+      onNewTab={onInstantCreate}
+      rightControls={
+        <>
+          {modeSwitcher}
 
-      <div className="ne-tabs-right">
-        {modeSwitcher}
+          <button
+            type="button"
+            className={`icon-btn ne-hist-btn${effectiveSplit ? ' active' : ''}`}
+            title={effectiveSplit ? t('closeSplit') : t('splitView')}
+            aria-label={effectiveSplit ? t('closeSplit') : t('splitView')}
+            aria-pressed={effectiveSplit}
+            onClick={onToggleSplit}
+          >
+            <Icon name="columns" size={14} />
+          </button>
 
-        <button
-          type="button"
-          className={`icon-btn ne-hist-btn${effectiveSplit ? ' active' : ''}`}
-          title={effectiveSplit ? t('closeSplit') : t('splitView')}
-          aria-label={effectiveSplit ? t('closeSplit') : t('splitView')}
-          aria-pressed={effectiveSplit}
-          onClick={onToggleSplit}
-        >
-          <Icon name="columns" size={14} />
-        </button>
+          <button
+            type="button"
+            className={`ne-outline-btn ne-ai-btn ${dockOpen && dockTab === 'ai' ? 'active' : ''}`}
+            title={`${t('aiSideTitle')} (${MOD}+J)`}
+            onClick={() => onToggleRightDock('ai')}
+          >
+            <Icon name="sideChat" size={13} />
+            <span>{t('dockAi')}</span>
+          </button>
 
-        <button
-          type="button"
-          className={`ne-outline-btn ne-ai-btn ${dockOpen && dockTab === 'ai' ? 'active' : ''}`}
-          title={`${t('aiSideTitle')} (${MOD}+J)`}
-          onClick={() => onToggleRightDock('ai')}
-        >
-          <Icon name="sideChat" size={13} />
-          <span>{t('dockAi')}</span>
-        </button>
-
-        <button
-          type="button"
-          className={`icon-btn ne-hist-btn${dockOpen && dockTab !== 'ai' ? ' active' : ''}`}
-          title={t('inspector')}
-          aria-label={t('inspector')}
-          onClick={() => onToggleRightDock(dockTab === 'ai' ? 'links' : dockTab)}
-        >
-          <Icon name="panelRight" size={14} />
-        </button>
-      </div>
-    </div>
+          <button
+            type="button"
+            className={`icon-btn ne-hist-btn${dockOpen && dockTab !== 'ai' ? ' active' : ''}`}
+            title={t('inspector')}
+            aria-label={t('inspector')}
+            onClick={() => onToggleRightDock(dockTab === 'ai' ? 'links' : dockTab)}
+          >
+            <Icon name="panelRight" size={14} />
+          </button>
+        </>
+      }
+    />
   );
 }
 

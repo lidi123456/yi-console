@@ -21,6 +21,62 @@ export interface NoteDocStats {
   readMins: number;
 }
 
+export interface TabStripOverflowState {
+  overflow: boolean;
+  moreLeft: boolean;
+  moreRight: boolean;
+}
+
+/** Measure horizontal overflow and left/right edge fade state for a scrollable tab strip. */
+export function measureTabStripOverflow(
+  scrollLeft: number,
+  clientWidth: number,
+  scrollWidth: number,
+): TabStripOverflowState {
+  const overflow = clientWidth > 0 && scrollWidth > clientWidth + 1;
+  return {
+    overflow,
+    moreLeft: overflow && scrollLeft > 1,
+    moreRight: overflow && scrollLeft + clientWidth < scrollWidth - 1,
+  };
+}
+
+/** Compute the minimal `scrollLeft` update that brings an active tab fully into view (respecting edge fade padding). */
+export function computeActiveTabScrollLeft({
+  scrollLeft,
+  clientWidth,
+  scrollWidth,
+  tabLeft,
+  tabWidth,
+  fadePad = 16,
+}: {
+  scrollLeft: number;
+  clientWidth: number;
+  scrollWidth: number;
+  tabLeft: number;
+  tabWidth: number;
+  fadePad?: number;
+}): number {
+  const maxScroll = Math.max(0, scrollWidth - clientWidth);
+  if (maxScroll <= 0 || clientWidth <= 0) return 0;
+  const cur = Math.max(0, Math.min(maxScroll, scrollLeft));
+  // When a single tab is wider than the visible strip, pin its leading edge idempotently instead of oscillating
+  if (tabWidth >= clientWidth) {
+    return Math.max(0, Math.min(maxScroll, tabLeft));
+  }
+  const pad = tabWidth + fadePad * 2 <= clientWidth ? fadePad : 0;
+  const tabRight = tabLeft + tabWidth;
+  const needLeftPad = tabLeft > 1 ? pad : 0;
+  const needRightPad = tabRight < scrollWidth - 1 ? pad : 0;
+  if (tabLeft < cur + (cur > 1 ? needLeftPad : 0)) {
+    return Math.max(0, Math.min(maxScroll, tabLeft - needLeftPad));
+  }
+  if (tabRight > cur + clientWidth - needRightPad) {
+    return Math.max(0, Math.min(maxScroll, tabRight - clientWidth + needRightPad));
+  }
+  return cur;
+}
+
 const MAX_TABS = 24;
 const MAX_HISTORY = 50;
 const MAX_CLOSED = 20;

@@ -74,6 +74,7 @@ export interface RichNoteEditorHandle {
 }
 
 export interface RichEditorContextValue {
+  readOnly: boolean;
   notesSrc?: string;
   vaultId: string;
   notePath: string;
@@ -98,6 +99,7 @@ export interface RichEditorContextValue {
 export const EMPTY_POS_SET: ReadonlySet<number> = new Set();
 
 export const RichEditorCtx = createContext<RichEditorContextValue>({
+  readOnly: false,
   vaultId: 'default',
   notePath: '',
   allNotes: [],
@@ -138,9 +140,12 @@ export interface RichNoteEditorProps {
   body: string;
   /** Line offset of the hidden YAML frontmatter prefix (for AI selection line references). */
   prefixLines: number;
+  /** Render the identical ProseMirror document in calm read-only mode without edit chrome. */
+  readOnly?: boolean;
   allNotes: NoteMeta[];
   assetRev: number;
   onChangeBody: (nextBody: string) => void;
+  onToggleReadCheck?: (checkboxIndex: number, checked: boolean) => boolean;
   onOpenWikilink: (target: string, opts?: { newTab?: boolean }) => void;
   onOpenWhiteboard: (req: {
     editSrc?: string;

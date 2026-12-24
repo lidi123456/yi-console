@@ -137,6 +137,7 @@ export function useWikilinkPreview({
 }
 
 export interface WikilinkPreviewPopoverProps {
+  readOnly?: boolean;
   wikiPreview: WikilinkPreviewState;
   setWikiPreview: Dispatch<SetStateAction<WikilinkPreviewState | null>>;
   wikiEditTarget: string;
@@ -149,6 +150,7 @@ export interface WikilinkPreviewPopoverProps {
 }
 
 export function WikilinkPreviewPopover({
+  readOnly = false,
   wikiPreview,
   setWikiPreview,
   wikiEditTarget,
@@ -170,10 +172,10 @@ export function WikilinkPreviewPopover({
         }
       }}
       onMouseLeave={() => {
-        if (!wikiPreview.editMode) handleHoverWikilink(null);
+        if (readOnly || !wikiPreview.editMode) handleHoverWikilink(null);
       }}
     >
-      {wikiPreview.editMode ? (
+      {!readOnly && wikiPreview.editMode ? (
         <div className="nw-wp-edit">
           <div className="nw-wp-edit-hd">
             <span>{t('wikilinkEdit')}</span>
@@ -272,18 +274,20 @@ export function WikilinkPreviewPopover({
               <Icon name="external" size={11} />
               <span>{t('openInNewTab')}</span>
             </button>
-            <button
-              type="button"
-              className="nw-wp-act"
-              onClick={() => {
-                setWikiEditTarget(wikiPreview.target);
-                setWikiEditAlias(wikiPreview.alias);
-                setWikiPreview((cur) => (cur ? { ...cur, editMode: true } : null));
-              }}
-            >
-              <Icon name="edit" size={11} />
-              <span>{t('wikilinkEdit')}</span>
-            </button>
+            {!readOnly && (
+              <button
+                type="button"
+                className="nw-wp-act"
+                onClick={() => {
+                  setWikiEditTarget(wikiPreview.target);
+                  setWikiEditAlias(wikiPreview.alias);
+                  setWikiPreview((cur) => (cur ? { ...cur, editMode: true } : null));
+                }}
+              >
+                <Icon name="edit" size={11} />
+                <span>{t('wikilinkEdit')}</span>
+              </button>
+            )}
           </div>
         </>
       )}

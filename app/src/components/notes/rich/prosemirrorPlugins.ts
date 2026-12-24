@@ -98,11 +98,13 @@ export function buildFindDecorations(doc: Parameters<typeof DecorationSet.create
   return decos.length ? DecorationSet.create(doc, decos) : DecorationSet.empty;
 }
 
-export function summarizeFindPlugin(st: FindPluginState | undefined): NoteFindState {
+export function summarizeFindPlugin(st: FindPluginState | undefined, readOnly = false): NoteFindState {
   if (!st || !st.query?.search) return EMPTY_FIND_STATE;
   let replaceable = 0;
-  for (const m of st.matches) {
-    if (m.kind === 'text') replaceable += 1;
+  if (!readOnly) {
+    for (const m of st.matches) {
+      if (m.kind === 'text') replaceable += 1;
+    }
   }
   return {
     total: st.matches.length,

@@ -215,22 +215,23 @@ try {
     await page.waitForTimeout(150);
     await saveShot(page, 'notes-codeblock-live-dark.png');
 
-    // 6. Read mode checks (Dark + Light)
+    // 6. Read mode checks (shares RichNoteEditor in readOnly mode: zero layout shift, lang pill instead of <select>, copy button preserved)
     await page.evaluate(() => {
       window.setFixtureTheme('light');
       window.setFixtureMode('read');
     });
-    await page.locator('.note-read-view pre').first().waitFor({ state: 'visible' });
+    await page.locator('.nw-editor-root.is-readonly .nw-code-pre').first().waitFor({ state: 'visible' });
     await page.waitForTimeout(120);
 
     const readMetrics = await page.evaluate(() => {
-      const pres = Array.from(document.querySelectorAll('.note-read-view pre'));
-      return pres.map((pre) => {
-        const code = pre.querySelector('code');
+      const wraps = Array.from(document.querySelectorAll('.nw-editor-root.is-readonly .nw-code-wrap'));
+      return wraps.map((wrap) => {
+        const pre = wrap.querySelector('.nw-code-pre');
+        const content = wrap.querySelector('[data-node-view-content-react]') || wrap.querySelector('[data-node-view-content]');
         const ps = getComputedStyle(pre);
-        const cs = getComputedStyle(code);
+        const cs = getComputedStyle(content);
         const range = document.createRange();
-        range.selectNodeContents(code);
+        range.selectNodeContents(content);
         const rects = Array.from(range.getClientRects()).filter((r) => r.width > 0 && r.height > 0);
         const distinctTops = new Set(rects.map((r) => Math.round(r.top / 4)));
         pre.scrollLeft = pre.scrollWidth;
@@ -246,6 +247,9 @@ try {
           clientWidth: pre.clientWidth,
           scrollbarHeight: Math.round(pre.offsetHeight - pre.clientHeight - borderY),
           rightGap,
+          hasSelect: Boolean(wrap.querySelector('select.nw-code-lang')),
+          hasLangPill: Boolean(wrap.querySelector('.nw-code-lang-pill')),
+          hasCopyBtn: Boolean(wrap.querySelector('button.nw-code-copy')),
         };
       });
     });
@@ -254,6 +258,9 @@ try {
     assert.equal(readMetrics[0].visualLines, 3, `Read mode properties block must stay 3 visual lines, got ${readMetrics[0].visualLines}`);
     assert.equal(readMetrics[0].whiteSpace, 'pre');
     assert.equal(readMetrics[0].codeWhiteSpace, 'pre');
+    assert.equal(readMetrics[0].hasSelect, false, 'Read mode code block must replace <select> with static language pill');
+    assert.equal(readMetrics[0].hasLangPill, true, 'Read mode code block must render language pill');
+    assert.equal(readMetrics[0].hasCopyBtn, true, 'Read mode code block must preserve 1-click Copy button');
     assert.ok(readMetrics[0].scrollWidth > readMetrics[0].clientWidth + 40, `Read mode properties block must overflow horizontally: ${JSON.stringify(readMetrics[0])}`);
     assert.ok(readMetrics[0].scrollbarHeight >= 8);
     assert.ok(readMetrics[0].rightGap >= 10, `Read mode right padding must be preserved on max scroll, got ${readMetrics[0].rightGap}px`);
@@ -276,13 +283,13 @@ try {
 
     // Switch back to Read mode for Read Find + screenshot
     await page.evaluate(() => window.setFixtureMode('read'));
-    await page.locator('.note-read-view pre').first().waitFor({ state: 'visible' });
+    await page.locator('.nw-editor-root.is-readonly .nw-code-pre').first().waitFor({ state: 'visible' });
 
     // Read mode Find-in-Note horizontal auto-scroll
     await page.evaluate(() => window.setFixtureFind('tail01'));
     await page.waitForTimeout(450);
     const readFind = await page.evaluate(() => {
-      const pre = document.querySelectorAll('.note-read-view pre')[0];
+      const pre = document.querySelectorAll('.nw-editor-root.is-readonly .nw-code-pre')[0];
       const hit = pre.querySelector('[data-find-active="1"]');
       const pr = pre.getBoundingClientRect();
       const hr = hit ? hit.getBoundingClientRect() : null;
@@ -295,7 +302,7 @@ try {
     assert.ok(readFind.hitFound && readFind.scrollLeft > 40 && readFind.hitVisible, `Read mode find should scroll horizontally: ${JSON.stringify(readFind)}`);
     await page.evaluate(() => {
       window.setFixtureFind('');
-      document.querySelectorAll('.note-read-view pre')[0].scrollLeft = 0;
+      document.querySelectorAll('.nw-editor-root.is-readonly .nw-code-pre')[0].scrollLeft = 0;
     });
     await page.waitForTimeout(100);
     await saveShot(page, 'notes-codeblock-read-light.png');

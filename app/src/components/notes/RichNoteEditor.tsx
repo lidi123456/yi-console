@@ -103,9 +103,11 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
     notePath,
     body,
     prefixLines,
+    readOnly = false,
     allNotes,
     assetRev,
     onChangeBody,
+    onToggleReadCheck,
     onOpenWikilink,
     onOpenWhiteboard,
     onAskAi,
@@ -120,6 +122,9 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
   const rootRef = useRef<HTMLDivElement | null>(null);
   const externalSyncRef = useRef(false);
   const lastEmittedBodyRef = useRef<string | null>(null);
+  const readOnlyRef = useRef(readOnly);
+  readOnlyRef.current = readOnly;
+  const lastReadCheckboxIdxRef = useRef<number | null>(null);
 
   const [menu, setMenu] = useState<FloatingMenuState | null>(null);
   const [menuIdx, setMenuIdx] = useState(0);
@@ -195,6 +200,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
     notePath,
     prefixLines,
     onChangeBody,
+    onToggleReadCheck,
     onOpenWikilink,
     onOpenWhiteboard,
     onAskAi,
@@ -207,6 +213,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
     notePath,
     prefixLines,
     onChangeBody,
+    onToggleReadCheck,
     onOpenWikilink,
     onOpenWhiteboard,
     onAskAi,
@@ -239,7 +246,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
   const lastFindPluginRef = useRef<FindPluginState | undefined>(undefined);
   const syncFindStateFromEditor = useCallback((ed: { state: Parameters<typeof findPluginKey.getState>[0] }) => {
     const st = findPluginKey.getState(ed.state);
-    if (st === lastFindPluginRef.current) return summarizeFindPlugin(st);
+    if (st === lastFindPluginRef.current) return summarizeFindPlugin(st, readOnlyRef.current);
     lastFindPluginRef.current = st;
     if (!st || !st.matches.length) {
       setCardFind((prev) => (prev.hits.size === 0 && prev.active === null ? prev : { hits: EMPTY_POS_SET, active: null }));
@@ -255,7 +262,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
       }
       setCardFind({ hits, active });
     }
-    const summary = summarizeFindPlugin(st);
+    const summary = summarizeFindPlugin(st, readOnlyRef.current);
     callbacksRef.current.onFindStateChange?.(summary);
     return summary;
   }, []);
@@ -366,7 +373,15 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
       NoteHighlight,
       NoteCalloutNode,
       TaskList,
-      TaskItem.configure({ nested: true }),
+      TaskItem.configure({
+        nested: true,
+        onReadOnlyChecked(_node, checked) {
+          const idx = lastReadCheckboxIdxRef.current;
+          lastReadCheckboxIdxRef.current = null;
+          if (idx === null || !callbacksRef.current.onToggleReadCheck) return false;
+          return callbacksRef.current.onToggleReadCheck(idx, checked);
+        },
+      }),
       TableKit.configure({
         table: { resizable: false },
       }),
@@ -381,12 +396,14 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
       NoteTagHighlight,
       NoteFindHighlight,
     ],
+    editable: !readOnly,
     content: initialContent,
     editorProps: {
       attributes: {
         class: 'nw-prosemirror',
       },
       handlePaste(view, event) {
+        if (readOnlyRef.current) return false;
         const items = event.clipboardData?.items;
         if (!items) return false;
         for (const it of items) {
@@ -543,6 +560,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
       callbacksRef.current.onChangeBody(md);
     },
     onSelectionUpdate({ editor: ed }) {
+      if (readOnlyRef.current) return;
       callbacksRef.current.onHistoryChange?.({
         canUndo: ed.can().undo(),
         canRedo: ed.can().redo(),
@@ -706,9 +724,43 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
     });
   }, [editor, body, cancelTableLeave]);
 
+  // Sync readOnly <-> editable in place without unmounting ProseMirror (zero layout/scroll jump)
+  useEffect(() => {
+    if (!editor || editor.isDestroyed) return;
+    if (editor.isEditable !== !readOnly) {
+      editor.setEditable(!readOnly, false);
+    }
+    if (readOnly) {
+      pointerSelectingRef.current.active = false;
+      dismissSelectionBar();
+      setMenu(null);
+      cancelTableLeave();
+      setTableHover(null);
+      setTableHighlight(null);
+      setHoveredBlock(null);
+      setDragBlockIdx(null);
+      setDropBlockLine(null);
+      setWikiPreview((cur) => (cur?.editMode ? null : cur));
+      callbacksRef.current.onHistoryChange?.({ canUndo: false, canRedo: false });
+    } else {
+      callbacksRef.current.onHistoryChange?.({
+        canUndo: editor.can().undo(),
+        canRedo: editor.can().redo(),
+      });
+    }
+    const st = findPluginKey.getState(editor.state);
+    if (st?.query?.search) {
+      callbacksRef.current.onFindStateChange?.(summarizeFindPlugin(st, readOnly));
+    }
+  }, [editor, readOnly, dismissSelectionBar, cancelTableLeave, setWikiPreview]);
+
   // Report initial history state on mount
   useEffect(() => {
     if (!editor) return;
+    if (readOnlyRef.current) {
+      callbacksRef.current.onHistoryChange?.({ canUndo: false, canRedo: false });
+      return;
+    }
     callbacksRef.current.onHistoryChange?.({
       canUndo: editor.can().undo(),
       canRedo: editor.can().redo(),
@@ -828,12 +880,25 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
           .run();
       },
       getSelectedFindSeed() {
-        if (!editor) return '';
-        const { from, to, empty } = editor.state.selection;
-        if (empty || to <= from) return '';
-        const text = editor.state.doc.textBetween(from, to, '\n');
-        if (!text || text.includes('\n') || text.length > 160) return '';
-        return text;
+        if (editor) {
+          const { from, to, empty } = editor.state.selection;
+          if (!empty && to > from) {
+            const text = editor.state.doc.textBetween(from, to, '\n');
+            if (text && !text.includes('\n') && text.length <= 160) return text;
+          }
+        }
+        const domSel = window.getSelection();
+        if (
+          domSel &&
+          !domSel.isCollapsed &&
+          rootRef.current &&
+          domSel.anchorNode &&
+          rootRef.current.contains(domSel.anchorNode)
+        ) {
+          const text = domSel.toString();
+          if (text && !text.includes('\n') && text.length <= 160) return text;
+        }
+        return '';
       },
       setFindQuery(query: NoteFindQuery | null, opts?: { jump?: boolean }) {
         if (!editor) return EMPTY_FIND_STATE;
@@ -852,7 +917,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
       findStep(delta: 1 | -1) {
         if (!editor) return EMPTY_FIND_STATE;
         const cur = findPluginKey.getState(editor.state);
-        if (!cur || !cur.matches.length) return summarizeFindPlugin(cur);
+        if (!cur || !cur.matches.length) return summarizeFindPlugin(cur, readOnlyRef.current);
         const base = cur.current >= 0 ? cur.current : delta > 0 ? -1 : 0;
         const nextIdx = ((base + delta) % cur.matches.length + cur.matches.length) % cur.matches.length;
         const tr = editor.state.tr.setMeta(findPluginKey, { type: 'setIndex', index: nextIdx } satisfies FindPluginAction);
@@ -862,7 +927,9 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
         return summary;
       },
       replaceCurrent(query: NoteFindQuery) {
-        if (!editor || !query.search) return EMPTY_FIND_STATE;
+        if (!editor || readOnlyRef.current || !query.search) {
+          return summarizeFindPlugin(editor ? findPluginKey.getState(editor.state) : undefined, readOnlyRef.current);
+        }
         const st = findPluginKey.getState(editor.state);
         if (!st || !st.matches.length) return summarizeFindPlugin(st);
         const curIdx = st.current >= 0 ? st.current : 0;
@@ -900,7 +967,9 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
         return summary;
       },
       replaceAll(query: NoteFindQuery) {
-        if (!editor || !query.search) return EMPTY_FIND_STATE;
+        if (!editor || readOnlyRef.current || !query.search) {
+          return summarizeFindPlugin(editor ? findPluginKey.getState(editor.state) : undefined, readOnlyRef.current);
+        }
         const st = findPluginKey.getState(editor.state);
         if (!st || !st.matches.length) return summarizeFindPlugin(st);
         const textMatches = st.matches.filter((m) => m.kind === 'text');
@@ -951,7 +1020,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
 
   // Feishu-style pointer-up reveal (plus touch pointercancel handoff for mobile OS long-press selection)
   useEffect(() => {
-    if (!editor) return;
+    if (!editor || readOnly) return;
     const revealSelection = (next: RichSelectionContext | null) => {
       if (next) {
         selectionCtxRef.current = next;
@@ -1012,7 +1081,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
       window.removeEventListener('pointerup', onPointerUp, true);
       window.removeEventListener('pointercancel', onPointerCancel, true);
     };
-  }, [editor, buildRichSelection, cancelSelectionReveal, dismissSelectionBar, cancelTableLeave]);
+  }, [editor, readOnly, buildRichSelection, cancelSelectionReveal, dismissSelectionBar, cancelTableLeave]);
 
   // Resolve top-level ProseMirror block metadata from an index
   const getTopBlockRange = useCallback(
@@ -1149,6 +1218,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
   const handleRootContextMenu = useCallback(
     (e: React.MouseEvent<HTMLDivElement>) => {
       dismissSelectionBar();
+      if (readOnlyRef.current) return;
       const target = e.target as HTMLElement | null;
       if (!target || target.closest('img, .nw-wikilink, .nw-img-card, .nw-wb-card')) return;
       const cell = target.closest<HTMLTableCellElement>('.nw-prosemirror td, .nw-prosemirror th');
@@ -1161,7 +1231,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
 
   const handleRootMouseMove = useCallback(
     (e: React.MouseEvent<HTMLDivElement>) => {
-      if (!editor || dragBlockIdx !== null) return;
+      if (!editor || readOnlyRef.current || dragBlockIdx !== null) return;
       const root = rootRef.current;
       const pm = root?.querySelector<HTMLElement>('.nw-prosemirror');
       if (!root || !pm) return;
@@ -1341,6 +1411,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
 
   const ctxVal = useMemo<RichEditorContextValue>(
     () => ({
+      readOnly,
       notesSrc: src,
       vaultId,
       notePath,
@@ -1354,16 +1425,72 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
         onOpenWhiteboard({ initialMermaidCode: code, replaceMermaidPos: nodePos }),
       onHoverWikilink: handleHoverWikilink,
     }),
-    [src, vaultId, notePath, allNotes, assetRev, cardFind, onOpenWikilink, onOpenWhiteboard, handleHoverWikilink],
+    [readOnly, src, vaultId, notePath, allNotes, assetRev, cardFind, onOpenWikilink, onOpenWhiteboard, handleHoverWikilink],
   );
+
+  const handleReadLinkClick = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      if (!readOnlyRef.current || e.defaultPrevented) return;
+      const target = e.target as HTMLElement | null;
+      const a = target?.closest<HTMLAnchorElement>('.nw-prosemirror a[href]');
+      if (!a) return;
+      const rawHref = (a.getAttribute('href') ?? '').trim();
+      if (!rawHref || /^(?:https?|mailto):/i.test(rawHref) || rawHref.startsWith('#')) return;
+      // Resolve vault-relative `.md` links cleanly in Read mode (external URLs bubble to global guardLink)
+      const [hrefPath] = rawHref.split('#');
+      if (!/\.md$/i.test(hrefPath)) return;
+      e.preventDefault();
+      let decoded = hrefPath;
+      try {
+        decoded = decodeURIComponent(hrefPath);
+      } catch {
+        /* keep raw */
+      }
+      const curPath = callbacksRef.current.notePath;
+      const curDir = curPath.includes('/') ? curPath.slice(0, curPath.lastIndexOf('/')) : '';
+      const parts = (decoded.startsWith('/') ? decoded.slice(1) : curDir ? `${curDir}/${decoded}` : decoded).split('/');
+      const resolved: string[] = [];
+      for (const p of parts) {
+        if (!p || p === '.') continue;
+        if (p === '..') resolved.pop();
+        else resolved.push(p);
+      }
+      if (resolved.length > 0) {
+        callbacksRef.current.onOpenWikilink(resolved.join('/'), { newTab: e.metaKey || e.ctrlKey });
+      }
+    },
+    [],
+  );
+
+  // Capture native `change` on task-list checkboxes before Tiptap's target-phase listener invokes `onReadOnlyChecked`
+  useEffect(() => {
+    const el = rootRef.current;
+    if (!el) return;
+    const onNativeChangeCapture = (e: Event) => {
+      if (!readOnlyRef.current) return;
+      const target = e.target;
+      if (!(target instanceof HTMLInputElement) || target.type !== 'checkbox') return;
+      const pm = el.querySelector('.nw-prosemirror');
+      if (!pm || !pm.contains(target)) return;
+      const boxes = Array.from(
+        pm.querySelectorAll<HTMLInputElement>("ul[data-type='taskList'] li > label input[type='checkbox']"),
+      );
+      const idx = boxes.indexOf(target);
+      lastReadCheckboxIdxRef.current = idx >= 0 ? idx : null;
+    };
+    el.addEventListener('change', onNativeChangeCapture, true);
+    return () => el.removeEventListener('change', onNativeChangeCapture, true);
+  }, []);
 
   return (
     <RichEditorCtx.Provider value={ctxVal}>
       <div
         ref={rootRef}
-        className="nw-editor-root"
+        className={`nw-editor-root${readOnly ? ' is-readonly' : ''}`}
+        onClick={handleReadLinkClick}
         onContextMenu={handleRootContextMenu}
         onPointerDown={(e) => {
+          if (readOnlyRef.current) return;
           const target = e.target as HTMLElement | null;
           if (target?.closest('.note-selection-bar')) return;
           // Ignore clicks on editor overlay controls or embedded NodeView buttons/inputs so they never re-arm selection reveal
@@ -1437,7 +1564,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
         }}
       >
         {/* Notion-style Hover Block Gutter Handle (`+` insert & `⋮⋮` drag/actions; hidden on tables where Feishu handles appear) */}
-        {editor && hoveredBlock && !(hoveredBlock.type === 'table' && tableHover) && (
+        {!readOnly && editor && hoveredBlock && !(hoveredBlock.type === 'table' && tableHover) && (
           <div
             className="nw-block-gutter hide-mobile"
             style={{ top: hoveredBlock.top }}
@@ -1477,12 +1604,12 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
           </div>
         )}
 
-        {dropBlockLine && (
+        {!readOnly && dropBlockLine && (
           <div className="nw-block-drop-line" style={{ top: dropBlockLine.top }} aria-hidden="true" />
         )}
 
         {/* Feishu-style Hover Table Controls: edge `+` add row/col strips + subtle row/col pill handles */}
-        {editor && tableHover && (
+        {!readOnly && editor && tableHover && (
           <TableHoverOverlays
             tableHover={tableHover}
             tableHighlight={tableHighlight}
@@ -1496,7 +1623,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
         )}
 
         {/* Compact, non-wrapping Feishu-style floating selection toolbar */}
-        {editor && selectionCtx && (
+        {!readOnly && editor && selectionCtx && (
           <RichSelectionBar
             editor={editor}
             selectionCtx={selectionCtx}
@@ -1519,6 +1646,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
         {/* Obsidian-style Wikilink Hover Preview & In-Place Edit Popover */}
         {wikiPreview && (
           <WikilinkPreviewPopover
+            readOnly={readOnly}
             wikiPreview={wikiPreview}
             setWikiPreview={setWikiPreview}
             wikiEditTarget={wikiEditTarget}
@@ -1531,15 +1659,17 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
           />
         )}
 
-        <FloatingCommandPopovers
-          menu={menu}
-          menuIdx={menuIdx}
-          setMenuIdx={setMenuIdx}
-          filteredSlash={filteredSlash}
-          filteredWiki={filteredWiki}
-          runSlashItem={runSlashItem}
-          runWikiItem={runWikiItem}
-        />
+        {!readOnly && (
+          <FloatingCommandPopovers
+            menu={menu}
+            menuIdx={menuIdx}
+            setMenuIdx={setMenuIdx}
+            filteredSlash={filteredSlash}
+            filteredWiki={filteredWiki}
+            runSlashItem={runSlashItem}
+            runWikiItem={runWikiItem}
+          />
+        )}
       </div>
     </RichEditorCtx.Provider>
   );

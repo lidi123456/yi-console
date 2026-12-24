@@ -385,6 +385,8 @@
   "tabCloseOthers": "关闭其他标签",
   "tabCloseRight": "关闭右侧标签",
   "reopenTab": "恢复已关闭标签",
+  "openTabs": "已打开的标签",
+  "allOpenTabs": "全部打开的标签（{{length}}）",
   "focusRailCollapse": "专注模式（收窄主侧栏）",
   "focusRailExpand": "展开主应用侧栏",
   "dockAi": "AI 旁路",

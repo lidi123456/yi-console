@@ -270,7 +270,7 @@ export interface NoteEditorProps {
   pendingProposedRaw?: string | null;
   onChangeRaw: (nextRaw: string) => void;
   onOpenWikilink: (target: string, opts?: { newTab?: boolean }) => void;
-  onToggleReadCheck: (line: number, checked: boolean) => void;
+  onToggleReadCheck: (line: number, checked: boolean) => boolean | void;
   onExtractSelection?: (selectedText: string, replaceWith: (replacement: string) => void) => void;
   onAskAiSelection?: (sel: NoteSelectionContext) => void;
   onAskAi?: () => void;
@@ -330,12 +330,16 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
 
   const isLarge = detail.raw.length > LARGE_FILE_THRESHOLD;
   const effectiveMode: NoteEditorMode = mode === 'live' && isLarge ? 'source' : mode;
-  // In WYSIWYG mode, strip only YAML frontmatter so PropertiesPanel owns metadata while body `# H1` stays transparent and editable;
+  // Standard-size notes share the same mounted RichNoteEditor across Live and Read (flipping `readOnly` in place
+  // for 0px visual parity and zero scroll/media flicker); oversized notes (> 120 KB) keep the lightweight marked Read view.
+  const useRichVisual = effectiveMode === 'live' || (effectiveMode === 'read' && !isLarge);
+  const useFallbackRead = effectiveMode === 'read' && isLarge;
+  // In visual modes (Live & Rich Read), strip only YAML frontmatter so PropertiesPanel owns metadata while body `# H1` stays transparent;
   // Source mode edits the complete raw Markdown + YAML file.
-  const bodyOnly = effectiveMode === 'live';
+  const bodyOnly = useRichVisual;
 
   const noteKey = `${src ?? ''}::${detail.meta.vaultId}::${detail.meta.path}`;
-  const sessionKey = `${noteKey}::${effectiveMode}`;
+  const sessionKey = `${noteKey}::${useRichVisual ? 'visual' : effectiveMode}`;
   // Lock the hidden YAML frontmatter prefix while echoing self-emitted edits so typing `---` dividers
   // on a frontmatter-less note never mutates `prefixRef` mid-edit.
   const lockedSplitRef = useRef<{
@@ -360,7 +364,7 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
       body: fm.body,
     };
   } else if (
-    effectiveMode === 'live' &&
+    useRichVisual &&
     lastEmittedRawRef.current !== null &&
     detail.raw === lastEmittedRawRef.current
   ) {
@@ -620,7 +624,7 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
         }
       },
       getSelectedFindSeed() {
-        if (effectiveMode === 'live') {
+        if (useRichVisual) {
           return richRef.current?.getSelectedFindSeed() ?? '';
         }
         if (effectiveMode === 'source' && viewRef.current) {
@@ -635,7 +639,7 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
         return domSel && !domSel.includes('\n') && domSel.length <= 160 ? domSel : '';
       },
       setFindQuery(query: NoteFindQuery | null, opts?: { jump?: boolean }) {
-        if (effectiveMode === 'live') {
+        if (useRichVisual) {
           return richRef.current?.setFindQuery(query, opts) ?? EMPTY_FIND_STATE;
         }
         if (effectiveMode === 'source' && viewRef.current) {
@@ -650,13 +654,13 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
           }
           return summary;
         }
-        if (effectiveMode === 'read') {
+        if (useFallbackRead) {
           return applyReadSearch(query, opts?.jump !== false);
         }
         return EMPTY_FIND_STATE;
       },
       findStep(delta: 1 | -1) {
-        if (effectiveMode === 'live') {
+        if (useRichVisual) {
           return richRef.current?.findStep(delta) ?? EMPTY_FIND_STATE;
         }
         if (effectiveMode === 'source' && viewRef.current) {
@@ -671,7 +675,7 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
           scrollActiveFindEl(hostRef.current);
           return summary;
         }
-        if (effectiveMode === 'read' && readRef.current) {
+        if (useFallbackRead && readRef.current) {
           const st = readFindRef.current;
           if (st.total <= 0) return EMPTY_FIND_STATE;
           const base = st.current >= 0 ? st.current : delta > 0 ? -1 : 0;
@@ -743,7 +747,7 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
       },
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [effectiveMode],
+    [effectiveMode, useRichVisual, useFallbackRead],
   );
 
   const handlePasteImage = (file: File, view: EditorView) => {
@@ -1039,7 +1043,7 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
   // Jump to line (from Outline / Backlinks)
   useEffect(() => {
     if (!jumpLine) return;
-    if (effectiveMode === 'read') {
+    if (useFallbackRead) {
       const bodyOutline = detail.outline.filter((h) => h.line > split.prefixLines);
       const idx = bodyOutline.findIndex((h) => h.line === jumpLine.line);
       const headings = readRef.current?.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6');
@@ -1047,12 +1051,12 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
       targetEl?.scrollIntoView({ block: 'start' });
       return;
     }
-    if (effectiveMode === 'live') {
+    if (useRichVisual) {
       const bodyOutline = detail.outline.filter((h) => h.line > split.prefixLines);
       const idx = bodyOutline.findIndex((h) => h.line === jumpLine.line);
       if (idx >= 0) {
         richRef.current?.jumpToHeadingIndex(idx);
-      } else {
+      } else if (effectiveMode === 'live') {
         richRef.current?.focusStart();
       }
       return;
@@ -1075,15 +1079,15 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
     return computeNoteDiff(detail.raw, proposed);
   }, [detail.raw, pendingWrite, pendingProposedRaw]);
 
-  // Read-only HTML rendering (uses split.body so promoted leading # H1 is not duplicated; supports Mermaid + KaTeX math + note highlights/wikilinks without raw HTML)
+  // Fallback read-only HTML rendering for oversized notes (> 120 KB) that bypass ProseMirror
   const readRendered = useMemo(() => {
-    if (effectiveMode !== 'read') return { html: '', diagrams: [] as { source: string; closed: boolean }[], maths: [] as { tex: string; display: boolean }[], marker: '' };
+    if (!useFallbackRead) return { html: '', diagrams: [] as { source: string; closed: boolean }[], maths: [] as { tex: string; display: boolean }[], marker: '' };
     return renderDiagramMarkdown(split.body, { extraExtensions: [createNoteReadExtensions()] });
-  }, [split.body, effectiveMode]);
+  }, [split.body, useFallbackRead]);
   readRenderedRef.current = readRendered;
 
   useEffect(() => {
-    if (effectiveMode !== 'read' || !readRef.current) return;
+    if (!useFallbackRead || !readRef.current) return;
     let alive = true;
     const createdBlobUrls: string[] = [];
     const root = readRef.current;
@@ -1176,7 +1180,7 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
       alive = false;
       for (const u of createdBlobUrls) URL.revokeObjectURL(u);
     };
-  }, [readRendered, effectiveMode, src, detail.meta.vaultId, detail.meta.path, assetRev, appDark]);
+  }, [readRendered, useFallbackRead, src, detail.meta.vaultId, detail.meta.path, assetRev, appDark]);
 
   const checkboxLines = useMemo(() => {
     const lines: number[] = [];
@@ -1254,7 +1258,9 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
       );
       const idx = boxes.indexOf(target);
       const lineNo = idx >= 0 ? checkboxLines[idx] : undefined;
-      if (lineNo) onToggleReadCheck(lineNo, target.checked);
+      if (!lineNo || onToggleReadCheck(lineNo, target.checked) === false) {
+        target.checked = !target.checked;
+      }
     }
   };
 
@@ -1449,7 +1455,7 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
         />
       )}
 
-      {effectiveMode === 'read' ? (
+      {useFallbackRead ? (
         <div
           ref={readRef}
           className="note-read-view md"
@@ -1457,7 +1463,7 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
           onContextMenu={onReadContextMenu}
           dangerouslySetInnerHTML={{ __html: readRendered.html }}
         />
-      ) : effectiveMode === 'live' ? (
+      ) : useRichVisual ? (
         <RichNoteEditor
           key={sessionKey}
           ref={richRef}
@@ -1466,12 +1472,18 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
           notePath={detail.meta.path}
           body={split.body}
           prefixLines={split.prefixLines}
+          readOnly={effectiveMode === 'read'}
           allNotes={allNotes}
           assetRev={assetRev}
           onChangeBody={(nextBody) => {
             const fullRaw = `${prefixRef.current}${nextBody}`;
             lastEmittedRawRef.current = fullRaw;
             dataRef.current.onChangeRaw(fullRaw);
+          }}
+          onToggleReadCheck={(checkboxIdx, checked) => {
+            const lineNo = checkboxLines[checkboxIdx];
+            if (!lineNo) return false;
+            return onToggleReadCheck(lineNo, checked) !== false;
           }}
           onOpenWikilink={(target, opts) => dataRef.current.onOpenWikilink(target, opts)}
           onOpenWhiteboard={(req) => openWhiteboard(req)}

@@ -4,10 +4,12 @@ import {
   closeNoteTab,
   closeOtherNoteTabs,
   closeRightNoteTabs,
+  computeActiveTabScrollLeft,
   computeNoteStats,
   emptyHistory,
   isTrashNotePath,
   mapPathOnRename,
+  measureTabStripOverflow,
   openNoteTab,
   pruneClosedTabsOnDelete,
   pruneHistoryOnDelete,
@@ -558,5 +560,131 @@ describe('noteDrafts in-memory unsaved draft model & tab protection', () => {
     const afterC = prunePersistedVaultTrash(afterA, '::vC');
     assert.deepEqual(afterC.tabsByVault['::vC'], []);
     assert.equal(afterC.lastPathByVault['::vC'], undefined);
+  });
+
+  it('measures tab strip overflow edges and reveals clipped active tabs without oscillation', () => {
+    assert.deepEqual(measureTabStripOverflow(0, 0, 0), {
+      overflow: false,
+      moreLeft: false,
+      moreRight: false,
+    });
+    assert.deepEqual(measureTabStripOverflow(0, 600, 601), {
+      overflow: false,
+      moreLeft: false,
+      moreRight: false,
+    });
+    assert.deepEqual(measureTabStripOverflow(0, 600, 900), {
+      overflow: true,
+      moreLeft: false,
+      moreRight: true,
+    });
+    assert.deepEqual(measureTabStripOverflow(120, 600, 900), {
+      overflow: true,
+      moreLeft: true,
+      moreRight: true,
+    });
+    assert.deepEqual(measureTabStripOverflow(300, 600, 900), {
+      overflow: true,
+      moreLeft: true,
+      moreRight: false,
+    });
+
+    // Non-overflow returns 0
+    assert.equal(
+      computeActiveTabScrollLeft({ scrollLeft: 0, clientWidth: 600, scrollWidth: 540, tabLeft: 400, tabWidth: 120 }),
+      0,
+    );
+
+    // Rightmost active tab clipped on the right scrolls flush to maxScroll (no right fade needed)
+    assert.equal(
+      computeActiveTabScrollLeft({ scrollLeft: 0, clientWidth: 600, scrollWidth: 820, tabLeft: 640, tabWidth: 180 }),
+      220,
+    );
+
+    // Middle tab clipped on the right leaves 16px clearance before the right fade
+    assert.equal(
+      computeActiveTabScrollLeft({ scrollLeft: 0, clientWidth: 500, scrollWidth: 1000, tabLeft: 500, tabWidth: 140 }),
+      156,
+    );
+
+    // Calling again once positioned must be a stable no-op
+    assert.equal(
+      computeActiveTabScrollLeft({ scrollLeft: 156, clientWidth: 500, scrollWidth: 1000, tabLeft: 500, tabWidth: 140 }),
+      156,
+    );
+
+    // Leftmost tab resets flush to 0
+    assert.equal(
+      computeActiveTabScrollLeft({ scrollLeft: 260, clientWidth: 500, scrollWidth: 1000, tabLeft: 0, tabWidth: 90 }),
+      0,
+    );
+
+    // Tab partially covered by the left fade scrolls out with 16px clearance
+    assert.equal(
+      computeActiveTabScrollLeft({ scrollLeft: 96, clientWidth: 500, scrollWidth: 1000, tabLeft: 100, tabWidth: 120 }),
+      84,
+    );
+
+    // Ultra-narrow strip (tabWidth + 2*fadePad > clientWidth) drops fade padding and stays stable across calls
+    const narrowFirst = computeActiveTabScrollLeft({
+      scrollLeft: 0,
+      clientWidth: 190,
+      scrollWidth: 600,
+      tabLeft: 220,
+      tabWidth: 180,
+    });
+    assert.equal(narrowFirst, 210);
+    assert.equal(
+      computeActiveTabScrollLeft({
+        scrollLeft: narrowFirst,
+        clientWidth: 190,
+        scrollWidth: 600,
+        tabLeft: 220,
+        tabWidth: 180,
+      }),
+      narrowFirst,
+    );
+
+    // Tab wider than visible strip (tabWidth >= clientWidth) pins leading edge idempotently without oscillating
+    const oversizeFirst = computeActiveTabScrollLeft({
+      scrollLeft: 0,
+      clientWidth: 120,
+      scrollWidth: 600,
+      tabLeft: 200,
+      tabWidth: 180,
+    });
+    assert.equal(oversizeFirst, 200);
+    assert.equal(
+      computeActiveTabScrollLeft({
+        scrollLeft: oversizeFirst,
+        clientWidth: 120,
+        scrollWidth: 600,
+        tabLeft: 200,
+        tabWidth: 180,
+      }),
+      oversizeFirst,
+    );
+  });
+
+  it('splits mixed bullet and task lists without promoting plain items to checkboxes', () => {
+    const md = ['- Plain item 1', '- [ ] Task item 1', '- Plain item 2', '- [x] Task item 2'].join('\n');
+    const doc = markdownToTiptapDoc(md);
+    assert.deepEqual(
+      (doc.content ?? []).map((n) => n.type),
+      ['bulletList', 'taskList', 'bulletList', 'taskList'],
+    );
+    const taskItems = (doc.content ?? [])
+      .filter((n) => n.type === 'taskList')
+      .flatMap((n) => n.content ?? []);
+    assert.equal(taskItems.length, 2);
+    assert.equal(taskItems[0].attrs?.checked, false);
+    assert.equal(taskItems[1].attrs?.checked, true);
+
+    const out = tiptapDocToMarkdown(doc);
+    assert.match(out, /- Plain item 1/);
+    assert.match(out, /- \[ \] Task item 1/);
+    assert.match(out, /- Plain item 2/);
+    assert.match(out, /- \[x\] Task item 2/);
+    assert.equal(out.match(/- \[[ x]\]/g)?.length, 2);
   });
 });

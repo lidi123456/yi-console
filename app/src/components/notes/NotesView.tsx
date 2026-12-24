@@ -1226,6 +1226,12 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
         properties,
         frontmatterPrefix: opts?.frontmatterPrefix,
       });
+      // Creating a new draft while in Read mode must exit Read mode so title and body are immediately editable
+      setEditorMode((cur) => {
+        if (cur !== 'read') return cur;
+        lsSet('notes-ed-mode', 'live');
+        return 'live';
+      });
       setFocusTitleSignal({ path: draft.id, seq: Date.now() });
       setActivePane('primary');
       openNote(draft.id, { newTab: true, pane: 'primary' });

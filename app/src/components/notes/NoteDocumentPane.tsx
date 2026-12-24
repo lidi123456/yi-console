@@ -1024,8 +1024,9 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
   );
   const displayCrumbTitle = isDraft && draft ? deriveDraftTabTitle(draft, t('draftUntitledPrefix')) : activeDetail?.meta.title ?? '';
 
+  const isReadOnlyMode = editorMode === 'read';
   const modeLabel =
-    editorMode === 'source' ? t('modeSource') : editorMode === 'read' ? t('modeRead') : t('modeLive');
+    editorMode === 'source' ? t('modeSource') : isReadOnlyMode ? t('modeRead') : t('modeLive');
 
   return (
     <div
@@ -1183,7 +1184,7 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
                         crumbInputRef.current?.focus();
                         crumbInputRef.current?.select();
                       });
-                    } else {
+                    } else if (!isReadOnlyMode) {
                       titleRef.current?.focus();
                       titleRef.current?.select();
                     }
@@ -1212,7 +1213,7 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
             )}
 
             <div className="ne-hist-group">
-              {!isNotebook && !isHtml && editorMode !== 'read' && (
+              {!isNotebook && !isHtml && !isReadOnlyMode && (
                 <>
                   <button
                     type="button"
@@ -1548,7 +1549,7 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
                 query={findQuery}
                 state={findState}
                 replaceOpen={findReplaceOpen}
-                readOnly={editorMode === 'read'}
+                readOnly={isReadOnlyMode}
                 onChangeQuery={setFindQuery}
                 onToggleReplace={setFindReplaceOpen}
                 onPrev={() => {
@@ -1592,12 +1593,14 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
                 <textarea
                   ref={titleRef}
                   rows={1}
+                  readOnly={isReadOnlyMode}
                   className="ne-title ne-title-input"
                   value={titleDraft}
-                  placeholder={t('titlePlaceholder')}
+                  placeholder={isReadOnlyMode ? '' : t('titlePlaceholder')}
                   aria-label={t('titlePlaceholder')}
                   title={isDraft ? displayCrumbTitle : activeDetail.meta.path}
                   onChange={(e) => {
+                    if (isReadOnlyMode) return;
                     const nextVal = e.target.value;
                     setTitleDraft(nextVal);
                     if (isDraft && draft && onUpdateDraft) {
@@ -1606,8 +1609,11 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
                       );
                     }
                   }}
-                  onBlur={() => void commitInlineTitle()}
+                  onBlur={() => {
+                    if (!isReadOnlyMode) void commitInlineTitle();
+                  }}
                   onKeyDown={(e) => {
+                    if (isReadOnlyMode) return;
                     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                     if (e.key === 'Enter') {
                       e.preventDefault();
@@ -1626,6 +1632,7 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
                   meta={activeDetail.meta}
                   properties={activeDetail.properties}
                   allTags={allTags}
+                  readOnly={isReadOnlyMode}
                   onPatch={(p) => void handlePatchProperties(p)}
                 />
 
@@ -1645,9 +1652,38 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
                   onToggleReadCheck={(line, checked) => {
                     if (isDraft && draft && onUpdateDraft) {
                       onUpdateDraft(draft.id, (cur) => toggleDraftCheckboxLine(cur, line, checked));
-                      return;
+                      return true;
                     }
-                    void notesCall('notes.toggleCheck', { vaultId, path: activeDetail.meta.path, line, checked }, src).catch(errorToast);
+                    const targetPath = activeDetail.meta.path;
+                    const targetVault = activeDetail.meta.vaultId;
+                    const targetSrc = src;
+                    const reqKey = `${targetSrc}::${targetVault}::${targetPath}`;
+                    const hadPendingDraft = Boolean(
+                      draftRawRef.current &&
+                        draftRawRef.current.src === targetSrc &&
+                        draftRawRef.current.vaultId === targetVault &&
+                        draftRawRef.current.path === targetPath,
+                    );
+                    void (hadPendingDraft ? flushPendingSaveAsync() : Promise.resolve(detailRef.current))
+                      .then((flushed) => {
+                        if (hadPendingDraft && !flushed) return null;
+                        return notesCall<{ note: NoteDetail }>(
+                          'notes.toggleCheck',
+                          { vaultId: targetVault, path: targetPath, line, checked },
+                          targetSrc,
+                        );
+                      })
+                      .then((res) => {
+                        if (res?.note && activeKeyRef.current === reqKey && !draftRawRef.current) {
+                          detailRef.current = res.note;
+                          setDetail(res.note);
+                        }
+                      })
+                      .catch((err) => {
+                        errorToast(err);
+                        if (activeKeyRef.current === reqKey) void loadDetail(targetPath);
+                      });
+                    return true;
                   }}
                   onExtractSelection={onExtractSelection}
                   onAskAiSelection={onAskAiSelection}

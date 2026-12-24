@@ -2179,7 +2179,7 @@ export function NoteTabPane({
                 onChangeRaw={handleChangeRaw}
                 onOpenWikilink={(target, opts) => void handleOpenWikilink(target, opts)}
                 onToggleReadCheck={(line, checked) => {
-                  if (pendingCreate) return;
+                  if (pendingCreate) return false;
                   const reqKey = activeKeyRef.current;
                   void flushPendingSaveAsync()
                     .then(() =>
@@ -2197,6 +2197,7 @@ export function NoteTabPane({
                       }
                     })
                     .catch(errorToast);
+                  return true;
                 }}
                 onAskAiSelection={handleQuoteSelection}
                 onAcceptHunk={pendingCreate ? undefined : (hunkId) => void handleAcceptHunk(hunkId)}

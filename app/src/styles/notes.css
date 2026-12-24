@@ -1545,6 +1545,11 @@ textarea.ne-title-input::placeholder {
   font-weight: 600;
 }
 
+input.ne-title-input[readonly],
+textarea.ne-title-input[readonly] {
+  cursor: default;
+}
+
 /* ---- Notion-style Smart Collapsible Properties Panel ---- */
 .notes-props {
   margin-bottom: 16px;
@@ -1562,6 +1567,7 @@ textarea.ne-title-input::placeholder {
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
+  min-height: 24px;
 }
 
 .np-sum-pill {
@@ -1582,6 +1588,19 @@ textarea.ne-title-input::placeholder {
 .np-sum-pill:hover {
   border-color: var(--hairline-strong);
   color: var(--text);
+}
+
+.np-sum-pill.is-readonly {
+  cursor: default;
+}
+
+.np-sum-pill.is-readonly:hover {
+  border-color: transparent;
+  color: var(--text-2);
+}
+
+.np-sum-pill.np-sum-tag.is-readonly:hover {
+  color: var(--note-link);
 }
 
 .np-sum-pill.np-sum-tag {
@@ -2536,6 +2555,10 @@ textarea.ne-title-input::placeholder {
   pointer-events: none;
 }
 
+.nw-editor-root.is-readonly .nw-prosemirror p.is-editor-empty:first-child::before {
+  display: none;
+}
+
 .nw-prosemirror h1 {
   font-size: 1.55em;
   font-weight: 700;
@@ -2678,6 +2701,23 @@ textarea.ne-title-input::placeholder {
 .nw-prosemirror select.nw-code-lang:focus {
   border-color: var(--border-2);
   color: var(--text);
+}
+
+.nw-prosemirror .nw-code-lang-pill {
+  height: 24px;
+  line-height: 22px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--hairline-strong);
+  background-color: var(--bg);
+  color: var(--text-2);
+  font-family: var(--mono);
+  font-size: 11px;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  user-select: none;
 }
 
 .nw-prosemirror button.nw-code-copy {
@@ -3027,6 +3067,19 @@ textarea.ne-title-input::placeholder {
   width: 100%;
   min-height: 44px;
   cursor: pointer;
+}
+
+.nw-mermaid-stage.is-readonly,
+.nw-math-stage.is-readonly {
+  cursor: default;
+}
+
+.nw-mermaid-stage.nw-zoomable-img {
+  cursor: zoom-in;
+}
+
+.nw-board-card.is-readonly {
+  cursor: zoom-in;
 }
 
 .nw-code-fallback {
@@ -3387,16 +3440,84 @@ textarea.ne-title-input::placeholder {
   display: inline-block;
 }
 
+/* Fallback static Read View (used only for >120KB oversized notes): mirrors .nw-prosemirror typography */
 .note-read-view {
-  padding: 0 0 36px;
+  padding: 2px 0 84px;
   font-family: var(--font-chat);
-  font-size: var(--fs-chat, 14.5px);
+  font-size: var(--fs-chat, 14px);
   line-height: 1.75;
+  color: var(--text);
   min-width: 0;
   max-width: 100%;
+  word-break: break-word;
+}
+
+.note-read-view > :first-child {
+  margin-top: 0;
+}
+
+.note-read-view p {
+  margin: 0.45em 0;
+}
+
+.note-read-view h1 {
+  font-size: 1.55em;
+  font-weight: 700;
+  line-height: 1.3;
+  letter-spacing: -0.02em;
+  margin: 1.15em 0 0.4em;
+  color: var(--text);
+}
+
+.note-read-view h2 {
+  font-size: 1.28em;
+  font-weight: 680;
+  line-height: 1.35;
+  letter-spacing: -0.015em;
+  margin: 1.1em 0 0.35em;
+  color: var(--text);
+}
+
+.note-read-view h3 {
+  font-size: 1.1em;
+  font-weight: 650;
+  line-height: 1.4;
+  margin: 0.95em 0 0.3em;
+  color: var(--text);
+}
+
+.note-read-view h4,
+.note-read-view h5,
+.note-read-view h6 {
+  font-size: 1em;
+  font-weight: 640;
+  margin: 0.8em 0 0.25em;
+  color: var(--text);
+}
+
+.note-read-view strong {
+  font-weight: 650;
+  color: var(--text);
+}
+
+.note-read-view code {
+  font-family: var(--mono);
+  font-size: 0.88em;
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+  border-radius: 4px;
+  padding: 1px 5px;
+  color: var(--text);
 }
 
 .note-read-view pre {
+  margin: 10px 0;
+  border-radius: 9px;
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+  font-family: var(--mono);
+  font-size: var(--fs-editor, 12.5px);
+  line-height: 1.55;
   overflow-x: auto;
   overflow-y: hidden;
   max-width: 100%;
@@ -3418,11 +3539,73 @@ textarea.ne-title-input::placeholder {
   width: max-content;
   box-sizing: border-box;
   padding: 0 14px;
+  background: transparent;
+  border: 0;
   font-size: inherit;
   white-space: pre;
   word-break: normal;
   overflow-wrap: normal;
   word-wrap: normal;
+}
+
+.note-read-view blockquote {
+  margin: 10px 0;
+  padding: 4px 0 4px 14px;
+  border-left: 3px solid var(--note-link-line);
+  color: var(--text-2);
+}
+
+.note-read-view hr {
+  border: 0;
+  border-top: 1px solid var(--hairline-strong);
+  margin: 18px 0;
+}
+
+.note-read-view ul,
+.note-read-view ol {
+  margin: 0.45em 0;
+  padding-left: 1.55em;
+}
+
+.note-read-view li {
+  margin: 0.2em 0;
+}
+
+.note-read-view li > p {
+  margin: 0.15em 0;
+}
+
+.note-read-view a {
+  color: var(--note-link);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.note-read-view table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 14px 0 24px;
+  font-size: inherit;
+  line-height: inherit;
+  table-layout: auto;
+  border: 1px solid var(--hairline-strong);
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.note-read-view th,
+.note-read-view td {
+  border: 1px solid var(--hairline);
+  padding: 7px 11px;
+  vertical-align: top;
+  min-width: 72px;
+  text-align: left;
+}
+
+.note-read-view th {
+  background: var(--surface);
+  font-weight: 600;
+  color: var(--text);
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -5039,74 +5222,92 @@ mark.nl-search-hit {
   flex-direction: column;
 }
 
-/* Top Multi-Tab Bar & Direct Live/Source/Read Mode Switcher */
+/* Top Multi-Tab Bar (aligned with FilePanel flat-underline TabBar) & Direct Mode Switcher */
 .ne-tabs-bar {
-  height: 41px;
+  height: 40px;
   flex: none;
-  padding: 0 10px 0 8px;
-  border-bottom: 1px solid var(--hairline);
-  background: var(--bg-2);
+  padding: 0 10px 0 4px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg);
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 2px;
   min-width: 0;
+  user-select: none;
 }
 
 .ne-tabs-strip {
-  flex: 1;
+  flex: 0 1 auto;
   min-width: 0;
   height: 100%;
   display: flex;
-  align-items: flex-end;
-  gap: 2px;
+  align-items: stretch;
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: none;
-  padding-top: 5px;
 }
 
 .ne-tabs-strip::-webkit-scrollbar {
   display: none;
 }
 
+.ne-tabs-strip.fade-r {
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 16px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 16px), transparent);
+}
+
+.ne-tabs-strip.fade-l {
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 16px);
+  mask-image: linear-gradient(to right, transparent, #000 16px);
+}
+
+.ne-tabs-strip.fade-l.fade-r {
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 16px, #000 calc(100% - 16px), transparent);
+  mask-image: linear-gradient(to right, transparent, #000 16px, #000 calc(100% - 16px), transparent);
+}
+
 .ne-tab {
-  height: 36px;
-  max-width: 196px;
-  min-width: 78px;
-  padding: 0 6px 0 10px;
-  border: 1px solid transparent;
-  border-bottom: 0;
-  border-radius: 8px 8px 0 0;
-  background: transparent;
-  color: var(--text-3);
-  font-size: 12.5px;
-  font-weight: 500;
+  flex: none;
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  max-width: 180px;
+  padding: 0 4px 0 10px;
+  background: transparent;
+  color: var(--text-3);
+  font-size: 12px;
+  font-weight: 500;
+  border-bottom: 2px solid transparent;
   cursor: pointer;
-  flex: none;
   user-select: none;
-  transition: background 120ms ease, color 120ms ease;
+  transition: color 120ms ease;
 }
 
 .ne-tab:hover {
-  background: var(--surface);
-  color: var(--text-2);
+  color: var(--text);
 }
 
 .ne-tab.active {
-  background: var(--bg);
   color: var(--text);
   font-weight: 600;
-  border-color: var(--hairline);
-  margin-bottom: -1px;
-  padding-bottom: 1px;
+  border-bottom-color: var(--accent);
 }
 
 .ne-tab.pinned {
-  min-width: 68px;
   max-width: 148px;
+  padding-right: 10px;
+}
+
+/* Keep a single active tab shrinkable on very narrow bars without using a % max-width (a % inside min(180px, 100%)
+   causes Chromium's intrinsic sizing of flex: 0 1 auto .ne-tabs-strip to expand to the untruncated label width, pushing `+` away) */
+.ne-tab.active:only-child {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+/* When multiple tabs already overflow the strip, .ne-tabs-strip has a definite squeezed width so 100% safely caps an active tab */
+.ne-tabs-strip.is-overflow .ne-tab.active {
+  max-width: min(180px, 100%);
 }
 
 .ne-tab-pin {
@@ -5144,26 +5345,45 @@ mark.nl-search-hit {
   justify-content: center;
   cursor: pointer;
   flex: none;
-  opacity: 0;
-  transition: opacity 100ms ease, background 100ms ease, color 100ms ease;
+  visibility: hidden;
+  transition: background 100ms ease, color 100ms ease;
 }
 
 .ne-tab:hover .ne-tab-x,
 .ne-tab.active .ne-tab-x {
-  opacity: 1;
+  visibility: visible;
 }
 
 .ne-tab-x:hover {
-  background: var(--note-active-row);
+  background: var(--side-active);
   color: var(--text);
 }
 
 .ne-tab-add {
   width: 26px;
   height: 26px;
-  margin: 0 0 4px 2px;
+  margin-left: 2px;
+  margin-right: auto;
   border-radius: 6px;
   flex: none;
+  color: var(--text-3);
+}
+
+.ne-tab-add:hover {
+  color: var(--text);
+}
+
+.ne-tabs-more {
+  width: 26px;
+  height: 26px;
+  margin-right: 4px;
+  border-radius: 6px;
+  flex: none;
+  color: var(--text-3);
+}
+
+.ne-tabs-more:hover {
+  color: var(--text);
 }
 
 .ne-tabs-right {
@@ -5660,6 +5880,7 @@ mark.nw-hl,
   display: flex;
   align-items: center;
   gap: 6px;
+  min-height: 35px;
   padding: 7px 10px 4px 11px;
 }
 
@@ -5699,9 +5920,20 @@ mark.nw-hl,
   background: var(--note-active-row);
 }
 
-.nw-prosemirror input.nw-callout-title-in {
+.nw-callout-kind-btn.is-readonly {
+  cursor: default;
+}
+
+.nw-callout-kind-btn.is-readonly:hover {
+  background: transparent;
+}
+
+.nw-prosemirror input.nw-callout-title-in,
+.nw-prosemirror .nw-callout-title-ro {
   flex: 1;
   min-width: 0;
+  height: 24px;
+  min-height: 24px;
   border: 0;
   box-shadow: none;
   background: transparent;
@@ -5709,8 +5941,18 @@ mark.nw-hl,
   font-family: var(--font-chat);
   font-size: 13.5px;
   font-weight: 600;
-  padding: 2px 4px;
+  line-height: 24px;
+  padding: 0 4px;
   outline: none;
+}
+
+.nw-prosemirror .nw-callout-title-ro {
+  display: inline-flex;
+  align-items: center;
+  height: auto;
+  min-height: 24px;
+  line-height: 1.45;
+  padding: 2px 4px;
 }
 
 .nw-callout-del {

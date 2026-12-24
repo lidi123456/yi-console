@@ -3,7 +3,7 @@
 // so pure notes start prose immediately below the title; clicking any pill or trigger expands the borderless form
 // with inline custom property editing (no modal prompts) and vault-wide tag autocomplete.
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { getT, useLang } from '../../i18n';
 import { isImeComposing } from '../../keyboard';
 import type { NoteMeta, NotePriority, NoteStatus, TagCount } from '../../notes';
@@ -17,6 +17,7 @@ export interface PropertiesPanelProps {
   meta: NoteMeta;
   properties: Record<string, unknown>;
   allTags?: TagCount[];
+  readOnly?: boolean;
   onPatch: (patch: Record<string, unknown>) => void;
 }
 
@@ -78,7 +79,7 @@ function extractFrontmatterTags(properties: Record<string, unknown>): string[] {
   return out;
 }
 
-export function PropertiesPanel({ meta, properties, allTags = [], onPatch }: PropertiesPanelProps) {
+export function PropertiesPanel({ meta, properties, allTags = [], readOnly = false, onPatch }: PropertiesPanelProps) {
   useLang();
   const [expanded, setExpanded] = useState(false);
   const [tagDraft, setTagDraft] = useState('');
@@ -173,63 +174,87 @@ export function PropertiesPanel({ meta, properties, allTags = [], onPatch }: Pro
     meta.status || meta.priority || meta.project || meta.due || allSummaryTags.length > 0 || customEntries.length > 0,
   );
 
+  const showExpanded = !readOnly && expanded;
+
+  const renderPill = (
+    key: string,
+    cls: string,
+    content: ReactNode,
+  ) =>
+    readOnly ? (
+      <span key={key} className={`${cls} is-readonly`}>
+        {content}
+      </span>
+    ) : (
+      <button key={key} type="button" className={cls} onClick={() => setExpanded(true)}>
+        {content}
+      </button>
+    );
+
   return (
-    <div className={`notes-props ${expanded ? 'is-expanded' : 'is-collapsed'}`}>
-      {!expanded ? (
+    <div className={`notes-props ${showExpanded ? 'is-expanded' : 'is-collapsed'}${readOnly ? ' is-readonly' : ''}`}>
+      {!showExpanded ? (
         <div className="np-summary-strip">
-          {meta.status && (
-            <button type="button" className="np-sum-pill np-sum-status" onClick={() => setExpanded(true)}>
-              <span className={`note-dot ${statusDotCls}`} />
-              <span>{statusLabel(meta.status)}</span>
-            </button>
+          {meta.status &&
+            renderPill(
+              'status',
+              'np-sum-pill np-sum-status',
+              <>
+                <span className={`note-dot ${statusDotCls}`} />
+                <span>{statusLabel(meta.status)}</span>
+              </>,
+            )}
+          {meta.priority &&
+            renderPill(
+              'priority',
+              `np-sum-pill prio-${meta.priority}`,
+              meta.priority === 'high' ? `↑ ${priorityLabel(meta.priority)}` : priorityLabel(meta.priority),
+            )}
+          {meta.project &&
+            renderPill(
+              'project',
+              'np-sum-pill',
+              <>
+                <Icon name="folder" size={11} />
+                <span>{meta.project}</span>
+              </>,
+            )}
+          {meta.due &&
+            renderPill(
+              'due',
+              'np-sum-pill',
+              <>
+                <Icon name="calendar" size={11} />
+                <span>{meta.due}</span>
+              </>,
+            )}
+          {allSummaryTags.slice(0, 5).map((tag) =>
+            renderPill(`tag-${tag}`, 'np-sum-pill np-sum-tag', `#${tag}`),
           )}
-          {meta.priority && (
+          {allSummaryTags.length > 5 &&
+            renderPill('tag-more', 'np-sum-pill np-sum-tag', `+${allSummaryTags.length - 5}`)}
+          {customEntries.slice(0, 2).map(([k, v]) =>
+            renderPill(
+              `custom-${k}`,
+              'np-sum-pill',
+              <>
+                <span className="np-sum-k">{`${k}:`}</span>
+                <span>{Array.isArray(v) ? v.join(', ') : String(v ?? '')}</span>
+              </>,
+            ),
+          )}
+          {!readOnly && (
             <button
               type="button"
-              className={`np-sum-pill prio-${meta.priority}`}
+              className="np-expand-btn"
               onClick={() => setExpanded(true)}
+              aria-expanded={false}
             >
-              {meta.priority === 'high' ? `↑ ${priorityLabel(meta.priority)}` : priorityLabel(meta.priority)}
+              <Icon name="plus" size={11} />
+              <span>{hasAnyFilled ? t('propsTrigger') : t('addProperty')}</span>
+              {hasAnyFilled && <Icon name="down" size={11} />}
             </button>
           )}
-          {meta.project && (
-            <button type="button" className="np-sum-pill" onClick={() => setExpanded(true)}>
-              <Icon name="folder" size={11} />
-              <span>{meta.project}</span>
-            </button>
-          )}
-          {meta.due && (
-            <button type="button" className="np-sum-pill" onClick={() => setExpanded(true)}>
-              <Icon name="calendar" size={11} />
-              <span>{meta.due}</span>
-            </button>
-          )}
-          {allSummaryTags.slice(0, 5).map((tag) => (
-            <button key={tag} type="button" className="np-sum-pill np-sum-tag" onClick={() => setExpanded(true)}>
-              {`#${tag}`}
-            </button>
-          ))}
-          {allSummaryTags.length > 5 && (
-            <button type="button" className="np-sum-pill np-sum-tag" onClick={() => setExpanded(true)}>
-              {`+${allSummaryTags.length - 5}`}
-            </button>
-          )}
-          {customEntries.slice(0, 2).map(([k, v]) => (
-            <button key={k} type="button" className="np-sum-pill" onClick={() => setExpanded(true)}>
-              <span className="np-sum-k">{`${k}:`}</span>
-              <span>{Array.isArray(v) ? v.join(', ') : String(v ?? '')}</span>
-            </button>
-          ))}
-          <button
-            type="button"
-            className="np-expand-btn"
-            onClick={() => setExpanded(true)}
-            aria-expanded={false}
-          >
-            <Icon name="plus" size={11} />
-            <span>{hasAnyFilled ? t('propsTrigger') : t('addProperty')}</span>
-            {hasAnyFilled && <Icon name="down" size={11} />}
-          </button>
         </div>
       ) : (
         <div className="notes-props-rows">

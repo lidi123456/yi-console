@@ -372,8 +372,35 @@ function walkBlockTokens(tokens: Token[] | undefined): MdNode[] {
       }
       case 'list': {
         const t = tok as Tokens.List;
-        const isTaskList = t.items.some((it) => it.task);
-        const items: MdNode[] = t.items.map((it) => {
+        const baseStart = typeof t.start === 'number' && t.start !== 1 ? t.start : 1;
+        // Split mixed lists into contiguous task vs non-task runs so plain bullets/numbered items
+        // are never promoted to fake taskItem checkboxes (preserving 1:1 DOM <-> Markdown checkbox parity).
+        let runIsTask: boolean | null = null;
+        let runStartOffset = 0;
+        let runItems: MdNode[] = [];
+
+        const flushRun = () => {
+          if (runItems.length === 0 || runIsTask === null) return;
+          if (runIsTask) {
+            blocks.push({ type: 'taskList', content: runItems });
+          } else if (t.ordered) {
+            const start = baseStart + runStartOffset;
+            blocks.push({ type: 'orderedList', attrs: { start }, content: runItems });
+          } else {
+            blocks.push({ type: 'bulletList', content: runItems });
+          }
+          runItems = [];
+        };
+
+        t.items.forEach((it, idx) => {
+          const isTaskItem = Boolean(it.task);
+          if (runIsTask !== null && runIsTask !== isTaskItem) {
+            flushRun();
+          }
+          if (runItems.length === 0) {
+            runIsTask = isTaskItem;
+            runStartOffset = idx;
+          }
           const itemBlocks: MdNode[] = [];
           for (const sub of it.tokens ?? []) {
             if (sub.type === 'text') {
@@ -395,26 +422,20 @@ function walkBlockTokens(tokens: Token[] | undefined): MdNode[] {
           if (itemBlocks.length === 0 || itemBlocks[0].type !== 'paragraph') {
             itemBlocks.unshift({ type: 'paragraph' });
           }
-          if (isTaskList) {
-            return {
+          if (isTaskItem) {
+            runItems.push({
               type: 'taskItem',
               attrs: { checked: Boolean(it.checked) },
               content: itemBlocks,
-            };
+            });
+          } else {
+            runItems.push({
+              type: 'listItem',
+              content: itemBlocks,
+            });
           }
-          return {
-            type: 'listItem',
-            content: itemBlocks,
-          };
         });
-        if (isTaskList) {
-          blocks.push({ type: 'taskList', content: items });
-        } else if (t.ordered) {
-          const start = typeof t.start === 'number' && t.start !== 1 ? t.start : 1;
-          blocks.push({ type: 'orderedList', attrs: { start }, content: items });
-        } else {
-          blocks.push({ type: 'bulletList', content: items });
-        }
+        flushRun();
         break;
       }
       case 'table': {

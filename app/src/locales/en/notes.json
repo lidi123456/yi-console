@@ -396,6 +396,8 @@
   "tabCloseOthers": "Close other tabs",
   "tabCloseRight": "Close tabs to the right",
   "reopenTab": "Reopen closed tab",
+  "openTabs": "Open tabs",
+  "allOpenTabs": "All open tabs ({{length}})",
   "focusRailCollapse": "Focus mode (collapse app sidebar)",
   "focusRailExpand": "Expand app sidebar",
   "dockAi": "AI",
