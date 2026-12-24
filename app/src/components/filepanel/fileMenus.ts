@@ -329,6 +329,15 @@ export function buildEditorContextMenu(
                         ),
                 }
               : { label: tx('addToChat'), icon: 'chat', run: () => opts.onAddToChat(path, false) },
+            ...(c.commentSelection ? [{ label: tx('commentSelection'), icon: 'comment', run: c.commentSelection }] : []),
+          ]
+        : []),
+      ...(c.commentHunk || c.addHunkToChat || c.copyHunk
+        ? [
+            '-' as const,
+            ...(c.commentHunk ? [{ label: tx('commentDiffHunk'), icon: 'comment', run: c.commentHunk }] : []),
+            ...(c.addHunkToChat ? [{ label: tx('addDiffHunkToChat'), icon: 'chat', run: c.addHunkToChat }] : []),
+            ...(c.copyHunk ? [{ label: tx('copyDiffHunk'), icon: 'copy', run: c.copyHunk }] : []),
           ]
         : []),
       ...(!isUntitled(path) && !c.oldSide ? [{ label: tx('copyPathWithLine'), icon: 'copy', run: () => opts.onCopy(`${displayPath}:${lines}`) }] : []),

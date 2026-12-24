@@ -52,6 +52,12 @@ export interface EditorMenuCtx {
   unfoldAll: () => void;
   /** Set by the diff view: adds the selection as a diff snippet (deleted lines included), like its floating button */
   addSelection?: () => void;
+  /** Set by the diff view: opens the in-flow inline review composer for the current selection */
+  commentSelection?: () => void;
+  /** Set by the diff view when right-clicking inside a diff hunk */
+  commentHunk?: () => void;
+  addHunkToChat?: () => void;
+  copyHunk?: () => void;
   /** Set by the diff view for the old (left) side: line numbers are the old file's, not the file on disk */
   oldSide?: boolean;
   /** Code navigation actions at the right-clicked token */

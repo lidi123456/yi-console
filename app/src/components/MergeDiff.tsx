@@ -51,6 +51,15 @@ import {
   type DiffRulerReview,
   type DiffRulerStats,
 } from '../diffOverviewModel';
+import {
+  computeGutterPlusPosition,
+  extendRangeWithShift,
+  formatCommentLoc,
+  isCommentDraftCompatible,
+  matchDeletedChunkIndex,
+  normalizeLineRange,
+  resolveCommentFilename,
+} from '../mergeDiffGutter';
 import { Icon } from './Icon';
 import type { MenuItem } from './Overlay';
 
@@ -61,7 +70,8 @@ const tx = getT('filePanel');
 // - Default layout is single-file inline ("unified"): one CodeMirror editor showing the full file with deleted lines in red
 //   above added lines in green, syntax highlighting on both, and direct editing + Ctrl+S saving when viewing working-tree changes.
 // - Side-by-side ("split") aligns two CodeMirror editors with synced scrolling and a draggable divider.
-// - Hovering any diff hunk reveals a floating "Add to chat / Copy" bar; selecting lines reveals a floating "+ Add to chat (Ctrl+L)" button.
+// - Hovering any line reveals a "+" trigger strictly inside the left gutter (click or drag across lines to open an in-flow
+//   inline comment composer); hunk-level actions live in the right-click menu; selecting lines reveals "+ Add to chat (Ctrl+L)".
 
 const DIFF_CONFIG = { scanLimit: 500, timeout: 300 };
 const COLLAPSE = { margin: 3, minSize: 4 };
@@ -234,6 +244,149 @@ const inlineReviewsField = StateField.define<DecorationSet>({
     return tr.docChanged ? value.map(tr.changes) : value;
   },
   provide: (f) => EditorView.decorations.from(f),
+});
+
+/** Check whether `line` (1-based) is hidden inside a CM6 block/replace widget such as `collapseUnchanged`. */
+function isLineCollapsedInView(v: EditorView, line: number): boolean {
+  if (v.state.doc.lines < 1) return false;
+  const ln = Math.max(1, Math.min(v.state.doc.lines, Math.floor(line)));
+  const info = v.state.doc.line(ln);
+  for (const src of v.state.facet(EditorView.decorations)) {
+    const set = typeof src === 'function' ? src(v) : src;
+    let collapsed = false;
+    set.between(info.from, info.to, (from, to, val) => {
+      if (from < to && val.spec.widget && from <= info.from && to >= info.to) {
+        collapsed = true;
+        return false;
+      }
+    });
+    if (collapsed) return true;
+  }
+  return false;
+}
+
+/** Resolve a unified `.cm-deletedChunk` DOM node to its chunk index (including EOF deletions where `ch.fromB > docLen`). */
+function resolveDeletedChunkIdx(v: EditorView, chunks: readonly Chunk[], delNode: HTMLElement): number {
+  try {
+    const pos = v.posAtDOM(delNode);
+    return matchDeletedChunkIndex(chunks, pos, v.state.doc.length);
+  } catch {
+    return -1;
+  }
+}
+
+class CommentComposerSlotWidget extends WidgetType {
+  readonly line: number;
+  private readonly mount: (dom: HTMLElement) => void;
+  private readonly unmount: (dom: HTMLElement) => void;
+
+  constructor(line: number, mount: (dom: HTMLElement) => void, unmount: (dom: HTMLElement) => void) {
+    super();
+    this.line = line;
+    this.mount = mount;
+    this.unmount = unmount;
+  }
+
+  eq(other: CommentComposerSlotWidget) {
+    return other.line === this.line;
+  }
+
+  toDOM(view: EditorView) {
+    const dom = document.createElement('div');
+    dom.className = 'cm-review-widget-slot cm-comment-composer-slot';
+    const ro = new ResizeObserver(() => {
+      try {
+        view.requestMeasure();
+      } catch {
+        /* ignore after view destroy */
+      }
+    });
+    ro.observe(dom);
+    (dom as HTMLElement & { __yiComposerRo?: ResizeObserver }).__yiComposerRo = ro;
+    this.mount(dom);
+    return dom;
+  }
+
+  destroy(dom: HTMLElement) {
+    const ro = (dom as HTMLElement & { __yiComposerRo?: ResizeObserver }).__yiComposerRo;
+    ro?.disconnect();
+    this.unmount(dom);
+  }
+
+  ignoreEvent() {
+    return true;
+  }
+}
+
+interface ComposerWidgetEffectSpec {
+  line: number;
+  mount: (dom: HTMLElement) => void;
+  unmount: (dom: HTMLElement) => void;
+}
+
+const setInlineComposerEffect = StateEffect.define<ComposerWidgetEffectSpec | null>();
+
+const inlineComposerField = StateField.define<DecorationSet>({
+  create: () => Decoration.none,
+  update(value, tr) {
+    for (const e of tr.effects) {
+      if (e.is(setInlineComposerEffect)) {
+        const spec = e.value;
+        if (!spec || tr.state.doc.lines < 1) return Decoration.none;
+        const ln = Math.max(1, Math.min(tr.state.doc.lines, Math.floor(spec.line)));
+        const pos = tr.state.doc.line(ln).to;
+        return Decoration.set(
+          [
+            Decoration.widget({
+              widget: new CommentComposerSlotWidget(ln, spec.mount, spec.unmount),
+              block: true,
+              side: 1,
+            }).range(pos),
+          ],
+          true,
+        );
+      }
+    }
+    return tr.docChanged ? value.map(tr.changes) : value;
+  },
+  provide: (f) => EditorView.decorations.from(f),
+});
+
+const gutterRangeLineDeco = Decoration.line({ class: 'cm-gutter-range-line' });
+const setGutterRangeEffect = StateEffect.define<{ fromLine: number; toLine: number } | null>();
+
+const gutterRangeField = StateField.define<DecorationSet>({
+  create: () => Decoration.none,
+  update(value, tr) {
+    for (const e of tr.effects) {
+      if (e.is(setGutterRangeEffect)) {
+        const range = e.value;
+        if (!range || tr.state.doc.lines < 1) return Decoration.none;
+        const { fromLine, toLine } = normalizeLineRange(range.fromLine, range.toLine, tr.state.doc.lines);
+        const decos = [];
+        for (let ln = fromLine; ln <= toLine; ln++) {
+          decos.push(gutterRangeLineDeco.range(tr.state.doc.line(ln).from));
+        }
+        return Decoration.set(decos, true);
+      }
+    }
+    return tr.docChanged ? value.map(tr.changes) : value;
+  },
+  provide: (f) => EditorView.decorations.from(f),
+});
+
+class EmptyCommentGutterSpacer extends GutterMarker {
+  toDOM() {
+    const span = document.createElement('span');
+    span.className = 'cm-comment-gutter-spacer';
+    return span;
+  }
+}
+
+const commentGutterSpacer = new EmptyCommentGutterSpacer();
+const commentPlusGutter = gutter({
+  class: 'cm-comment-gutter',
+  initialSpacer: () => commentGutterSpacer,
 });
 
 class SignMarker extends GutterMarker {
@@ -466,29 +619,28 @@ function extractChunkSnippet(docA: Text, docB: Text, chunks: readonly Chunk[], i
   };
 }
 
-/** Build a snippet for the user's line selection inside a diff editor */
-function extractSelectionSnippet(
-  view: EditorView,
+/** Build a diff/code snippet for a 1-based line range `[fromLine..toLine]` on `side` */
+function extractLineRangeSnippet(
   docA: Text,
   docB: Text,
   chunks: readonly Chunk[],
   side: 'a' | 'b' | 'del-file',
+  rawFrom: number,
+  rawTo: number,
 ): DiffSnippet | null {
-  const st = view.state;
-  const main = st.selection.main;
-  if (main.empty) return null;
-  const fromLine = st.doc.lineAt(main.from).number;
-  const end = st.doc.lineAt(main.to);
-  const toLine = Math.max(fromLine, main.to > main.from && main.to === end.from ? end.number - 1 : end.number);
+  const targetDoc = side === 'b' ? docB : docA;
+  if (targetDoc.lines < 1) return null;
+  const { fromLine, toLine } = normalizeLineRange(rawFrom, rawTo, targetDoc.lines);
 
   if (side === 'del-file') {
     const lines: string[] = [];
-    for (let l = fromLine; l <= toLine; l++) lines.push(`-${st.doc.line(l).text}`);
+    for (let l = fromLine; l <= toLine; l++) lines.push(`-${docA.line(l).text}`);
     const count = toLine - fromLine + 1;
     return {
       kind: 'diff',
       fromLine,
       toLine,
+      side: 'del-file',
       deleted: count,
       content: [`@@ -${fromLine},${count} +0,0 @@`, ...lines].join('\n'),
     };
@@ -518,7 +670,7 @@ function extractSelectionSnippet(
     };
   }
 
-  // Selection in B (unified view or right pane of split view)
+  // Range in B (unified view or right pane of split view)
   let added = 0;
   let deleted = 0;
   const lines: string[] = [];
@@ -563,6 +715,23 @@ function extractSelectionSnippet(
     deleted: deleted || undefined,
     content: [`@@ +${fromLine},${toLine - fromLine + 1} @@`, ...lines].join('\n'),
   };
+}
+
+/** Build a snippet for the user's line selection inside a diff editor */
+function extractSelectionSnippet(
+  view: EditorView,
+  docA: Text,
+  docB: Text,
+  chunks: readonly Chunk[],
+  side: 'a' | 'b' | 'del-file',
+): DiffSnippet | null {
+  const st = view.state;
+  const main = st.selection.main;
+  if (main.empty) return null;
+  const fromLine = st.doc.lineAt(main.from).number;
+  const end = st.doc.lineAt(main.to);
+  const toLine = Math.max(fromLine, main.to > main.from && main.to === end.from ? end.number - 1 : end.number);
+  return extractLineRangeSnippet(docA, docB, chunks, side, fromLine, toLine);
 }
 
 type Live =
@@ -1015,21 +1184,68 @@ export const MergeDiff = forwardRef<
   const emptyReadOnly = readOnly && same;
   const deletedFile = readOnly && a.length > 0 && b.length === 0;
   const split = layout === 'split' && !deletedFile;
+  const hasGutterActions = !!(onAddReview || onAddContext);
   const [ratio, setRatio] = useState(0.5);
-  const [hoveredHunk, setHoveredHunk] = useState<{ index: number; top: number } | null>(null);
+  const [hoveredGutter, setHoveredGutter] = useState<{
+    side: 'a' | 'b' | 'del-file';
+    line: number;
+    top: number;
+    left: number;
+    delChunkIdx?: number;
+  } | null>(null);
   const [selChip, setSelChip] = useState<{ top: number; left: number; side: 'a' | 'b' | 'del-file' } | null>(null);
-  const [commentDraft, setCommentDraft] = useState<{ top: number; snippet: DiffSnippet; text: string } | null>(null);
+  const [commentDraft, setCommentDraft] = useState<{
+    side: 'a' | 'b' | 'del-file';
+    fromLine: number;
+    toLine: number;
+    anchorLine: number;
+    snippet: DiffSnippet;
+    text: string;
+    openSeq: number;
+  } | null>(null);
+  const [composerSlot, setComposerSlot] = useState<HTMLElement | null>(null);
+  const composerSlotRef = useRef<HTMLElement | null>(null);
+  const composerOpenSeqRef = useRef(0);
+  const focusedOpenSeqRef = useRef(0);
+  const mountComposerSlot = (dom: HTMLElement) => {
+    composerSlotRef.current = dom;
+    setComposerSlot(dom);
+  };
+  const unmountComposerSlot = (dom: HTMLElement) => {
+    if (composerSlotRef.current === dom) {
+      composerSlotRef.current = null;
+      setComposerSlot(null);
+    }
+  };
   const commentRef = useRef<HTMLTextAreaElement>(null);
   const dragging = useRef(false);
+  const gutterDragRef = useRef<{ side: 'a' | 'b' | 'del-file'; startLine: number; curLine: number } | null>(null);
+  const gutterDragCleanupRef = useRef<(() => void) | null>(null);
   const activeSelSide = useRef<'a' | 'b' | 'del-file'>('b');
-  useBack(!!commentDraft, () => setCommentDraft(null));
+  const composerVisible = !!(commentDraft && composerSlot && onAddReview);
+  useBack(composerVisible, () => setCommentDraft(null));
   useEffect(() => {
     setCommentDraft(null);
   }, [docKey]);
   useEffect(() => {
-    if (commentDraft) requestAnimationFrame(() => commentRef.current?.focus());
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [!!commentDraft]);
+    if (commentDraft && !isCommentDraftCompatible(commentDraft.side, { emptyReadOnly, deletedFile, split })) {
+      setCommentDraft(null);
+    }
+  }, [commentDraft, emptyReadOnly, deletedFile, split]);
+  const commentDraftKey = commentDraft
+    ? `${commentDraft.side}:${commentDraft.fromLine}-${commentDraft.toLine}:${commentDraft.anchorLine}`
+    : '';
+  useEffect(() => {
+    if (!composerSlot || !commentDraft) return;
+    if (focusedOpenSeqRef.current === commentDraft.openSeq) return;
+    const seq = commentDraft.openSeq;
+    const raf = requestAnimationFrame(() => {
+      focusedOpenSeqRef.current = seq;
+      composerSlot.scrollIntoView({ block: 'nearest' });
+      commentRef.current?.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [composerSlot, commentDraft?.openSeq]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const text = useRef({ a, b });
   text.current = { a, b };
@@ -1038,6 +1254,9 @@ export const MergeDiff = forwardRef<
   const langComp = useRef(new Compartment());
   const wrapComp = useRef(new Compartment());
   const phrasesComp = useRef(new Compartment());
+  const commentGutterComp = useRef(new Compartment());
+  const hasGutterActionsRef = useRef(hasGutterActions);
+  hasGutterActionsRef.current = hasGutterActions;
   const eolRef = useRef<'\r\n' | '\n'>('\n');
   const dirtyRef = useRef(false);
   const changeTimer = useRef<number | null>(null);
@@ -1128,7 +1347,7 @@ export const MergeDiff = forwardRef<
 
   const syncSelChip = () => {
     const el = box.current;
-    if (!el || dragging.current || !cb.current.onAddContext) {
+    if (!el || dragging.current || (!cb.current.onAddContext && !cb.current.onAddReview)) {
       setSelChip(null);
       return;
     }
@@ -1143,6 +1362,36 @@ export const MergeDiff = forwardRef<
     }
     const pos = measureSelectionChip(cur.view, el);
     setSelChip(pos ? { ...pos, side: cur.side } : null);
+  };
+
+  const viewForSide = (l: Live, side: 'a' | 'b' | 'del-file'): EditorView => {
+    if (l.kind === 'split') return side === 'a' ? l.a : l.b;
+    return l.view;
+  };
+
+  const snippetForLineRange = (side: 'a' | 'b' | 'del-file', fromLine: number, toLine: number): DiffSnippet | null => {
+    const l = live.current;
+    if (!l) return null;
+    if (l.kind === 'del-file') {
+      return extractLineRangeSnippet(l.view.state.doc, Text.empty, [], 'del-file', fromLine, toLine);
+    }
+    if (l.kind === 'unified') {
+      const chunks = getChunks(l.view.state)?.chunks ?? [];
+      return extractLineRangeSnippet(getOriginalDoc(l.view.state), l.view.state.doc, chunks, 'b', fromLine, toLine);
+    }
+    const chunks = getChunks(l.b.state)?.chunks ?? [];
+    return extractLineRangeSnippet(l.a.state.doc, l.b.state.doc, chunks, side, fromLine, toLine);
+  };
+
+  const setGutterHighlight = (side: 'a' | 'b' | 'del-file' | null, range: { fromLine: number; toLine: number } | null) => {
+    const l = live.current;
+    if (!l) return;
+    if (l.kind === 'split') {
+      l.a.dispatch({ effects: setGutterRangeEffect.of(side === 'a' ? range : null) });
+      l.b.dispatch({ effects: setGutterRangeEffect.of(side === 'b' ? range : null) });
+    } else {
+      l.view.dispatch({ effects: setGutterRangeEffect.of(side ? range : null) });
+    }
   };
 
   const getSelectionSnippet = (at?: { view: EditorView; side: 'a' | 'b' | 'del-file' }): { cur: { view: EditorView; side: 'a' | 'b' | 'del-file' }; snip: DiffSnippet } | null => {
@@ -1173,11 +1422,29 @@ export const MergeDiff = forwardRef<
     return true;
   };
 
-  const openCommentPopover = (top: number, snippet: DiffSnippet) => {
-    const h = box.current?.clientHeight ?? 400;
-    const clampedTop = Math.max(8, Math.min(top, Math.max(8, h - 160)));
+  const openInlineComposer = (
+    side: 'a' | 'b' | 'del-file',
+    fromLine: number,
+    toLine: number,
+    snippet: DiffSnippet,
+    anchorLine = toLine,
+    preserveText = false,
+  ) => {
+    const l = live.current;
+    const effSide: 'a' | 'b' | 'del-file' =
+      l?.kind === 'del-file' ? 'del-file' : l?.kind === 'unified' ? 'b' : side === 'a' ? 'a' : 'b';
     setSelChip(null);
-    setCommentDraft({ top: clampedTop, snippet, text: '' });
+    setHoveredGutter(null);
+    const nextOpenSeq = ++composerOpenSeqRef.current;
+    setCommentDraft((cur) => ({
+      side: effSide,
+      fromLine: Math.min(fromLine, toLine),
+      toLine: Math.max(fromLine, toLine),
+      anchorLine,
+      snippet,
+      text: preserveText ? (cur?.text ?? '') : '',
+      openSeq: nextOpenSeq,
+    }));
   };
 
   const submitComment = () => {
@@ -1185,6 +1452,12 @@ export const MergeDiff = forwardRef<
     const body = commentDraft.text.trim();
     if (!body) return;
     cb.current.onAddReview(commentDraft.snippet, body);
+    setCommentDraft(null);
+  };
+
+  const addDraftToChatOnly = () => {
+    if (!commentDraft || !cb.current.onAddContext) return;
+    cb.current.onAddContext(commentDraft.snippet);
     setCommentDraft(null);
   };
 
@@ -1226,8 +1499,9 @@ export const MergeDiff = forwardRef<
     let alive = true;
     activeChunkRef.current = -1;
     lastEmittedStatsRef.current = null;
-    setHoveredHunk(null);
+    setHoveredGutter(null);
     setSelChip(null);
+    gutterDragRef.current = null;
     committedRef.current = { docKey, onChange, readOnly };
     builtFilenameRef.current = filenameRef.current;
     const destroy = build(el);
@@ -1265,6 +1539,9 @@ export const MergeDiff = forwardRef<
       activeChunkRef.current = -1;
       lastEmittedStatsRef.current = null;
       pendingMove.current = null;
+      gutterDragCleanupRef.current?.();
+      gutterDragCleanupRef.current = null;
+      gutterDragRef.current = null;
       live.current = null;
       destroy();
     };
@@ -1321,6 +1598,66 @@ export const MergeDiff = forwardRef<
     const eff = phrasesComp.current.reconfigure(phrases());
     for (const v of allViews(live.current)) v.dispatch({ effects: eff });
   }, [lang]);
+
+  useEffect(() => {
+    const eff = commentGutterComp.current.reconfigure(hasGutterActions ? commentPlusGutter : []);
+    for (const v of allViews(live.current)) v.dispatch({ effects: eff });
+    if (!hasGutterActions) setHoveredGutter(null);
+  }, [hasGutterActions]);
+
+  useEffect(() => {
+    const l = live.current;
+    if (!l) return;
+    const clearAll = () => {
+      for (const v of allViews(l)) {
+        v.dispatch({ effects: [setInlineComposerEffect.of(null), setGutterRangeEffect.of(null)] });
+      }
+    };
+    if (!commentDraft) {
+      clearAll();
+      return;
+    }
+    if (
+      (l.kind === 'unified' && commentDraft.side === 'a') ||
+      (l.kind === 'del-file' && commentDraft.side !== 'del-file') ||
+      (l.kind !== 'del-file' && commentDraft.side === 'del-file')
+    ) {
+      clearAll();
+      setCommentDraft(null);
+      return;
+    }
+    const targetView = l.kind === 'split' ? (commentDraft.side === 'a' ? l.a : l.b) : l.view;
+    if (collapse && isLineCollapsedInView(targetView, commentDraft.anchorLine)) {
+      clearAll();
+      setCommentDraft(null);
+      return;
+    }
+    const spec: ComposerWidgetEffectSpec = {
+      line: commentDraft.anchorLine,
+      mount: mountComposerSlot,
+      unmount: unmountComposerSlot,
+    };
+    const range = { fromLine: commentDraft.fromLine, toLine: commentDraft.toLine };
+    if (l.kind === 'split') {
+      const targetSide = commentDraft.side === 'a' ? 'a' : 'b';
+      l.a.dispatch({
+        effects: [
+          setInlineComposerEffect.of(targetSide === 'a' ? spec : null),
+          setGutterRangeEffect.of(targetSide === 'a' ? range : null),
+        ],
+      });
+      l.b.dispatch({
+        effects: [
+          setInlineComposerEffect.of(targetSide === 'b' ? spec : null),
+          setGutterRangeEffect.of(targetSide === 'b' ? range : null),
+        ],
+      });
+    } else {
+      l.view.dispatch({
+        effects: [setInlineComposerEffect.of(spec), setGutterRangeEffect.of(range)],
+      });
+    }
+  }, [commentDraftKey, docKey, layout, collapse, emptyReadOnly, deletedFile]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     const l = live.current;
@@ -1419,6 +1756,7 @@ export const MergeDiff = forwardRef<
     ];
 
     const makeExt = (editableSide: boolean, selSide: 'a' | 'b' | 'del-file'): Extension[] => [
+      commentGutterComp.current.of(hasGutterActionsRef.current ? commentPlusGutter : []),
       lineNumbers(),
       ...(editableSide ? [foldGutter({ markerDOM: foldMarker }), highlightActiveLineGutter(), highlightActiveLine()] : []),
       highlightSpecialChars(),
@@ -1461,6 +1799,8 @@ export const MergeDiff = forwardRef<
       wrapComp.current.of(wrapRef.current ? EditorView.lineWrapping : []),
       langComp.current.of([]),
       inlineReviewsField,
+      inlineComposerField,
+      gutterRangeField,
       EditorView.updateListener.of((u) => {
         if (editableSide && !patchingRef.current && u.docChanged && !committedRef.current.readOnly && committedRef.current.onChange) {
           dirtyRef.current = true;
@@ -1508,6 +1848,7 @@ export const MergeDiff = forwardRef<
       }
       const onSc = () => {
         scheduleSyncSelChip();
+        setHoveredGutter(null);
         scheduleSyncRulerScroll();
       };
       const stopObserve = observeReviewViewport(v);
@@ -1531,6 +1872,8 @@ export const MergeDiff = forwardRef<
         }
         mountedSlots.current.clear();
         setSlotNodes([]);
+        composerSlotRef.current = null;
+        setComposerSlot(null);
         window.removeEventListener('pointerup', onUp);
         window.removeEventListener('pointercancel', onUp);
         v.scrollDOM.removeEventListener('scroll', onSc);
@@ -1577,7 +1920,7 @@ export const MergeDiff = forwardRef<
       rulerRo.observe(mv.a.contentDOM);
       const onSc = () => {
         scheduleSyncSelChip();
-        setHoveredHunk(null);
+        setHoveredGutter(null);
         scheduleSyncRulerScroll();
       };
       mv.a.scrollDOM.addEventListener('scroll', onSc, { passive: true });
@@ -1589,6 +1932,8 @@ export const MergeDiff = forwardRef<
         }
         mountedSlots.current.clear();
         setSlotNodes([]);
+        composerSlotRef.current = null;
+        setComposerSlot(null);
         mv.a.scrollDOM.removeEventListener('scroll', onSc);
         mv.b.scrollDOM.removeEventListener('scroll', onSc);
         rulerRo.disconnect();
@@ -1631,7 +1976,7 @@ export const MergeDiff = forwardRef<
       rulerRo.observe(v.contentDOM);
       const onSc = () => {
         scheduleSyncSelChip();
-        setHoveredHunk(null);
+        setHoveredGutter(null);
         scheduleSyncRulerScroll();
       };
       v.scrollDOM.addEventListener('scroll', onSc, { passive: true });
@@ -1642,6 +1987,8 @@ export const MergeDiff = forwardRef<
         }
         mountedSlots.current.clear();
         setSlotNodes([]);
+        composerSlotRef.current = null;
+        setComposerSlot(null);
         v.scrollDOM.removeEventListener('scroll', onSc);
         rulerRo.disconnect();
         stopObserve();
@@ -1672,98 +2019,233 @@ export const MergeDiff = forwardRef<
     };
   };
 
-  /** Locate the diff chunk under the pointer and place the hunk action bar at its top-right */
+  /** Locate the diff chunk at viewport coordinates (used for hunk right-click menu actions). */
+  const findChunkAtPoint = (l: Live, clientX: number, clientY: number, target: EventTarget | null): number => {
+    if (l.kind === 'del-file') return l.view.state.doc.length > 0 ? 0 : -1;
+    const resolveLineSpan = (v: EditorView, el: EventTarget | null): { from: number; to: number } | null => {
+      let lineEl = (el as Element | null)?.closest?.<HTMLElement>('.cm-line') ?? null;
+      if (lineEl && !v.contentDOM.contains(lineEl)) lineEl = null;
+      if (!lineEl) {
+        for (const cand of v.contentDOM.querySelectorAll<HTMLElement>('.cm-line')) {
+          const lr = cand.getBoundingClientRect();
+          if (lr.height > 0 && clientY >= lr.top - 0.5 && clientY <= lr.bottom + 0.5) {
+            lineEl = cand;
+            break;
+          }
+        }
+      }
+      if (lineEl) {
+        try {
+          const ln = v.state.doc.lineAt(v.posAtDOM(lineEl));
+          return { from: ln.from, to: ln.to };
+        } catch {
+          /* fall through */
+        }
+      }
+      const docY = Math.max(0, Math.min(v.contentHeight, clientY - v.documentTop));
+      const blk = v.lineBlockAtHeight(docY);
+      return { from: blk.from, to: blk.to };
+    };
+    if (l.kind === 'unified') {
+      const v = l.view;
+      const chunks = getChunks(v.state)?.chunks ?? [];
+      if (!chunks.length) return -1;
+      let delEl = (target as Element | null)?.closest?.<HTMLElement>('.cm-deletedChunk') ?? null;
+      if (delEl && !v.contentDOM.contains(delEl)) delEl = null;
+      if (!delEl) {
+        for (const cand of v.contentDOM.querySelectorAll<HTMLElement>('.cm-deletedChunk')) {
+          const cr = cand.getBoundingClientRect();
+          if (cr.height > 0 && clientY >= cr.top && clientY <= cr.bottom) {
+            delEl = cand;
+            break;
+          }
+        }
+      }
+      if (delEl) {
+        const idx = resolveDeletedChunkIdx(v, chunks, delEl);
+        if (idx >= 0) return idx;
+      }
+      const span = resolveLineSpan(v, target);
+      if (!span) return -1;
+      return chunks.findIndex((ch) =>
+        ch.fromB < ch.toB
+          ? span.from <= ch.endB && span.to >= ch.fromB
+          : Math.abs(span.from - ch.fromB) <= 1,
+      );
+    }
+    const chunks = getChunks(l.b.state)?.chunks ?? [];
+    if (!chunks.length) return -1;
+    const leftRect = l.a.scrollDOM.getBoundingClientRect();
+    const isLeft = clientX < leftRect.right;
+    const sv = isLeft ? l.a : l.b;
+    const span = resolveLineSpan(sv, target);
+    if (!span) return -1;
+    return chunks.findIndex((ch) =>
+      isLeft
+        ? ch.fromA < ch.toA && span.from <= ch.endA && span.to >= ch.fromA
+        : ch.fromB < ch.toB && span.from <= ch.endB && span.to >= ch.fromB,
+    );
+  };
+
+  /** Place the left-gutter "+" button strictly inside `.cm-comment-gutter` on the hovered line (zero code overlap). */
   const processPointerMove = (clientX: number, clientY: number, target: EventTarget | null) => {
-    if (!onAddContext && !onAddReview && !onCopyHunk) return;
-    if ((target as Element | null)?.closest('.wp-hunk-bar, .cm-sel-act, .cm-sel-group, .wp-comment-pop, .wp-merge-sash, .ed-find, .cm-review-widget-slot')) return;
+    if (!cb.current.onAddReview && !cb.current.onAddContext) return;
+    if (dragging.current || gutterDragRef.current) return;
+    const targetEl = target as Element | null;
+    if (targetEl?.closest('.wp-gutter-plus')) return;
+    if (targetEl?.closest('.cm-sel-act, .cm-sel-group, .wp-merge-sash, .ed-find, .cm-review-widget-slot, .cm-collapsedLines')) {
+      setHoveredGutter(null);
+      return;
+    }
     const el = box.current;
     const l = live.current;
     if (!el || !l) return;
     const boxRect = el.getBoundingClientRect();
 
+    let v: EditorView;
+    let side: 'a' | 'b' | 'del-file';
     if (l.kind === 'del-file') {
-      if (l.view.state.doc.length > 0) setHoveredHunk((cur) => (cur?.index === 0 && cur.top === 6 ? cur : { index: 0, top: 6 }));
+      v = l.view;
+      side = 'del-file';
+    } else if (l.kind === 'unified') {
+      v = l.view;
+      side = 'b';
+    } else {
+      const leftRect = l.a.scrollDOM.getBoundingClientRect();
+      if (clientX < leftRect.right) {
+        v = l.a;
+        side = 'a';
+      } else {
+        v = l.b;
+        side = 'b';
+      }
+    }
+
+    const gutterEl = v.dom.querySelector<HTMLElement>('.cm-comment-gutter');
+    if (!gutterEl) {
+      setHoveredGutter(null);
+      return;
+    }
+    const gr = gutterEl.getBoundingClientRect();
+    const sr = v.scrollDOM.getBoundingClientRect();
+    if (clientY < sr.top || clientY > sr.bottom || v.state.doc.lines < 1) {
+      setHoveredGutter(null);
       return;
     }
 
+    // Unified deleted chunks (`.cm-deletedChunk`): keep "+" anchored in the left gutter at the hovered deleted line.
     if (l.kind === 'unified') {
-      const v = l.view;
       const chunks = getChunks(v.state)?.chunks ?? [];
-      if (!chunks.length) {
-        if (hoveredHunk) setHoveredHunk(null);
-        return;
+      let delNode: HTMLElement | null = targetEl?.closest?.<HTMLElement>('.cm-deletedChunk') ?? null;
+      if (delNode && !v.contentDOM.contains(delNode)) delNode = null;
+      if (!delNode && chunks.length) {
+        for (const cand of v.contentDOM.querySelectorAll<HTMLElement>('.cm-deletedChunk')) {
+          const cr = cand.getBoundingClientRect();
+          if (cr.height > 0 && clientY >= cr.top && clientY <= cr.bottom) {
+            delNode = cand;
+            break;
+          }
+        }
       }
-      const sr = v.scrollDOM.getBoundingClientRect();
-      const delEl = (target as Element | null)?.closest?.<HTMLElement>('.cm-deletedChunk');
-      let idx = -1;
-      let directDelNode: HTMLElement | undefined;
-      if (delEl && v.contentDOM.contains(delEl)) {
-        const pos = v.posAtDOM(delEl);
-        idx = chunks.findIndex((ch) => ch.fromB === pos);
-        if (idx >= 0) directDelNode = delEl;
+      if (delNode && chunks.length) {
+        const delChunkIdx = resolveDeletedChunkIdx(v, chunks, delNode);
+        if (delChunkIdx >= 0) {
+          const directDelLine = targetEl?.closest?.<HTMLElement>('.cm-deletedLine');
+          let delLineRect: DOMRect | null = directDelLine && delNode.contains(directDelLine) ? directDelLine.getBoundingClientRect() : null;
+          if (!delLineRect) {
+            for (const lnEl of delNode.querySelectorAll<HTMLElement>('.cm-deletedLine')) {
+              const lr = lnEl.getBoundingClientRect();
+              if (lr.height > 0 && clientY >= lr.top && clientY <= lr.bottom) {
+                delLineRect = lr;
+                break;
+              }
+            }
+          }
+          delLineRect = delLineRect ?? delNode.getBoundingClientRect();
+          const plusPos = computeGutterPlusPosition({
+            gutterLeft: gr.left,
+            gutterWidth: gr.width,
+            boxLeft: boxRect.left,
+            boxTop: boxRect.top,
+            scrollTopEdge: sr.top,
+            scrollBottomEdge: sr.bottom,
+            lineTopViewport: delLineRect.top,
+            lineHeight: delLineRect.height,
+          });
+          if (!plusPos) {
+            setHoveredGutter(null);
+            return;
+          }
+          const ch = chunks[delChunkIdx];
+          const anchorLine = v.state.doc.lineAt(Math.min(ch.fromB, v.state.doc.length)).number;
+          setHoveredGutter((cur) =>
+            cur &&
+            cur.side === 'b' &&
+            cur.line === anchorLine &&
+            cur.delChunkIdx === delChunkIdx &&
+            Math.abs(cur.top - plusPos.top) < 2 &&
+            Math.abs(cur.left - plusPos.left) < 2
+              ? cur
+              : { side: 'b', line: anchorLine, top: plusPos.top, left: plusPos.left, delChunkIdx },
+          );
+          return;
+        }
       }
-      if (idx < 0) {
-        const docY = clientY - sr.top + v.scrollDOM.scrollTop;
-        const blk = v.lineBlockAtHeight(docY);
-        idx = chunks.findIndex((ch) =>
-          ch.fromB < ch.toB ? blk.from <= ch.endB && blk.to >= ch.fromB : Math.abs(blk.from - ch.fromB) <= 1 && Math.abs(clientY - (blk.top - v.scrollDOM.scrollTop + sr.top)) < 24,
-        );
-      }
-      if (idx < 0) {
-        if (hoveredHunk) setHoveredHunk(null);
-        return;
-      }
-      const ch = chunks[idx];
-      const delNode =
-        directDelNode ??
-        [...v.contentDOM.querySelectorAll<HTMLElement>('.cm-deletedChunk')].find(
-          (d) => v.posAtDOM(d) === ch.fromB && d.getClientRects().length > 0,
-        );
-      const delRect = delNode?.getBoundingClientRect();
-      const docLen = v.state.doc.length;
-      const bTop = v.lineBlockAt(Math.min(ch.fromB, docLen)).top - v.scrollDOM.scrollTop + (sr.top - boxRect.top);
-      const bBot = v.lineBlockAt(Math.min(ch.endB, docLen)).bottom - v.scrollDOM.scrollTop + (sr.top - boxRect.top);
-      const rawTop = delRect ? delRect.top - boxRect.top : bTop;
-      const rawBot = ch.fromB < ch.toB ? bBot : delRect ? delRect.bottom - boxRect.top : bTop + 22;
-      const top = Math.round(Math.max(6, Math.min(rawTop + 2, Math.max(6, rawBot - 28))));
-      setHoveredHunk((cur) => (cur?.index === idx && Math.abs(cur.top - top) < 2 ? cur : { index: idx, top }));
-      return;
     }
 
-    // Split layout
-    const chunks = getChunks(l.b.state)?.chunks ?? [];
-    if (!chunks.length) {
-      if (hoveredHunk) setHoveredHunk(null);
+    // Resolve hovered code line directly from rendered `.cm-line` DOM rects (immune to block-widget height lag and padding).
+    let hitLineEl: HTMLElement | null = targetEl?.closest?.<HTMLElement>('.cm-line') ?? null;
+    if (hitLineEl && !v.contentDOM.contains(hitLineEl)) hitLineEl = null;
+    let hitRect: DOMRect | null = hitLineEl ? hitLineEl.getBoundingClientRect() : null;
+    if (!hitLineEl) {
+      for (const lnEl of v.contentDOM.querySelectorAll<HTMLElement>('.cm-line')) {
+        const lr = lnEl.getBoundingClientRect();
+        if (lr.height > 0 && clientY >= lr.top - 0.5 && clientY <= lr.bottom + 0.5) {
+          hitLineEl = lnEl;
+          hitRect = lr;
+          break;
+        }
+      }
+    }
+    if (!hitLineEl || !hitRect) {
+      setHoveredGutter(null);
       return;
     }
-    const leftRect = l.a.scrollDOM.getBoundingClientRect();
-    const isLeft = clientX < leftRect.right;
-    const sv = isLeft ? l.a : l.b;
-    const sr = sv.scrollDOM.getBoundingClientRect();
-    const docY = clientY - sr.top + sv.scrollDOM.scrollTop;
-    const blk = sv.lineBlockAtHeight(docY);
-    const idx = chunks.findIndex((ch) =>
-      isLeft
-        ? ch.fromA < ch.toA && blk.from <= ch.endA && blk.to >= ch.fromA
-        : ch.fromB < ch.toB && blk.from <= ch.endB && blk.to >= ch.fromB,
+    let line: number;
+    try {
+      line = v.state.doc.lineAt(v.posAtDOM(hitLineEl)).number;
+    } catch {
+      setHoveredGutter(null);
+      return;
+    }
+    const pos = computeGutterPlusPosition({
+      gutterLeft: gr.left,
+      gutterWidth: gr.width,
+      boxLeft: boxRect.left,
+      boxTop: boxRect.top,
+      scrollTopEdge: sr.top,
+      scrollBottomEdge: sr.bottom,
+      lineTopViewport: hitRect.top,
+      lineHeight: hitRect.height,
+    });
+    if (!pos) {
+      setHoveredGutter(null);
+      return;
+    }
+    setHoveredGutter((cur) =>
+      cur &&
+      cur.side === side &&
+      cur.line === line &&
+      cur.delChunkIdx === undefined &&
+      Math.abs(cur.top - pos.top) < 2 &&
+      Math.abs(cur.left - pos.left) < 2
+        ? cur
+        : { side, line, top: pos.top, left: pos.left },
     );
-    if (idx < 0) {
-      if (hoveredHunk) setHoveredHunk(null);
-      return;
-    }
-    const ch = chunks[idx];
-    const bSr = l.b.scrollDOM.getBoundingClientRect();
-    const docLenB = l.b.state.doc.length;
-    const rawTop =
-      ch.fromB < ch.toB || docLenB > 0
-        ? l.b.lineBlockAt(Math.min(ch.fromB, docLenB)).top - l.b.scrollDOM.scrollTop + (bSr.top - boxRect.top)
-        : l.a.lineBlockAt(Math.min(ch.fromA, l.a.state.doc.length)).top - l.a.scrollDOM.scrollTop + (leftRect.top - boxRect.top);
-    const top = Math.round(Math.max(6, rawTop + 2));
-    setHoveredHunk((cur) => (cur?.index === idx && Math.abs(cur.top - top) < 2 ? cur : { index: idx, top }));
   };
 
   const onPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!onAddContext && !onAddReview && !onCopyHunk) return;
+    if (!cb.current.onAddReview && !cb.current.onAddContext) return;
     pendingMove.current = { clientX: e.clientX, clientY: e.clientY, target: e.target };
     if (moveRaf.current) return;
     moveRaf.current = requestAnimationFrame(() => {
@@ -1772,6 +2254,152 @@ export const MergeDiff = forwardRef<
       pendingMove.current = null;
       if (m) processPointerMove(m.clientX, m.clientY, m.target);
     });
+  };
+
+  const triggerGutterRangeAction = (
+    side: 'a' | 'b' | 'del-file',
+    fromLine: number,
+    toLine: number,
+    preserveText = false,
+  ) => {
+    const snip = snippetForLineRange(side, fromLine, toLine);
+    if (!snip) {
+      setGutterHighlight(null, null);
+      return;
+    }
+    if (cb.current.onAddReview) {
+      openInlineComposer(side, snip.fromLine, snip.toLine, snip, snip.toLine, preserveText);
+    } else if (cb.current.onAddContext) {
+      cb.current.onAddContext(snip);
+      setGutterHighlight(null, null);
+    }
+  };
+
+  const triggerDeletedChunkGutterAction = (delChunkIdx: number, anchorLine: number) => {
+    const snip = currentHunkSnippet(delChunkIdx);
+    if (!snip) return;
+    if (cb.current.onAddReview) {
+      openInlineComposer('b', snip.fromLine, snip.toLine, snip, snip.toLine || anchorLine);
+    } else if (cb.current.onAddContext) {
+      cb.current.onAddContext(snip);
+    }
+  };
+
+  const onGutterPlusPointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (e.button !== 0 || !hoveredGutter) return;
+    const l = live.current;
+    if (!l) return;
+    e.preventDefault();
+    e.stopPropagation();
+
+    const target = hoveredGutter;
+    if (target.delChunkIdx != null) {
+      triggerDeletedChunkGutterAction(target.delChunkIdx, target.line);
+      return;
+    }
+
+    const v = viewForSide(l, target.side);
+    if (e.shiftKey && commentDraft && commentDraft.side === target.side && cb.current.onAddReview) {
+      const next = extendRangeWithShift(
+        { fromLine: commentDraft.fromLine, toLine: commentDraft.toLine },
+        target.line,
+        v.state.doc.lines,
+      );
+      triggerGutterRangeAction(target.side, next.fromLine, next.toLine, true);
+      return;
+    }
+
+    gutterDragCleanupRef.current?.();
+    const btn = e.currentTarget;
+    try {
+      btn.setPointerCapture(e.pointerId);
+    } catch {
+      /* synthetic pointer events may not carry a capturable pointerId */
+    }
+    gutterDragRef.current = { side: target.side, startLine: target.line, curLine: target.line };
+    setSelChip(null);
+    setGutterHighlight(target.side, { fromLine: target.line, toLine: target.line });
+
+    const resolveLineAtY = (clientY: number) => {
+      let bestEl: HTMLElement | null = null;
+      let bestDist = Infinity;
+      for (const lnEl of v.contentDOM.querySelectorAll<HTMLElement>('.cm-line')) {
+        const lr = lnEl.getBoundingClientRect();
+        if (lr.height <= 0) continue;
+        if (clientY >= lr.top && clientY <= lr.bottom) {
+          bestEl = lnEl;
+          bestDist = 0;
+          break;
+        }
+        const dist = clientY < lr.top ? lr.top - clientY : clientY - lr.bottom;
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestEl = lnEl;
+        }
+      }
+      if (bestEl) {
+        try {
+          return v.state.doc.lineAt(v.posAtDOM(bestEl)).number;
+        } catch {
+          /* fall through to height-map lookup */
+        }
+      }
+      const clampedY = Math.max(0, Math.min(v.contentHeight, clientY - v.documentTop));
+      const blk = v.lineBlockAtHeight(clampedY);
+      return v.state.doc.lineAt(blk.from).number;
+    };
+
+    const onMove = (ev: PointerEvent) => {
+      const g = gutterDragRef.current;
+      if (!g) return;
+      const ln = resolveLineAtY(ev.clientY);
+      if (ln !== g.curLine) {
+        g.curLine = ln;
+        setGutterHighlight(g.side, { fromLine: Math.min(g.startLine, ln), toLine: Math.max(g.startLine, ln) });
+      }
+    };
+    const cleanup = () => {
+      if (gutterDragCleanupRef.current === cleanup) gutterDragCleanupRef.current = null;
+      btn.removeEventListener('pointermove', onMove);
+      btn.removeEventListener('pointerup', onUp);
+      btn.removeEventListener('pointercancel', onCancel);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+      window.removeEventListener('blur', onCancel);
+      try {
+        if (btn.hasPointerCapture(e.pointerId)) btn.releasePointerCapture(e.pointerId);
+      } catch {
+        /* ignore */
+      }
+    };
+    const onUp = (ev: PointerEvent) => {
+      const g = gutterDragRef.current;
+      gutterDragRef.current = null;
+      cleanup();
+      if (!g) return;
+      const endLine = resolveLineAtY(ev.clientY);
+      const lo = Math.min(g.startLine, endLine);
+      const hi = Math.max(g.startLine, endLine);
+      triggerGutterRangeAction(g.side, lo, hi);
+    };
+    const onCancel = () => {
+      gutterDragRef.current = null;
+      cleanup();
+      if (commentDraft) {
+        setGutterHighlight(commentDraft.side, { fromLine: commentDraft.fromLine, toLine: commentDraft.toLine });
+      } else {
+        setGutterHighlight(null, null);
+      }
+    };
+    gutterDragCleanupRef.current = cleanup;
+    btn.addEventListener('pointermove', onMove);
+    btn.addEventListener('pointerup', onUp);
+    btn.addEventListener('pointercancel', onCancel);
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
+    window.addEventListener('blur', onCancel);
   };
 
   const drag = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -1797,7 +2425,7 @@ export const MergeDiff = forwardRef<
   const onContextMenu = (e: React.MouseEvent) => {
     const l = live.current;
     if (!l || !menu) return;
-    if ((e.target as Element | null)?.closest('.cm-panels')) return;
+    if ((e.target as Element | null)?.closest('.cm-panels, .cm-review-widget-slot, .wp-gutter-plus')) return;
     const v =
       l.kind === 'split'
         ? e.clientX < l.a.scrollDOM.getBoundingClientRect().right
@@ -1806,7 +2434,10 @@ export const MergeDiff = forwardRef<
         : l.view;
     const side: 'a' | 'b' | 'del-file' = l.kind === 'del-file' ? 'del-file' : l.kind === 'split' && v === l.a ? 'a' : 'b';
     const sideFilename = side === 'a' || side === 'del-file' ? sideAFilenameRef.current : sideBFilenameRef.current;
-    // "Add selection to chat" sends the same diff snippet as the floating button, deleted lines included
+    const hunkIdx = findChunkAtPoint(l, e.clientX, e.clientY, e.target);
+    const hunkSnip = hunkIdx >= 0 ? currentHunkSnippet(hunkIdx) : null;
+    // "Add selection to chat" sends the same diff snippet as the floating button, deleted lines included;
+    // hunk actions live here so the diff code area never shows a hover overlay over text.
     openEditorContextMenu(
       e,
       v,
@@ -1815,6 +2446,22 @@ export const MergeDiff = forwardRef<
           ...ctx,
           oldSide: side === 'a' || side === 'del-file',
           addSelection: cb.current.onAddContext && ctx.selection ? () => void triggerSelectionAdd({ view: v, side }) : undefined,
+          commentSelection:
+            cb.current.onAddReview && ctx.selection
+              ? () => {
+                  const got = getSelectionSnippet({ view: v, side });
+                  if (got) openInlineComposer(got.cur.side, got.snip.fromLine, got.snip.toLine, got.snip, got.snip.toLine);
+                }
+              : undefined,
+          commentHunk:
+            cb.current.onAddReview && hunkSnip
+              ? () => {
+                  const targetSide: 'a' | 'b' | 'del-file' = l.kind === 'del-file' ? 'del-file' : 'b';
+                  openInlineComposer(targetSide, hunkSnip.fromLine, hunkSnip.toLine, hunkSnip, hunkSnip.toLine);
+                }
+              : undefined,
+          addHunkToChat: cb.current.onAddContext && hunkSnip ? () => cb.current.onAddContext?.(hunkSnip) : undefined,
+          copyHunk: cb.current.onCopyHunk && hunkSnip ? () => cb.current.onCopyHunk?.(hunkSnip.content) : undefined,
         }),
       cb.current.onNav ? { filename: sideFilename, side, onNav: (t) => cb.current.onNav?.(t) } : undefined,
     );
@@ -1824,7 +2471,7 @@ export const MergeDiff = forwardRef<
   const mod = typeof navigator !== 'undefined' && navigator.platform.includes('Mac') ? '⌘L' : 'Ctrl+L';
 
   return (
-    <div className={`wp-merge wp-merge-${split ? 'split' : 'unified'} ${deletedFile ? 'wp-merge-all-del' : ''} ${showRuler ? 'has-ruler' : ''}`}>
+    <div className={`wp-merge wp-merge-${split ? 'split' : 'unified'} ${deletedFile ? 'wp-merge-all-del' : ''} ${showRuler ? 'has-ruler' : ''} ${hasGutterActions ? 'has-comment-gutter' : ''}`}>
       {showRuler && (
         <DiffOverviewRuler
           ref={rulerRef}
@@ -1851,12 +2498,13 @@ export const MergeDiff = forwardRef<
             moveRaf.current = 0;
           }
           pendingMove.current = null;
-          setHoveredHunk(null);
+          if (!gutterDragRef.current) setHoveredGutter(null);
         }}
         onPointerDown={(e) => {
-          if (e.button === 0 && !isNavMod(e.nativeEvent) && !(e.target as Element | null)?.closest('.cm-sel-act, .cm-sel-group, .wp-comment-pop, .wp-hunk-bar, .wp-merge-sash, .ed-find, .cm-review-widget-slot')) {
+          if (e.button === 0 && !isNavMod(e.nativeEvent) && !(e.target as Element | null)?.closest('.cm-sel-act, .cm-sel-group, .wp-gutter-plus, .wp-merge-sash, .ed-find, .cm-review-widget-slot')) {
             dragging.current = true;
             setSelChip(null);
+            setHoveredGutter(null);
           }
         }}
         onContextMenu={onContextMenu}
@@ -1864,54 +2512,88 @@ export const MergeDiff = forwardRef<
         <div className="wp-merge-host" ref={host} />
         {renderInlineReview &&
           slotNodes.map(([id, slotEl]) => createPortal(renderInlineReview(id), slotEl, `rev-slot-${id}`))}
+        {commentDraft &&
+          composerSlot &&
+          onAddReview &&
+          createPortal(
+            <div className="wp-inline-composer" onKeyDown={(e) => e.stopPropagation()} onMouseDown={(e) => e.stopPropagation()}>
+              <div className="wp-comment-head">
+                <span className="wp-comment-loc mono">
+                  <Icon name="comment" size={12} />
+                  {formatCommentLoc(
+                    resolveCommentFilename(commentDraft.side, filename, sideAFilename, sideBFilename),
+                    commentDraft.fromLine,
+                    commentDraft.toLine,
+                  )}
+                </span>
+                <button type="button" className="icon-btn" title={tx('close')} onClick={() => setCommentDraft(null)}>
+                  <Icon name="x" size={12} />
+                </button>
+              </div>
+              <textarea
+                ref={commentRef}
+                className="wp-comment-input"
+                rows={3}
+                value={commentDraft.text}
+                placeholder={tx('reviewCommentPlaceholder')}
+                onChange={(e) => setCommentDraft((c) => c && { ...c, text: e.target.value })}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape' && !isImeComposing(e)) {
+                    e.preventDefault();
+                    setCommentDraft(null);
+                  } else if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !isImeComposing(e)) {
+                    e.preventDefault();
+                    submitComment();
+                  }
+                }}
+              />
+              <div className="wp-comment-foot">
+                <div className="row wp-comment-foot-left">
+                  {onAddContext && (
+                    <button type="button" className="btn small ghost" onClick={addDraftToChatOnly}>
+                      <Icon name="chat" size={12} />
+                      <span>{tx('addToChatOnly')}</span>
+                    </button>
+                  )}
+                  <span className="muted small wp-comment-hint">{tx('reviewCommentHint')}</span>
+                </div>
+                <div className="row wp-comment-foot-right">
+                  <button type="button" className="btn small" onClick={() => setCommentDraft(null)}>
+                    {tx('cancel')}
+                  </button>
+                  <button type="button" className="btn small primary" disabled={!commentDraft.text.trim()} onClick={submitComment}>
+                    {tx('addReviewCommentBtn')}
+                  </button>
+                </div>
+              </div>
+            </div>,
+            composerSlot,
+            'inline-comment-composer',
+          )}
         {split && <div className="wp-merge-sash" title={t('dragToResizeDoubleClick')} onPointerDown={drag} onDoubleClick={() => setRatio(0.5)} />}
-        {hoveredHunk && !selChip && !commentDraft && (onAddContext || onAddReview || onCopyHunk) && (
-          <div className="wp-hunk-bar" style={{ top: hoveredHunk.top }} onMouseDown={(e) => e.preventDefault()}>
-            {onAddReview && (
-              <button
-                type="button"
-                className="wp-hunk-btn review"
-                title={tx('addReviewComment')}
-                onClick={() => {
-                  const snip = currentHunkSnippet(hoveredHunk.index);
-                  if (snip) openCommentPopover(hoveredHunk.top + 30, snip);
-                }}
-              >
-                <Icon name="comment" size={12} />
-                <span>{tx('comment')}</span>
-              </button>
-            )}
-            {onAddContext && (
-              <button
-                type="button"
-                className="wp-hunk-btn primary"
-                title={tx('addDiffHunkToChat')}
-                onClick={() => {
-                  const snip = currentHunkSnippet(hoveredHunk.index);
-                  if (snip) onAddContext(snip);
-                }}
-              >
-                <Icon name="chat" size={12} />
-                <span>{tx('addToChat')}</span>
-              </button>
-            )}
-            {onCopyHunk && (
-              <button
-                type="button"
-                className="wp-hunk-btn"
-                title={tx('copyDiffHunk')}
-                onClick={() => {
-                  const snip = currentHunkSnippet(hoveredHunk.index);
-                  if (snip) onCopyHunk(snip.content);
-                }}
-              >
-                <Icon name="copy" size={12} />
-                <span>{tx('copy')}</span>
-              </button>
-            )}
-          </div>
+        {hoveredGutter && hasGutterActions && (
+          <button
+            type="button"
+            className="wp-gutter-plus"
+            data-side={hoveredGutter.side}
+            data-line={hoveredGutter.line}
+            style={{ top: hoveredGutter.top, left: hoveredGutter.left }}
+            title={onAddReview ? tx('gutterAddCommentHint') : tx('gutterAddToChatHint')}
+            aria-label={onAddReview ? tx('addReviewComment') : tx('addToChat')}
+            onPointerDown={onGutterPlusPointerDown}
+            onClick={(e) => {
+              if (e.detail !== 0 || !hoveredGutter) return;
+              if (hoveredGutter.delChunkIdx != null) {
+                triggerDeletedChunkGutterAction(hoveredGutter.delChunkIdx, hoveredGutter.line);
+              } else {
+                triggerGutterRangeAction(hoveredGutter.side, hoveredGutter.line, hoveredGutter.line);
+              }
+            }}
+          >
+            <Icon name="plus" size={11} />
+          </button>
         )}
-        {selChip && !commentDraft && (onAddContext || onAddReview) && (
+        {selChip && !composerVisible && (onAddContext || onAddReview) && (
           <div className="cm-sel-group" style={{ top: selChip.top, left: selChip.left }} onMouseDown={(e) => e.preventDefault()}>
             {onAddReview && (
               <button
@@ -1919,7 +2601,7 @@ export const MergeDiff = forwardRef<
                 className="cm-sel-act review"
                 onClick={() => {
                   const got = getSelectionSnippet();
-                  if (got) openCommentPopover(selChip.top + 30, got.snip);
+                  if (got) openInlineComposer(got.cur.side, got.snip.fromLine, got.snip.toLine, got.snip, got.snip.toLine);
                 }}
               >
                 <Icon name="comment" size={12} />
@@ -1933,47 +2615,6 @@ export const MergeDiff = forwardRef<
                 <kbd>{mod}</kbd>
               </button>
             )}
-          </div>
-        )}
-        {commentDraft && onAddReview && (
-          <div className="wp-comment-pop" style={{ top: commentDraft.top }} onKeyDown={(e) => e.stopPropagation()}>
-            <div className="wp-comment-head">
-              <span className="wp-comment-loc mono">
-                <Icon name="comment" size={12} />
-                {`${filename}:${commentDraft.snippet.fromLine === commentDraft.snippet.toLine ? commentDraft.snippet.fromLine : `${commentDraft.snippet.fromLine}-${commentDraft.snippet.toLine}`}`}
-              </span>
-              <button type="button" className="icon-btn" title={tx('close')} onClick={() => setCommentDraft(null)}>
-                <Icon name="x" size={12} />
-              </button>
-            </div>
-            <textarea
-              ref={commentRef}
-              className="wp-comment-input"
-              rows={3}
-              value={commentDraft.text}
-              placeholder={tx('reviewCommentPlaceholder')}
-              onChange={(e) => setCommentDraft((c) => c && { ...c, text: e.target.value })}
-              onKeyDown={(e) => {
-                if (e.key === 'Escape' && !isImeComposing(e)) {
-                  e.preventDefault();
-                  setCommentDraft(null);
-                } else if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !isImeComposing(e)) {
-                  e.preventDefault();
-                  submitComment();
-                }
-              }}
-            />
-            <div className="wp-comment-foot">
-              <span className="muted small">{tx('reviewCommentHint')}</span>
-              <div className="row">
-                <button type="button" className="btn small" onClick={() => setCommentDraft(null)}>
-                  {tx('cancel')}
-                </button>
-                <button type="button" className="btn small primary" disabled={!commentDraft.text.trim()} onClick={submitComment}>
-                  {tx('addReviewCommentBtn')}
-                </button>
-              </div>
-            </div>
           </div>
         )}
       </div>

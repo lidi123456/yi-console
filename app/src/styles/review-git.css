@@ -107,16 +107,18 @@
 .cm-sel-act.review {
   color: var(--link);
 }
-.wp-comment-pop {
-  position: absolute;
-  right: 16px;
-  z-index: 9;
-  width: min(360px, calc(100% - 32px));
+.cm-comment-composer-slot {
+  padding: 6px 12px 10px 10px;
+}
+.wp-inline-composer {
+  width: 100%;
+  max-width: 600px;
+  box-sizing: border-box;
   padding: 9px 10px;
   border-radius: 9px;
   background: var(--panel);
-  border: 1px solid var(--border-2);
-  box-shadow: var(--shadow);
+  border: 1px solid color-mix(in srgb, var(--link) 38%, var(--border-2));
+  box-shadow: var(--card-shadow);
   display: flex;
   flex-direction: column;
   gap: 7px;
@@ -160,7 +162,19 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+}
+.wp-comment-foot-left {
   gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.wp-comment-foot-right {
+  margin-left: auto;
+}
+.wp-comment-hint {
+  white-space: nowrap;
 }
 
 /* Git context bar (Branch / Worktree switcher) & new-worktree banner in FilePanel sidebar */

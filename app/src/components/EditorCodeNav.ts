@@ -214,7 +214,7 @@ export function editorCodeNavExtension(opts: {
 
       onMove = (e: MouseEvent) => {
         this.lastPtr = { x: e.clientX, y: e.clientY };
-        if ((e.target as Element | null)?.closest?.('.cm-panels, .cm-review-widget-slot, .cm-sel-act, .cm-sel-group, .ed-find')) {
+        if ((e.target as Element | null)?.closest?.('.cm-panels, .cm-review-widget-slot, .cm-sel-act, .cm-sel-group, .ed-find, .wp-gutter-plus')) {
           this.clearHover();
           return;
         }
@@ -229,7 +229,7 @@ export function editorCodeNavExtension(opts: {
       onMouseDown = (e: MouseEvent) => {
         if (e.button !== 0 || !isNavMod(e)) return;
         const targetEl = e.target as Element | null;
-        if (targetEl?.closest?.('.cm-panels, .cm-review-widget-slot, .cm-sel-act, .cm-sel-group, .ed-find')) return;
+        if (targetEl?.closest?.('.cm-panels, .cm-review-widget-slot, .cm-sel-act, .cm-sel-group, .ed-find, .wp-gutter-plus')) return;
 
         const delEl = targetEl?.closest?.<HTMLElement>('.cm-deletedChunk');
         if (delEl && this.view.contentDOM.contains(delEl)) {
