@@ -10,13 +10,15 @@ import { getKatexSync, hydrateMath, loadKatex } from '../math';
 import {
   cancelFitTables,
   enhanceTables,
-  fitTables,
   handleBlockActionClick,
   makeCopyBtn,
+  observeTableResize,
   preserveTableScrollLeft,
   scheduleFitTables,
+  scheduleResizeFitTables,
   setCopyBtnState,
 } from '../tableEnhance';
+import { createStreamingMarkdownRenderer, type StreamingMarkdownSession } from '../streamingMarkdown';
 import { renderDiagramMarkdown, type DiagramMarkdownResult } from '../util';
 import { ChatMediaCard } from './ChatMediaCard';
 import { ChatHtmlFileCard, ChatSandboxCodeCard } from './ChatSandboxCard';
@@ -144,10 +146,18 @@ export const ChatMarkdown = memo(function ChatMarkdown({
   const [, lang] = useLang();
   const resolvedEmbedMode = embedMode ?? (ctx ? 'full' : 'manual');
   const embedsEnabled = resolvedEmbedMode !== 'off';
-  const model = useMemo(
-    () => renderDiagramMarkdown(text, { cache: !streaming, embeds: embedsEnabled, streaming }),
-    [text, streaming, embedsEnabled],
-  );
+  const streamSessionRef = useRef<StreamingMarkdownSession | null>(null);
+  const model = useMemo(() => {
+    if (!streaming) {
+      streamSessionRef.current?.reset();
+      streamSessionRef.current = null;
+      return renderDiagramMarkdown(text, { cache: true, embeds: embedsEnabled, streaming: false });
+    }
+    if (!streamSessionRef.current) {
+      streamSessionRef.current = createStreamingMarkdownRenderer(renderDiagramMarkdown);
+    }
+    return streamSessionRef.current.render(text, { embeds: embedsEnabled });
+  }, [text, streaming, embedsEnabled]);
   const ref = useRef<HTMLDivElement>(null);
   // Stable portal mount targets keyed by `${kind}:${slotIndex}` so mixed embeds & code-preview toggles never shift state
   const targetMapRef = useRef<Map<string, HTMLElement>>(new Map());
@@ -222,6 +232,8 @@ export const ChatMarkdown = memo(function ChatMarkdown({
   useLayoutEffect(() => {
     const root = ref.current;
     return () => {
+      streamSessionRef.current?.reset();
+      streamSessionRef.current = null;
       if (root) cancelFitTables(root);
       for (const timer of timers.current.values()) clearTimeout(timer);
       timers.current.clear();
@@ -232,8 +244,7 @@ export const ChatMarkdown = memo(function ChatMarkdown({
     const root = ref.current;
     if (!root) return;
     let prevW = root.clientWidth;
-    let timer = 0;
-    const ro = new ResizeObserver(() => {
+    const unobserve = observeTableResize(root, () => {
       const nextW = root.clientWidth;
       if (!nextW || nextW === prevW) return;
       if (!root.querySelector('.md-table-wrap')) {
@@ -241,14 +252,12 @@ export const ChatMarkdown = memo(function ChatMarkdown({
         return;
       }
       prevW = nextW;
-      clearTimeout(timer);
-      // Coalesce panel drag frames so table colgroup widths only recompute once resizing settles
-      timer = window.setTimeout(() => fitTables(root), document.body.classList.contains('resizing') ? 90 : 32);
+      // Coalesce panel drag frames across all resized bubbles into a single batched table layout pass
+      scheduleResizeFitTables(root);
     });
-    ro.observe(root);
     return () => {
-      clearTimeout(timer);
-      ro.disconnect();
+      unobserve();
+      cancelFitTables(root);
     };
   }, []);
 
@@ -308,6 +317,12 @@ export const ChatMarkdown = memo(function ChatMarkdown({
         withCopy: true,
         startBlockIdx: existingMathBlocks,
       });
+      if (mathHydrated && model.marker) {
+        // Mark hydrated math nodes so a stable streaming session marker never re-hydrates preserved prefix blocks
+        for (const el of Array.from(root.querySelectorAll<HTMLElement>(`[data-math="${model.marker}"]`))) {
+          el.setAttribute('data-math', 'done');
+        }
+      }
       needsKatexRef.current = !mathHydrated || (model.maths.length > 0 && !getKatexSync());
       hydrateCopyBlocks(root, copiedUntil.current);
     }

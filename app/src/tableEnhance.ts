@@ -1,7 +1,10 @@
 import { writeClipboard, writeRichClipboard } from './clipboard';
 import { buildNoteUrl } from './chatNoteParse';
 import { getT } from './i18n';
+import { observeTableResize } from './resizeObserverPool';
 import { toast } from './store';
+
+export { observeTableResize };
 
 const t = getT('chatView');
 const COPIED_MS = 1500;
@@ -675,9 +678,36 @@ export function scheduleFitTables(root: HTMLElement, opts?: { onlyUnfitted?: boo
   });
 }
 
-/** Remove an unmounting root from the pending pre-paint fit batch */
+const pendingResizeFitRoots = new Set<HTMLElement>();
+let resizeFitTimer: ReturnType<typeof setTimeout> | null = null;
+
+function flushResizeFitTables() {
+  resizeFitTimer = null;
+  if (pendingResizeFitRoots.size === 0) return;
+  const batch: { root: HTMLElement; onlyUnfitted: boolean }[] = [];
+  for (const root of pendingResizeFitRoots) {
+    if (root.isConnected) batch.push({ root, onlyUnfitted: false });
+  }
+  pendingResizeFitRoots.clear();
+  if (batch.length > 0) fitTablesBatch(batch);
+}
+
+/** Coalesce panel drag / viewport resize refits across all resized roots into a single batched layout pass */
+export function scheduleResizeFitTables(root: HTMLElement) {
+  pendingResizeFitRoots.add(root);
+  if (resizeFitTimer !== null) clearTimeout(resizeFitTimer);
+  const delay = typeof document !== 'undefined' && document.body?.classList.contains('resizing') ? 90 : 32;
+  resizeFitTimer = setTimeout(flushResizeFitTables, delay);
+}
+
+/** Remove an unmounting root from pending pre-paint and resize fit batches */
 export function cancelFitTables(root: HTMLElement) {
   pendingFitRoots.delete(root);
+  pendingResizeFitRoots.delete(root);
+  if (pendingResizeFitRoots.size === 0 && resizeFitTimer !== null) {
+    clearTimeout(resizeFitTimer);
+    resizeFitTimer = null;
+  }
 }
 
 function drainPendingTableFits(scope?: HTMLElement): Set<HTMLElement> {
@@ -705,5 +735,10 @@ export function flushPendingTableFits(scope?: HTMLElement): boolean {
 /** Recompute adaptive widths and scroll hints for every enhanced table in `root` */
 export function fitTables(root: HTMLElement) {
   pendingFitRoots.delete(root);
+  pendingResizeFitRoots.delete(root);
+  if (pendingResizeFitRoots.size === 0 && resizeFitTimer !== null) {
+    clearTimeout(resizeFitTimer);
+    resizeFitTimer = null;
+  }
   fitTablesBatch([{ root, onlyUnfitted: false }]);
 }
