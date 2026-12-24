@@ -2562,6 +2562,569 @@ mod model_config_tests {
     }
 
     #[test]
+    fn antigravity_schedule_cancel_via_manage_task_clears_background_tasks_across_turns() {
+        let root = tempfile::tempdir().unwrap();
+        let parent_id = "p-sched-cancel";
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let spec = agy_test_spec();
+        let mut st = State {
+            session_id: Some(parent_id.into()),
+            agy: AgyState { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+
+        // Turn 1: agy schedules a 5m timer (no SYSTEM_MESSAGE will arrive when killed later)
+        update(
+            &mut st,
+            &em,
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-sched-1",
+                "name": "schedule",
+                "title": "Run schedule",
+                "status": "in_progress",
+                "rawInput": {"DurationSeconds": 300, "Prompt": "check deploy"}
+            }),
+        );
+        let tm_notice = "Created At: x\nTool is running as a background task with task id: p-sched-cancel/task-2\nTask Description: Timer: 5m, Prompt: check deploy\nTask logs are available at: file:///tmp/task-2.log";
+        let mut steps = vec![
+            json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"set a 5m timer"}),
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"schedule","args":{"DurationSeconds":"300","Prompt":"\"check deploy\""}}]}),
+            json!({"step_index":2,"type":"GENERIC","status":"RUNNING","content":tm_notice}),
+            json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","content":"Scheduled."}),
+        ];
+        write_agy_steps(root.path(), parent_id, &steps);
+        assert!(discover_agy_bg_from_steps(&mut st, &steps));
+        assert_eq!(st.agy.bg_tasks.len(), 1);
+        assert_eq!(st.agy.bg_tasks[0].tc_id.as_deref(), Some("tc-sched-1"));
+
+        let mut watch = AgyWatch::new(
+            parent_id.into(),
+            root.path().to_path_buf(),
+            0,
+            4,
+            Some("end_turn".into()),
+            HashMap::new(),
+            HashMap::new(),
+            true,
+        );
+        watch.adopt_bg(std::mem::take(&mut st.agy.bg_tasks), HashSet::new());
+        watch.detached = true;
+        st.agy.watch = Some(watch);
+        assert!(poll_agy_watch(&mut st, &spec, &em).is_none());
+        assert_eq!(hub.info("s").unwrap().background_tasks.len(), 1);
+        assert_eq!(hub.info("s").unwrap().background_tasks[0].kind, "timer");
+
+        // Turn 2: user asks agy to cancel it; carry_agy_watch moves task-2 into carry.bg_tasks
+        let _ = prompt_with_brain_dir(&mut st, &em, &text_prompt("cancel the timer"), Some(root.path()));
+        assert!(st.agy.watch.is_none());
+        assert_eq!(st.agy.carry.bg_tasks.len(), 1);
+        assert_eq!(hub.info("s").unwrap().background_tasks.len(), 1);
+
+        // agy calls manage_task(Action="kill") and writes ONLY GENERIC "Task \"...\" cancelled." (no SYSTEM_MESSAGE)
+        steps.push(json!({"step_index":4,"type":"USER_INPUT","status":"DONE","content":"cancel the timer"}));
+        steps.push(json!({"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"manage_task","args":{"Action":"\"kill\"","TaskId":"\"p-sched-cancel/task-2\""}}]}));
+        steps.push(json!({"step_index":6,"type":"GENERIC","status":"DONE","content":"Created At: x\nCompleted At: x\nTask \"p-sched-cancel/task-2\" cancelled."}));
+        steps.push(json!({"step_index":7,"type":"PLANNER_RESPONSE","status":"DONE","content":"Cancelled."}));
+        write_agy_steps(root.path(), parent_id, &steps);
+
+        // Settle during Turn 2 (before/at prompt end), then receive agy 1.6.3's trailing empty schedule completed update
+        settle_agy_prompt_bg_with_dir(&mut st, &em, root.path());
+        assert!(hub.info("s").unwrap().background_tasks.is_empty(), "background_tasks must clear when manage_task cancels schedule");
+        assert!(st.agy.carry.bg_tasks.is_empty());
+
+        update(
+            &mut st,
+            &em,
+            &json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-sched-1",
+                "name": "schedule",
+                "status": "completed",
+                "rawInput": {"DurationSeconds": 300, "Prompt": "check deploy"}
+            }),
+        );
+
+        st.agy.last_reply = "Cancelled.".into();
+        record_agy_prompt_end(&mut st, &steps);
+        assert!(
+            !agy_needs_watch_after_prompt(&mut st, &steps, false, false, false),
+            "cancelled schedule must not keep AgyWatch alive"
+        );
+
+        let evs = hub.store.events_since("s", 0, 100).unwrap();
+        let sched_results: Vec<_> = evs
+            .iter()
+            .filter_map(|e| match &e.body {
+                EventBody::ToolResult { id, output, is_error } if id == "tc-sched-1" => {
+                    Some((output.as_str(), *is_error))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sched_results, vec![("Tool execution was canceled", true)]);
+        assert!(evs.iter().any(|e| matches!(
+            &e.body,
+            EventBody::System { text, .. } if text == "Background task stopped: Timer: 5m, Prompt: check deploy"
+        )));
+    }
+
+    #[test]
+    fn antigravity_schedule_cancel_in_same_turn_or_mid_turn_steer() {
+        let root = tempfile::tempdir().unwrap();
+        let parent_id = "p-sched-steer";
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let mut st = State {
+            session_id: Some(parent_id.into()),
+            agy: AgyState { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+
+        // Mirrors live agy 1.6.3 trace: Turn 1 stays open while timer runs, mid-turn steer cancels it in same pre_turn_steps slice
+        update(
+            &mut st,
+            &em,
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-steer-sched",
+                "name": "schedule",
+                "title": "Run schedule",
+                "status": "in_progress",
+                "rawInput": {"DurationSeconds": 300, "Prompt": "probe-timer"}
+            }),
+        );
+        let tm_notice = "Created At: x\nTool is running as a background task with task id: p-sched-steer/task-2\nTask Description: Timer: 5m, Prompt: probe-timer\nTask logs are available at: file:///tmp/task-2.log";
+        let mut steps = vec![
+            json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"set timer"}),
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"schedule","args":{"DurationSeconds":"300","Prompt":"\"probe-timer\""}}]}),
+            json!({"step_index":2,"type":"GENERIC","status":"RUNNING","content":tm_notice}),
+            json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","content":"SCHEDULED"}),
+        ];
+        write_agy_steps(root.path(), parent_id, &steps);
+        settle_agy_prompt_bg_with_dir(&mut st, &em, root.path());
+        assert_eq!(hub.info("s").unwrap().background_tasks.len(), 1);
+        assert!(has_pending_agy_async_steps(&steps, 0));
+
+        // Mid-turn steer kills task-2 without emitting a SYSTEM_MESSAGE (even with no final reply yet)
+        steps.push(json!({"step_index":4,"type":"USER_INPUT","status":"DONE","content":"cancel timer"}));
+        steps.push(json!({"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"manage_task","args":{"Action":"\"kill\"","TaskId":"\"p-sched-steer/task-2\""}}]}));
+        steps.push(json!({"step_index":6,"type":"GENERIC","status":"DONE","content":"Created At: x\nCompleted At: x\nTask \"p-sched-steer/task-2\" cancelled."}));
+        write_agy_steps(root.path(), parent_id, &steps);
+
+        assert!(!has_pending_agy_async_steps(&steps, 0));
+        settle_agy_prompt_bg_with_dir(&mut st, &em, root.path());
+        assert!(hub.info("s").unwrap().background_tasks.is_empty());
+        assert!(st.agy.bg_tasks[0].done && st.agy.bg_tasks[0].stopped);
+
+        record_agy_prompt_end(&mut st, &steps);
+        assert!(
+            !agy_needs_watch_after_prompt(&mut st, &steps, false, false, false),
+            "tool-only manage_task cancel turn must not spawn AgyWatch"
+        );
+    }
+
+    #[test]
+    fn antigravity_schedule_cancel_late_flush_watch_wakeup_and_subagent() {
+        let root = tempfile::tempdir().unwrap();
+        let spec = agy_test_spec();
+
+        // 1. Late disk flush: prompt ended before manage_task GENERIC step hit disk; AgyWatch settles and exits immediately
+        let parent_id = "p-sched-late";
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let mut steps = vec![
+            json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"set timer"}),
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"schedule","args":{"DurationSeconds":"300","Prompt":"\"late\""}}]}),
+            json!({"step_index":2,"type":"GENERIC","status":"RUNNING","content":"Created At: x\nTool is running as a background task with task id: p-sched-late/task-2\nTask Description: Timer: 5m, Prompt: late"}),
+            json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","content":"Scheduled."}),
+        ];
+        write_agy_steps(root.path(), parent_id, &steps);
+        let mut st = State {
+            session_id: Some(parent_id.into()),
+            agy: AgyState { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+        let mut watch = AgyWatch::new(parent_id.into(), root.path().to_path_buf(), 4, 4, Some("end_turn".into()), HashMap::new(), HashMap::new(), true);
+        watch.detached = true;
+        watch.pending_flush = Some(AgyPendingPromptFlush {
+            pre_turn_steps: 4,
+            reply: "Cancelled.".into(),
+            finished_at: tokio::time::Instant::now(),
+            needs_usage: false,
+            emitted_usage_steps: HashSet::new(),
+        });
+        watch.add_bg_task(AgyBgTask {
+            id: "p-sched-late/task-2".into(),
+            kind: "timer".into(),
+            description: "Timer: 5m, Prompt: late".into(),
+            started_at: 1,
+            output_file: None,
+            tc_id: Some("tc-late".into()),
+            is_daemon: false,
+            timer_cond: None,
+            done: false,
+            stopped: false,
+            announced: false,
+            result: None,
+            reported_at_step: None,
+        });
+        st.agy.watch = Some(watch);
+        assert!(poll_agy_watch(&mut st, &spec, &em).is_none());
+        assert_eq!(hub.info("s").unwrap().background_tasks.len(), 1);
+
+        // Now Turn 2 steps flush to disk
+        steps.push(json!({"step_index":4,"type":"USER_INPUT","status":"DONE","content":"cancel"}));
+        steps.push(json!({"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"manage_task","args":{"Action":"\"kill\"","TaskId":"\"p-sched-late/task-2\""}}]}));
+        steps.push(json!({"step_index":6,"type":"GENERIC","status":"DONE","content":"Created At: x\nCompleted At: x\nTask \"p-sched-late/task-2\" cancelled."}));
+        steps.push(json!({"step_index":7,"type":"PLANNER_RESPONSE","status":"DONE","content":"Cancelled."}));
+        write_agy_steps(root.path(), parent_id, &steps);
+
+        assert!(poll_agy_watch(&mut st, &spec, &em).is_none());
+        assert!(st.agy.watch.is_none(), "watch must finish immediately once late-flushed manage_task cancel settles the last task");
+        assert!(hub.info("s").unwrap().background_tasks.is_empty());
+        assert!(!crate::hub::test_watch_active(&hub, "s"));
+
+        // 2. Detached wakeup cancels a sibling schedule timer via manage_task(kill)
+        let wake_id = "p-sched-wake";
+        let (hub2, em2, _rx2) = crate::hub::test_emitter();
+        let wake_steps = vec![
+            json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"go"}),
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","content":"Waiting."}),
+            json!({"step_index":2,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p-sched-wake/task-1 priority=MESSAGE_PRIORITY_HIGH content=Task id \"p-sched-wake/task-1\" finished with result:\nok\n</SYSTEM_MESSAGE>"}),
+            json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"manage_task","args":{"Action":"\"kill\"","TaskId":"\"p-sched-wake/task-2\""}}]}),
+            json!({"step_index":4,"type":"GENERIC","status":"DONE","content":"Created At: x\nCompleted At: x\nTask \"p-sched-wake/task-2\" cancelled."}),
+            json!({"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","content":"Build done and timer cancelled."}),
+        ];
+        write_agy_steps(root.path(), wake_id, &wake_steps);
+        let mut st2 = State {
+            session_id: Some(wake_id.into()),
+            agy: AgyState { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+        let mut w2 = AgyWatch::new(wake_id.into(), root.path().to_path_buf(), 0, 2, Some("end_turn".into()), HashMap::new(), HashMap::new(), true);
+        w2.detached = true;
+        w2.add_bg_task(AgyBgTask {
+            id: "p-sched-wake/task-1".into(), kind: "local_bash".into(), description: "Build".into(),
+            started_at: 1, output_file: None, tc_id: Some("tc-1".into()), is_daemon: false, timer_cond: None,
+            done: false, stopped: false, announced: false, result: None, reported_at_step: None,
+        });
+        w2.add_bg_task(AgyBgTask {
+            id: "p-sched-wake/task-2".into(), kind: "timer".into(), description: "Timer: 5m, Prompt: poll".into(),
+            started_at: 2, output_file: None, tc_id: Some("tc-2".into()), is_daemon: false, timer_cond: None,
+            done: false, stopped: false, announced: false, result: None, reported_at_step: None,
+        });
+        st2.agy.watch = Some(w2);
+        assert!(poll_agy_watch(&mut st2, &spec, &em2).is_none());
+        let sync = poll_agy_watch(&mut st2, &spec, &em2).expect("wakeup cancelling last timer should send session/resume");
+        assert_eq!(sync["method"], "session/resume");
+        assert!(hub2.info("s").unwrap().background_tasks.is_empty());
+
+        // 3. Subagent AgyToolLane launching and cancelling a schedule timer clears lane.busy()
+        let mut lane = AgyToolLane::default();
+        let mut sub_out = vec![];
+        lane.push_open("sub-tc-1".into(), "schedule".into(), json!({"DurationSeconds": 60, "Prompt": "check"}));
+        lane.generic(
+            &mut sub_out,
+            &json!({"type":"GENERIC","status":"RUNNING","content":"Created At: x\nTool is running as a background task with task id: sub-1/task-1\nTask Description: Timer: 1m, Prompt: check"}),
+        );
+        assert!(lane.busy());
+        assert_eq!(lane.background.len(), 1);
+        lane.push_open("sub-tc-2".into(), "manage_task".into(), json!({"Action": "kill", "TaskId": "sub-1/task-1"}));
+        lane.generic(
+            &mut sub_out,
+            &json!({"type":"GENERIC","status":"DONE","content":"Created At: x\nCompleted At: x\nTask \"sub-1/task-1\" cancelled."}),
+        );
+        assert!(!lane.busy(), "subagent lane must clear when manage_task cancels its schedule timer");
+        assert!(lane.background.is_empty());
+        assert!(sub_out.iter().any(|e| matches!(e, EventBody::ToolResult { id, is_error, .. } if id == "sub-tc-1" && *is_error)));
+    }
+
+    #[test]
+    fn antigravity_manage_task_cancel_edge_cases_and_guards() {
+        // 1. Bare "was canceled" SYSTEM_MESSAGE without "with result:" classifies as Canceled, not Message,
+        //    and double-l "was cancelled with result:" preserves its real result body.
+        let bare = agy_task_notice("<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p/task-9 priority=MESSAGE_PRIORITY_LOW content=Task id \"p/task-9\" was canceled\n</SYSTEM_MESSAGE>");
+        assert!(matches!(bare, Some(AgyTaskNotice::Canceled { id, .. }) if id == "p/task-9"));
+        let dbl_l = agy_task_notice("<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p/task-10 priority=MESSAGE_PRIORITY_LOW content=Task id \"p/task-10\" was cancelled with result:\nCustom cancel output\nLog: file:///tmp/t10.log\n</SYSTEM_MESSAGE>");
+        assert!(matches!(
+            dbl_l,
+            Some(AgyTaskNotice::Canceled { id, output }) if id == "p/task-10" && output == "Custom cancel output"
+        ));
+
+        // 2. Fallback agy_bg_meta treats "Cron:" descriptions as daemon just like CronExpression
+        let (kind, is_daemon, _, _) = agy_bg_meta("", &Value::Null, "Cron: */5 * * * *, Prompt: check");
+        assert_eq!((kind.as_str(), is_daemon), ("timer", true));
+        let (kind2, is_daemon2, _, _) = agy_bg_meta("", &Value::Null, "Timer: 5m, Prompt: check");
+        assert_eq!((kind2.as_str(), is_daemon2), ("timer", false));
+
+        // 3. False-positive guards: read_file / manage_task(status) / manage_task(list) must NOT cancel tasks
+        let cancel_step = json!({"type":"GENERIC","status":"DONE","content":"Created At: x\nCompleted At: x\nTask \"p/task-1\" cancelled."});
+        assert!(parse_agy_manage_task_terminal(&cancel_step, Some(("read_file", &json!({"Path": "a.txt"})))).is_none());
+        assert!(parse_agy_manage_task_terminal(&cancel_step, Some(("manage_task", &json!({"Action": "status", "TaskId": "p/task-1"})))).is_none());
+        assert!(parse_agy_manage_task_terminal(&cancel_step, Some(("manage_task", &json!({"Action": "list"})))).is_none());
+        assert!(matches!(
+            parse_agy_manage_task_terminal(&cancel_step, Some(("manage_task", &json!({"Action": "kill", "TaskId": "p/task-1"})))),
+            Some(AgyTaskNotice::Canceled { id, .. }) if id == "p/task-1"
+        ));
+
+        // 4. "is not running" (both DONE and ERROR shapes) settle stuck tasks when no SYSTEM_MESSAGE exists,
+        //    while an accompanying SYSTEM_MESSAGE still wins with real command output; and trailing SYSTEM_MESSAGE
+        //    after manage_task kill does not duplicate ToolResult or system notice.
+        let root = tempfile::tempdir().unwrap();
+        let parent_id = "p-edge-mt";
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let mut st = State {
+            session_id: Some(parent_id.into()),
+            agy: AgyState { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+        st.agy.carry.bg_tasks.push(AgyBgTask {
+            id: "p-edge-mt/task-1".into(), kind: "local_bash".into(), description: "Cmd with stdout".into(),
+            started_at: 1, output_file: None, tc_id: Some("tc-1".into()), is_daemon: false, timer_cond: None,
+            done: false, stopped: false, announced: false, result: None, reported_at_step: None,
+        });
+        st.agy.carry.bg_tasks.push(AgyBgTask {
+            id: "p-edge-mt/task-2".into(), kind: "timer".into(), description: "Already done timer".into(),
+            started_at: 2, output_file: None, tc_id: Some("tc-2".into()), is_daemon: false, timer_cond: None,
+            done: false, stopped: false, announced: false, result: None, reported_at_step: None,
+        });
+        st.agy.carry.bg_tasks.push(AgyBgTask {
+            id: "p-edge-mt/task-3".into(), kind: "local_bash".into(), description: "Killed cmd".into(),
+            started_at: 3, output_file: None, tc_id: Some("tc-3".into()), is_daemon: false, timer_cond: None,
+            done: false, stopped: false, announced: false, result: None, reported_at_step: None,
+        });
+        let mut steps = vec![
+            json!({"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[
+                {"name":"manage_task","args":{"Action":"\"kill\"","TaskId":"\"p-edge-mt/task-1\""}},
+                {"name":"manage_task","args":{"Action":"\"kill\"","TaskId":"\"p-edge-mt/task-2\""}},
+                {"name":"manage_task","args":{"Action":"\"kill\"","TaskId":"\"p-edge-mt/task-3\""}}
+            ]}),
+            json!({"step_index":1,"type":"GENERIC","status":"DONE","content":"Created At: x\nCompleted At: x\nTask \"p-edge-mt/task-1\" is not running (status: DONE); nothing to kill."}),
+            json!({"step_index":2,"type":"GENERIC","status":"ERROR","content":"Created At: x\nCompleted At: x\nEncountered error in step execution: cannot kill task \"p-edge-mt/task-2\": task is not running (status: DONE)"}),
+            json!({"step_index":3,"type":"GENERIC","status":"DONE","content":"Created At: x\nCompleted At: x\nTask \"p-edge-mt/task-3\" cancelled."}),
+            // SYSTEM_MESSAGE for task-1 in same batch must take precedence over "is not running"
+            json!({"step_index":4,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p-edge-mt/task-1 priority=MESSAGE_PRIORITY_HIGH content=Task id \"p-edge-mt/task-1\" finished with result:\nCommand exited with code 0.\n\nCommand output:\nREAL_STDOUT\n</SYSTEM_MESSAGE>"}),
+        ];
+        write_agy_steps(root.path(), parent_id, &steps);
+        settle_agy_prompt_bg_with_dir(&mut st, &em, root.path());
+        assert!(hub.info("s").unwrap().background_tasks.is_empty());
+
+        // Trailing SYSTEM_MESSAGE for killed run_command task-3 arrives later -> must not duplicate ToolResult or notice
+        steps.push(json!({"step_index":5,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p-edge-mt/task-3 priority=MESSAGE_PRIORITY_LOW content=Task id \"p-edge-mt/task-3\" was canceled with result:\nTool execution was canceled\n</SYSTEM_MESSAGE>"}));
+        write_agy_steps(root.path(), parent_id, &steps);
+        settle_agy_prompt_bg_with_dir(&mut st, &em, root.path());
+
+        let evs = hub.store.events_since("s", 0, 100).unwrap();
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, output, is_error } if id == "tc-1" && output == "REAL_STDOUT" && !*is_error)));
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, is_error, .. } if id == "tc-2" && !*is_error)));
+        let tc3_results = evs.iter().filter(|e| matches!(&e.body, EventBody::ToolResult { id, .. } if id == "tc-3")).count();
+        let tc3_notices = evs.iter().filter(|e| matches!(&e.body, EventBody::System { text, .. } if text == "Background task stopped: Killed cmd")).count();
+        assert_eq!(tc3_results, 1, "killed run_command must emit exactly one ToolResult");
+        assert_eq!(tc3_notices, 1, "killed run_command must emit exactly one stopped notice");
+
+        // 5. Direct ACP output on manage_task(kill) clears tracked schedule task immediately without waiting for transcript
+        let (hub_acp, em_acp, _rx_acp) = crate::hub::test_emitter();
+        let mut st_acp = State {
+            session_id: Some("p-acp-kill".into()),
+            agy: AgyState { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+        st_acp.agy.carry.bg_tasks.push(AgyBgTask {
+            id: "p-acp-kill/task-7".into(), kind: "timer".into(), description: "Timer: 5m, Prompt: acp".into(),
+            started_at: 1, output_file: None, tc_id: Some("tc-acp-sched".into()), is_daemon: false, timer_cond: None,
+            done: false, stopped: false, announced: false, result: None, reported_at_step: None,
+        });
+        em_acp.background_tasks(current_agy_tasks(&st_acp.agy));
+        assert_eq!(hub_acp.info("s").unwrap().background_tasks.len(), 1);
+        update(
+            &mut st_acp,
+            &em_acp,
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-mt-1",
+                "name": "manage_task",
+                "status": "in_progress",
+                "rawInput": {"Action": "kill", "TaskId": "p-acp-kill/task-7"}
+            }),
+        );
+        update(
+            &mut st_acp,
+            &em_acp,
+            &json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-mt-1",
+                "name": "manage_task",
+                "status": "completed",
+                "rawOutput": {"output": "Task \"p-acp-kill/task-7\" cancelled."}
+            }),
+        );
+        assert!(hub_acp.info("s").unwrap().background_tasks.is_empty());
+
+        // 6. ACP manage_task(kill) returning "is not running (status: DONE)" must poll transcript first so a real
+        //    SYSTEM_MESSAGE (including non-zero exit code / stdout) takes precedence over empty Finished fallback.
+        let (hub_nr, em_nr, _rx_nr) = crate::hub::test_emitter();
+        let mut st_nr = State {
+            session_id: Some("p-acp-notrun".into()),
+            agy: AgyState { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+        st_nr.agy.carry.bg_tasks.push(AgyBgTask {
+            id: "p-acp-notrun/task-1".into(), kind: "local_bash".into(), description: "Failing build".into(),
+            started_at: 1, output_file: None, tc_id: Some("tc-build".into()), is_daemon: false, timer_cond: None,
+            done: false, stopped: false, announced: false, result: None, reported_at_step: None,
+        });
+        st_nr.agy.parent_transcript.steps = std::sync::Arc::new(vec![
+            json!({"step_index":0,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p-acp-notrun/task-1 priority=MESSAGE_PRIORITY_HIGH content=Task id \"p-acp-notrun/task-1\" finished with result:\nCommand exited with code 2.\n\nCommand output:\ncompile failed\n</SYSTEM_MESSAGE>"}),
+        ]);
+        update(
+            &mut st_nr,
+            &em_nr,
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-mt-nr",
+                "name": "manage_task",
+                "status": "in_progress",
+                "rawInput": {"Action": "kill", "TaskId": "p-acp-notrun/task-1"}
+            }),
+        );
+        update(
+            &mut st_nr,
+            &em_nr,
+            &json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-mt-nr",
+                "name": "manage_task",
+                "status": "completed",
+                "rawOutput": {"output": "Task \"p-acp-notrun/task-1\" is not running (status: DONE); nothing to kill."}
+            }),
+        );
+        let evs_nr = hub_nr.store.events_since("s", 0, 100).unwrap();
+        assert!(evs_nr.iter().any(|e| matches!(
+            &e.body,
+            EventBody::ToolResult { id, output, is_error } if id == "tc-build" && output == "compile failed\nexit code: 2" && *is_error
+        )));
+
+        // 6b. When an on-disk transcript exists (path.is_some()) and neither SYSTEM_MESSAGE nor manage_task has
+        //     flushed yet, ACP "is not running" must NOT swallow the task with empty output before disk sync.
+        let (hub_nr2, em_nr2, _rx_nr2) = crate::hub::test_emitter();
+        let mut st_nr2 = State {
+            session_id: Some("p-acp-notrun-disk".into()),
+            agy: AgyState { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+        st_nr2.agy.parent_transcript.path = Some(root.path().join("dummy-transcript.jsonl"));
+        st_nr2.agy.carry.bg_tasks.push(AgyBgTask {
+            id: "p-acp-notrun-disk/task-1".into(), kind: "local_bash".into(), description: "Late flush cmd".into(),
+            started_at: 1, output_file: None, tc_id: Some("tc-late-cmd".into()), is_daemon: false, timer_cond: None,
+            done: false, stopped: false, announced: false, result: None, reported_at_step: None,
+        });
+        update(
+            &mut st_nr2,
+            &em_nr2,
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-mt-nr2",
+                "name": "manage_task",
+                "status": "in_progress",
+                "rawInput": {"Action": "kill", "TaskId": "p-acp-notrun-disk/task-1"}
+            }),
+        );
+        update(
+            &mut st_nr2,
+            &em_nr2,
+            &json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-mt-nr2",
+                "name": "manage_task",
+                "status": "completed",
+                "rawOutput": {"output": "Task \"p-acp-notrun-disk/task-1\" is not running (status: DONE); nothing to kill."}
+            }),
+        );
+        assert_eq!(st_nr2.agy.carry.bg_tasks.len(), 1, "must wait for transcript when on-disk transcript exists");
+        assert!(!hub_nr2.store.events_since("s", 0, 100).unwrap().iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, .. } if id == "tc-late-cmd")));
+
+        // 7. ACP manage_task(kill) "Task \"...\" cancelled." when the schedule task is still in open_bg_calls
+        //    must poll transcript to discover it and settle it immediately; and agy_needs_watch_after_prompt must
+        //    respect ACP-stopped bg_tasks even before manage_task's GENERIC step flushes to disk.
+        let (hub_open, em_open, _rx_open) = crate::hub::test_emitter();
+        let mut st_open = State {
+            session_id: Some("p-acp-open".into()),
+            agy: AgyState { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+        update(
+            &mut st_open,
+            &em_open,
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-open-sched",
+                "name": "schedule",
+                "status": "in_progress",
+                "rawInput": {"DurationSeconds": 300, "Prompt": "open-timer"}
+            }),
+        );
+        assert_eq!(st_open.agy.open_bg_calls.len(), 1);
+        let open_steps = vec![
+            json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"set and cancel"}),
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"schedule","args":{"DurationSeconds":"300","Prompt":"\"open-timer\""}}]}),
+            json!({"step_index":2,"type":"GENERIC","status":"RUNNING","content":"Created At: x\nTool is running as a background task with task id: p-acp-open/task-2\nTask Description: Timer: 5m, Prompt: open-timer"}),
+            json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","content":"Cancelled."}),
+        ];
+        st_open.agy.parent_transcript.steps = std::sync::Arc::new(open_steps.clone());
+        update(
+            &mut st_open,
+            &em_open,
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-mt-open",
+                "name": "manage_task",
+                "status": "in_progress",
+                "rawInput": {"Action": "kill", "TaskId": "p-acp-open/task-2"}
+            }),
+        );
+        update(
+            &mut st_open,
+            &em_open,
+            &json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-mt-open",
+                "name": "manage_task",
+                "status": "completed",
+                "rawOutput": {"output": "Task \"p-acp-open/task-2\" cancelled."}
+            }),
+        );
+        assert!(st_open.agy.open_bg_calls.is_empty());
+        assert!(hub_open.info("s").unwrap().background_tasks.is_empty());
+        assert!(st_open.agy.bg_tasks.iter().any(|b| b.id == "p-acp-open/task-2" && b.done && b.stopped));
+        let evs_open = hub_open.store.events_since("s", 0, 100).unwrap();
+        assert!(evs_open.iter().any(|e| matches!(
+            &e.body,
+            EventBody::ToolResult { id, output, is_error } if id == "tc-open-sched" && output == "Tool execution was canceled" && *is_error
+        )));
+        st_open.agy.last_reply = "Cancelled.".into();
+        record_agy_prompt_end(&mut st_open, &open_steps);
+        assert!(
+            !agy_needs_watch_after_prompt(&mut st_open, &open_steps, false, false, false),
+            "ACP-stopped bg_task must not trigger AgyWatch before manage_task GENERIC flushes to disk"
+        );
+
+        // 8. has_pending_agy_async_steps must NOT suppress an unreplied SYSTEM_MESSAGE when GENERIC(is not running)
+        //    appears earlier in the same slice.
+        let mut ord_steps = vec![
+            json!({"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"cargo test"}}]}),
+            json!({"step_index":1,"type":"GENERIC","status":"RUNNING","content":"Created At: x\nTool is running as a background task with task id: p-ord/task-1\nTask Description: cargo test"}),
+            json!({"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"manage_task","args":{"Action":"\"kill\"","TaskId":"\"p-ord/task-1\""}}]}),
+            json!({"step_index":3,"type":"GENERIC","status":"DONE","content":"Created At: x\nCompleted At: x\nTask \"p-ord/task-1\" is not running (status: DONE); nothing to kill."}),
+            json!({"step_index":4,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p-ord/task-1 priority=MESSAGE_PRIORITY_HIGH content=Task id \"p-ord/task-1\" finished with result:\nCommand exited with code 0.\n\nCommand output:\nOK\n</SYSTEM_MESSAGE>"}),
+        ];
+        assert!(
+            has_pending_agy_async_steps(&ord_steps, 0),
+            "unreplied SYSTEM_MESSAGE after earlier GENERIC(is not running) must stay pending"
+        );
+        ord_steps.push(json!({"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","content":"Tests passed."}));
+        assert!(!has_pending_agy_async_steps(&ord_steps, 0));
+    }
+
+    #[test]
     fn antigravity_active_wakeup_survives_past_wakeup_grace() {
         let root = std::env::temp_dir().join(format!("yi-agy-grace-{}", uuid::Uuid::new_v4()));
         let parent_id = "p-wake-grace";
@@ -2594,6 +3157,7 @@ mod model_config_tests {
             is_daemon: false,
             timer_cond: None,
             done: false,
+            stopped: false,
             announced: false,
             result: None,
             reported_at_step: None,
@@ -2728,8 +3292,8 @@ mod model_config_tests {
         let mut st = State { session_id: Some(parent_id.into()), agy: AgyState { enabled: true, ..Default::default() }, ..Default::default() };
         let mut watch = AgyWatch::new(parent_id.into(), root.clone(), 0, 5, Some("end_turn".into()), HashMap::new(), HashMap::new(), true);
         watch.detached = true;
-        watch.add_bg_task(AgyBgTask { id: "p-partial/task-a".into(), kind: "local_bash".into(), description: "Task A".into(), started_at: 1, output_file: None, tc_id: Some("tc-a".into()), is_daemon: false, timer_cond: None, done: false, announced: false, result: None, reported_at_step: None });
-        watch.add_bg_task(AgyBgTask { id: "p-partial/task-b".into(), kind: "local_bash".into(), description: "Task B".into(), started_at: 2, output_file: None, tc_id: Some("tc-b".into()), is_daemon: false, timer_cond: None, done: false, announced: false, result: None, reported_at_step: None });
+        watch.add_bg_task(AgyBgTask { id: "p-partial/task-a".into(), kind: "local_bash".into(), description: "Task A".into(), started_at: 1, output_file: None, tc_id: Some("tc-a".into()), is_daemon: false, timer_cond: None, done: false, stopped: false, announced: false, result: None, reported_at_step: None });
+        watch.add_bg_task(AgyBgTask { id: "p-partial/task-b".into(), kind: "local_bash".into(), description: "Task B".into(), started_at: 2, output_file: None, tc_id: Some("tc-b".into()), is_daemon: false, timer_cond: None, done: false, stopped: false, announced: false, result: None, reported_at_step: None });
         st.agy.watch = Some(watch);
 
         // Two ticks settle the intermediate CycleEnd without blocking on task-b
@@ -3123,8 +3687,8 @@ mod model_config_tests {
         let mut st = State { session_id: Some(parent_id.into()), agy: AgyState { enabled: true, ..Default::default() }, ..Default::default() };
         let mut watch = AgyWatch::new(parent_id.into(), root.path().to_path_buf(), 0, 4, Some("end_turn".into()), HashMap::new(), HashMap::new(), true);
         watch.detached = true;
-        watch.add_bg_task(AgyBgTask { id: "p-cycle-grace/task-a".into(), kind: "local_bash".into(), description: "Task A".into(), started_at: 1, output_file: None, tc_id: Some("tc-a".into()), is_daemon: false, timer_cond: None, done: false, announced: false, result: None, reported_at_step: None });
-        watch.add_bg_task(AgyBgTask { id: "p-cycle-grace/task-b".into(), kind: "local_bash".into(), description: "Task B".into(), started_at: 2, output_file: None, tc_id: Some("tc-b".into()), is_daemon: false, timer_cond: None, done: false, announced: false, result: None, reported_at_step: None });
+        watch.add_bg_task(AgyBgTask { id: "p-cycle-grace/task-a".into(), kind: "local_bash".into(), description: "Task A".into(), started_at: 1, output_file: None, tc_id: Some("tc-a".into()), is_daemon: false, timer_cond: None, done: false, stopped: false, announced: false, result: None, reported_at_step: None });
+        watch.add_bg_task(AgyBgTask { id: "p-cycle-grace/task-b".into(), kind: "local_bash".into(), description: "Task B".into(), started_at: 2, output_file: None, tc_id: Some("tc-b".into()), is_daemon: false, timer_cond: None, done: false, stopped: false, announced: false, result: None, reported_at_step: None });
         st.agy.watch = Some(watch);
 
         // Cycle 1 settles via CycleEnd (task-b still running, so watch.wake becomes false)
@@ -3183,6 +3747,7 @@ mod model_config_tests {
             is_daemon: false,
             timer_cond: None,
             done: false,
+            stopped: false,
             announced: false,
             result: None,
             reported_at_step: None,
@@ -3533,7 +4098,7 @@ mod model_config_tests {
         let mut st = State { session_id: Some(parent_id.into()), agy: AgyState { enabled: true, ..Default::default() }, ..Default::default() };
         let mut watch = AgyWatch::new(parent_id.into(), root.path().to_path_buf(), 0, 4, Some("end_turn".into()), HashMap::new(), HashMap::new(), true);
         watch.detached = true;
-        watch.add_bg_task(AgyBgTask { id: "p-daemon-kill/task-1".into(), kind: "local_bash".into(), description: "Package jar".into(), started_at: 1, output_file: None, tc_id: Some("tc-1".into()), is_daemon: false, timer_cond: None, done: false, announced: false, result: None, reported_at_step: None });
+        watch.add_bg_task(AgyBgTask { id: "p-daemon-kill/task-1".into(), kind: "local_bash".into(), description: "Package jar".into(), started_at: 1, output_file: None, tc_id: Some("tc-1".into()), is_daemon: false, timer_cond: None, done: false, stopped: false, announced: false, result: None, reported_at_step: None });
         st.agy.watch = Some(watch);
 
         // First poll discovers task-1 completion and streams steps 5..8 before step 10 arrives
@@ -6096,6 +6661,7 @@ mod model_config_tests {
             is_daemon: false,
             timer_cond: None,
             done: false,
+            stopped: false,
             announced: false,
             result: None,
             reported_at_step: None,

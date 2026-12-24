@@ -1224,6 +1224,10 @@ pub(super) fn is_agy_bg_tool(name: &str) -> bool {
     matches!(name.to_ascii_lowercase().as_str(), "run_command" | "run_workflow" | "schedule")
 }
 
+pub(super) fn is_agy_manage_task_tool(name: &str) -> bool {
+    name.eq_ignore_ascii_case("manage_task")
+}
+
 pub(super) fn is_agy_spawn_tool(name: &str, input: &Value) -> bool {
     let lower = name.to_ascii_lowercase();
     lower == "invoke_subagent" || (lower == "swarm" && input["action"].as_str() == Some("add"))
@@ -1662,12 +1666,13 @@ pub(super) fn agy_bg_meta(tool_name: &str, args: &Value, parsed_desc: &str) -> (
             ("timer".into(), is_daemon, timer_cond, crate::util::truncate(&desc, 200))
         }
         _ => {
-            let kind = if parsed_desc.starts_with("Timer:") || parsed_desc.starts_with("Cron:") {
+            let is_cron = parsed_desc.starts_with("Cron:");
+            let kind = if is_cron || parsed_desc.starts_with("Timer:") {
                 "timer"
             } else {
                 "local_bash"
             };
-            (kind.into(), false, None, crate::util::truncate(parsed_desc, 200))
+            (kind.into(), is_cron, None, crate::util::truncate(parsed_desc, 200))
         }
     }
 }
@@ -1699,15 +1704,124 @@ pub(super) fn agy_task_notice(content: &str) -> Option<AgyTaskNotice> {
                 let is_error = text.contains("exit code: ");
                 return Some(AgyTaskNotice::Finished { id: task.to_string(), output: text, is_error });
             }
-            if let Some((_, body)) = after.split_once("was canceled with result:") {
+            if let Some((_, body)) = after
+                .split_once("was canceled with result:")
+                .or_else(|| after.split_once("was cancelled with result:"))
+            {
                 let text = extract_task_result_body(body);
                 return Some(AgyTaskNotice::Canceled { id: task.to_string(), output: text });
+            }
+            let trimmed_after = after.trim_start();
+            if trimmed_after.starts_with("was canceled") || trimmed_after.starts_with("was cancelled") {
+                return Some(AgyTaskNotice::Canceled {
+                    id: task.to_string(),
+                    output: "Tool execution was canceled".into(),
+                });
             }
         }
     }
     let sender = extract_system_sender(content)?;
     let output = extract_system_message_content(content).unwrap_or_default();
     Some(AgyTaskNotice::Message { sender: sender.to_string(), output })
+}
+
+fn parse_agy_not_running_status(rest: &str, id: String) -> AgyTaskNotice {
+    let status = rest
+        .split_once("(status:")
+        .and_then(|(_, after)| after.split(')').next())
+        .map(str::trim)
+        .unwrap_or("");
+    if status.eq_ignore_ascii_case("CANCELLED") || status.eq_ignore_ascii_case("CANCELED") {
+        AgyTaskNotice::Canceled {
+            id,
+            output: "Tool execution was canceled".into(),
+        }
+    } else if status.eq_ignore_ascii_case("ERROR") || status.eq_ignore_ascii_case("FAILED") {
+        AgyTaskNotice::Finished {
+            id,
+            output: String::new(),
+            is_error: true,
+        }
+    } else {
+        AgyTaskNotice::Finished {
+            id,
+            output: String::new(),
+            is_error: false,
+        }
+    }
+}
+
+/// Parse a `manage_task(Action="kill")` terminal result (transcript `GENERIC` step or ACP output).
+/// Unlike `run_command`, cancelling a `schedule` task emits only `Task "<id>" cancelled.` with no
+/// follow-up `SYSTEM_MESSAGE`.
+pub(super) fn parse_agy_manage_task_terminal_text(
+    step_status: &str,
+    call: Option<(&str, &Value)>,
+    content: &str,
+) -> Option<AgyTaskNotice> {
+    if !matches!(step_status, "DONE" | "ERROR") {
+        return None;
+    }
+    if let Some((name, args)) = call {
+        if !is_agy_manage_task_tool(name) {
+            return None;
+        }
+        if let Some(action) = arg_str(&args["Action"]).or_else(|| arg_str(&args["action"])) {
+            if !action.eq_ignore_ascii_case("kill") {
+                return None;
+            }
+        }
+    }
+    let line = content
+        .lines()
+        .map(|l| l.trim_end_matches('\r').trim())
+        .find(|l| !l.is_empty() && !l.starts_with("Created At:") && !l.starts_with("Completed At:"))?;
+
+    if let Some(rest) = line.strip_prefix("Task \"") {
+        let (id, after) = rest.split_once('"')?;
+        if !is_valid_agy_task_id(id) {
+            return None;
+        }
+        let after = after.trim();
+        if after.eq_ignore_ascii_case("cancelled.")
+            || after.eq_ignore_ascii_case("canceled.")
+            || after.eq_ignore_ascii_case("cancelled")
+            || after.eq_ignore_ascii_case("canceled")
+        {
+            return Some(AgyTaskNotice::Canceled {
+                id: id.to_string(),
+                output: "Tool execution was canceled".into(),
+            });
+        }
+        if after.starts_with("is not running") {
+            return Some(parse_agy_not_running_status(after, id.to_string()));
+        }
+    }
+
+    let kill_rest = line
+        .strip_prefix("Encountered error in step execution: ")
+        .unwrap_or(line);
+    if let Some(rest) = kill_rest.strip_prefix("cannot kill task \"") {
+        let (id, after) = rest.split_once('"')?;
+        if !is_valid_agy_task_id(id) {
+            return None;
+        }
+        let after = after.trim_start_matches(':').trim();
+        if after.starts_with("task is not running") {
+            return Some(parse_agy_not_running_status(after, id.to_string()));
+        }
+    }
+
+    None
+}
+
+pub(super) fn parse_agy_manage_task_terminal(
+    step: &Value,
+    call: Option<(&str, &Value)>,
+) -> Option<AgyTaskNotice> {
+    let status = step["status"].as_str()?;
+    let content = step["content"].as_str()?;
+    parse_agy_manage_task_terminal_text(status, call, content)
 }
 
 /// A SYSTEM_MESSAGE `Task id "<id>" finished with result:\n<result>\n\nLog: …`: the task id and its result text
@@ -1781,13 +1895,14 @@ pub(super) fn clean_agy_generic_output(raw: &str, media: Option<&Vec<Value>>) ->
 }
 
 pub(super) fn has_pending_agy_async_steps(steps: &[Value], pre_turn_steps: usize) -> bool {
-    has_pending_agy_async_steps_with_stopped(steps, pre_turn_steps, &HashSet::new())
+    has_pending_agy_async_steps_with_stopped(steps, pre_turn_steps, &HashSet::new(), &HashSet::new())
 }
 
 pub(super) fn has_pending_agy_async_steps_with_stopped(
     steps: &[Value],
     pre_turn_steps: usize,
     stopped_subs: &HashSet<String>,
+    stopped_bg: &HashSet<String>,
 ) -> bool {
     if pre_turn_steps >= steps.len() {
         return false;
@@ -1798,7 +1913,8 @@ pub(super) fn has_pending_agy_async_steps_with_stopped(
     let mut unbound_spawn_calls: usize = 0;
     let mut reported_sub: HashMap<String, usize> = HashMap::new();
     let mut reported_bg: HashMap<String, usize> = HashMap::new();
-    let mut canceled_timers: HashSet<String> = HashSet::new();
+    let mut canceled_bg: HashSet<String> = stopped_bg.clone();
+    let mut not_running_bg: HashSet<String> = HashSet::new();
     let mut open_calls: VecDeque<(String, Value)> = VecDeque::new();
     for (idx, s) in slice.iter().enumerate() {
         match s["type"].as_str().unwrap_or("") {
@@ -1852,6 +1968,19 @@ pub(super) fn has_pending_agy_async_steps_with_stopped(
                             bg_ids.push((parsed.id, timer_cond));
                         }
                     }
+                } else if let Some(notice) = parse_agy_manage_task_terminal(
+                    s,
+                    call.as_ref().map(|(n, a)| (n.as_str(), a)),
+                ) {
+                    match notice {
+                        AgyTaskNotice::Canceled { id, .. } => {
+                            canceled_bg.insert(id);
+                        }
+                        AgyTaskNotice::Finished { id, .. } => {
+                            not_running_bg.insert(id);
+                        }
+                        AgyTaskNotice::Message { .. } => {}
+                    }
                 }
             }
             "SYSTEM_MESSAGE" => {
@@ -1878,7 +2007,7 @@ pub(super) fn has_pending_agy_async_steps_with_stopped(
                         if sender != "system" {
                             for (bg_id, timer_cond) in &bg_ids {
                                 if timer_cond.as_deref() == Some("any") || timer_cond.as_deref() == Some(sender) {
-                                    canceled_timers.insert(bg_id.clone());
+                                    canceled_bg.insert(bg_id.clone());
                                 }
                             }
                         }
@@ -1909,15 +2038,19 @@ pub(super) fn has_pending_agy_async_steps_with_stopped(
         }
     }
     for (bg_id, _) in &bg_ids {
-        if canceled_timers.contains(bg_id) {
+        if canceled_bg.contains(bg_id) {
             continue;
         }
-        let Some(&report_idx) = reported_bg.get(bg_id) else {
-            return true;
-        };
-        if !slice[report_idx + 1..].iter().any(is_agy_final_reply) {
-            return true;
+        if let Some(&report_idx) = reported_bg.get(bg_id) {
+            if !slice[report_idx + 1..].iter().any(is_agy_final_reply) {
+                return true;
+            }
+            continue;
         }
+        if not_running_bg.contains(bg_id) {
+            continue;
+        }
+        return true;
     }
     false
 }
@@ -1939,6 +2072,7 @@ pub(super) struct AgyBgTask {
     pub(super) is_daemon: bool,
     pub(super) timer_cond: Option<String>,
     pub(super) done: bool,
+    pub(super) stopped: bool,
     pub(super) announced: bool,
     pub(super) result: Option<(String, bool)>,
     pub(super) reported_at_step: Option<usize>,
@@ -1965,26 +2099,30 @@ pub(super) struct AgyLaneCall {
     pub(super) args: Value,
 }
 
-pub(super) fn settle_bg_tasks_with_system(tasks: &mut [AgyBgTask], step_idx: usize, step: &Value, out: &mut AgyOut, announce: bool) {
-    if !is_agy_system(step) || step["status"].as_str() != Some("DONE") {
-        return;
-    }
-    let content = step["content"].as_str().unwrap_or("");
-    let Some(notice) = agy_task_notice(content) else {
-        return;
-    };
-    let sender = match &notice {
+pub(super) fn settle_bg_tasks_with_notice(
+    tasks: &mut [AgyBgTask],
+    step_idx: Option<usize>,
+    notice: &AgyTaskNotice,
+    from_manage_task: bool,
+    out: &mut AgyOut,
+    announce: bool,
+) -> bool {
+    let sender = match notice {
         AgyTaskNotice::Finished { id, .. } | AgyTaskNotice::Canceled { id, .. } => id.as_str(),
         AgyTaskNotice::Message { sender, .. } => sender.as_str(),
     };
+    let mut settled = false;
     for t in tasks.iter_mut() {
         if t.done {
             continue;
         }
-        match &notice {
+        match notice {
             AgyTaskNotice::Finished { id, output, is_error } if t.id == *id => {
                 t.done = true;
-                t.reported_at_step = Some(step_idx);
+                if from_manage_task {
+                    t.stopped = true;
+                }
+                t.reported_at_step = step_idx;
                 let truncated = crate::util::truncate(output, 64 * 1024);
                 t.result = Some((truncated.clone(), *is_error));
                 if let Some(tc_id) = t.tc_id.take() {
@@ -1996,10 +2134,14 @@ pub(super) fn settle_bg_tasks_with_system(tasks: &mut [AgyBgTask], step_idx: usi
                     let what = if t.description.is_empty() { &t.id } else { &t.description };
                     out.push(crate::adapters::bg_task_event(status, what, false));
                 }
+                settled = true;
             }
             AgyTaskNotice::Canceled { id, output } if t.id == *id => {
                 t.done = true;
-                t.reported_at_step = Some(step_idx);
+                if from_manage_task {
+                    t.stopped = true;
+                }
+                t.reported_at_step = step_idx;
                 let truncated = crate::util::truncate(output, 64 * 1024);
                 t.result = Some((truncated.clone(), true));
                 if let Some(tc_id) = t.tc_id.take() {
@@ -2010,10 +2152,11 @@ pub(super) fn settle_bg_tasks_with_system(tasks: &mut [AgyBgTask], step_idx: usi
                     let what = if t.description.is_empty() { &t.id } else { &t.description };
                     out.push(crate::adapters::bg_task_event("stopped", what, false));
                 }
+                settled = true;
             }
-            AgyTaskNotice::Message { sender: s, output } if t.id == *s => {
+            AgyTaskNotice::Message { sender: s, output } if !from_manage_task && t.id == *s => {
                 t.done = true;
-                t.reported_at_step = Some(step_idx);
+                t.reported_at_step = step_idx;
                 let truncated = crate::util::truncate(output, 64 * 1024);
                 t.result = Some((truncated.clone(), false));
                 if let Some(tc_id) = t.tc_id.take() {
@@ -2024,20 +2167,110 @@ pub(super) fn settle_bg_tasks_with_system(tasks: &mut [AgyBgTask], step_idx: usi
                     let what = if t.description.is_empty() { &t.id } else { &t.description };
                     out.push(crate::adapters::bg_task_event("completed", what, false));
                 }
+                settled = true;
             }
             _ => {
-                if sender != "system" && (t.timer_cond.as_deref() == Some("any") || t.timer_cond.as_deref() == Some(sender)) {
+                if !from_manage_task
+                    && sender != "system"
+                    && (t.timer_cond.as_deref() == Some("any") || t.timer_cond.as_deref() == Some(sender))
+                {
                     t.done = true;
                     t.announced = true;
-                    t.reported_at_step = Some(step_idx);
+                    t.reported_at_step = step_idx;
                     t.result = Some((String::new(), false));
                     if let Some(tc_id) = t.tc_id.take() {
                         out.push(EventBody::ToolResult { id: tc_id, output: String::new(), is_error: false });
                     }
+                    settled = true;
                 }
             }
         }
     }
+    settled
+}
+
+pub(super) fn settle_bg_tasks_with_system(
+    tasks: &mut [AgyBgTask],
+    step_idx: usize,
+    step: &Value,
+    out: &mut AgyOut,
+    announce: bool,
+) -> bool {
+    if !is_agy_system(step) || step["status"].as_str() != Some("DONE") {
+        return false;
+    }
+    let content = step["content"].as_str().unwrap_or("");
+    let Some(notice) = agy_task_notice(content) else {
+        return false;
+    };
+    settle_bg_tasks_with_notice(tasks, Some(step_idx), &notice, false, out, announce)
+}
+
+pub(super) fn settle_agy_bg_with_acp_notice(
+    agy: &mut AgyState,
+    st: &mut State,
+    em: &Emitter,
+    notice: &AgyTaskNotice,
+) -> bool {
+    let mut out = vec![];
+    let mut settled = settle_bg_tasks_with_notice(&mut agy.bg_tasks, None, notice, true, &mut out, true);
+    settled |= settle_bg_tasks_with_notice(&mut agy.carry.bg_tasks, None, notice, true, &mut out, true);
+    if !out.is_empty() || settled {
+        for body in out {
+            if let EventBody::ToolResult { id: tid, .. } = &body {
+                if let Some(tool) = st.tools.get_mut(tid) {
+                    tool.done = true;
+                }
+                agy.open_bg_calls.retain(|(x, _)| x != tid);
+            }
+            em.event(body);
+        }
+        agy.carry.bg_tasks.retain(|b| !b.done);
+        em.background_tasks(current_agy_tasks(agy));
+    }
+    settled
+}
+
+pub(super) fn settle_bg_tasks_with_manage_task_steps(
+    primary: &mut [AgyBgTask],
+    carried: &mut [AgyBgTask],
+    seen_steps: &mut HashSet<usize>,
+    steps: &[Value],
+    from_step: usize,
+    out: &mut AgyOut,
+    announce: bool,
+) -> bool {
+    let mut settled = false;
+    let mut open_calls: VecDeque<(String, Value)> = VecDeque::new();
+    for (idx, step) in steps.iter().enumerate().skip(from_step) {
+        if !agy_step_settled(step) {
+            if step["type"].as_str() == Some("GENERIC") {
+                let _ = open_calls.pop_front();
+                continue;
+            }
+            break;
+        }
+        match step["type"].as_str().unwrap_or("") {
+            "PLANNER_RESPONSE" => {
+                open_calls.clear();
+                for tc in step["tool_calls"].as_array().into_iter().flatten() {
+                    open_calls.push_back((tc["name"].as_str().unwrap_or("").to_string(), tc["args"].clone()));
+                }
+            }
+            "GENERIC" => {
+                let call = open_calls.pop_front();
+                let call_ref = call.as_ref().map(|(n, a)| (n.as_str(), a));
+                if let Some(notice) = parse_agy_manage_task_terminal(step, call_ref) {
+                    if seen_steps.insert(idx) {
+                        settled |= settle_bg_tasks_with_notice(primary, Some(idx), &notice, true, out, announce);
+                        settled |= settle_bg_tasks_with_notice(carried, Some(idx), &notice, true, out, announce);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    settled
 }
 
 /// Tool calls read from a transcript, waiting for the GENERIC steps that carry their results
@@ -2085,12 +2318,19 @@ impl AgyToolLane {
                         is_daemon: false,
                         timer_cond,
                         done: false,
+                        stopped: false,
                         announced: false,
                         result: None,
                         reported_at_step: None,
                     });
                     return;
                 }
+            }
+        }
+        if is_agy_manage_task_tool(&call.name) {
+            if let Some(notice) = parse_agy_manage_task_terminal(step, Some((&call.name, &call.args))) {
+                settle_bg_tasks_with_notice(&mut self.background, None, &notice, true, watch_out, false);
+                self.background.retain(|b| !b.done);
             }
         }
         let out = clean_agy_generic_output(content, step["media"].as_array());
@@ -2919,6 +3159,15 @@ pub(super) fn carry_agy_watch(agy: &mut AgyState, st: &mut State, em: &Emitter) 
             settle_bg_tasks_with_system(&mut watch.bg_tasks, idx, step, &mut watch.out, true);
         }
     }
+    settle_bg_tasks_with_manage_task_steps(
+        &mut watch.bg_tasks,
+        &mut [],
+        &mut watch.seen_system_steps,
+        &parent_steps,
+        watch.pre_turn_steps,
+        &mut watch.out,
+        true,
+    );
     for id in watch.running_subagents() {
         if let Some(t) = watch.subagents.remove(&id) {
             agy.carry.subs.push((id, t));
@@ -3106,13 +3355,23 @@ pub(super) fn current_agy_tasks(agy: &AgyState) -> Vec<BackgroundTask> {
 #[cfg(test)]
 pub(super) fn settle_agy_bg_from_steps(agy: &mut AgyState, st: &mut State, steps: &[Value], em: &Emitter) {
     let mut out = vec![];
+    let mut settled = false;
     for (idx, step) in steps.iter().enumerate().skip(agy.pre_turn_steps) {
         if is_agy_system(step) && step["status"].as_str() == Some("DONE") && agy.seen_system_steps.insert(idx) {
-            settle_bg_tasks_with_system(&mut agy.bg_tasks, idx, step, &mut out, true);
-            settle_bg_tasks_with_system(&mut agy.carry.bg_tasks, idx, step, &mut out, true);
+            settled |= settle_bg_tasks_with_system(&mut agy.bg_tasks, idx, step, &mut out, true);
+            settled |= settle_bg_tasks_with_system(&mut agy.carry.bg_tasks, idx, step, &mut out, true);
         }
     }
-    if !out.is_empty() {
+    settled |= settle_bg_tasks_with_manage_task_steps(
+        &mut agy.bg_tasks,
+        &mut agy.carry.bg_tasks,
+        &mut agy.seen_system_steps,
+        steps,
+        agy.pre_turn_steps,
+        &mut out,
+        true,
+    );
+    if !out.is_empty() || settled {
         for body in out {
             if let EventBody::ToolResult { id, .. } = &body {
                 if let Some(t) = st.tools.get_mut(id) {
@@ -3137,12 +3396,14 @@ pub(super) fn take_agy_open_bg_call(
     if let (Some(tools), Some(args)) = (tools, call_args) {
         let want_cmd = arg_str(&args["CommandLine"]);
         let want_sum = arg_str(&args["toolSummary"]);
+        let want_prompt = arg_str(&args["Prompt"]);
         if let Some(pos) = open.iter().position(|(id, n)| {
             n.eq_ignore_ascii_case(cn)
                 && tools.get(id).is_some_and(|t| {
                     t.input == *args
                         || (want_cmd.is_some() && arg_str(&t.input["CommandLine"]) == want_cmd)
                         || (want_sum.is_some() && arg_str(&t.input["toolSummary"]) == want_sum)
+                        || (want_prompt.is_some() && arg_str(&t.input["Prompt"]) == want_prompt)
                 })
         }) {
             return open.remove(pos).map(|(id, _)| id);
@@ -3202,6 +3463,7 @@ pub(super) fn discover_agy_bg_from_steps(agy: &mut AgyState, st: &State, steps: 
                                     is_daemon: false,
                                     timer_cond,
                                     done: false,
+                                    stopped: false,
                                     announced: false,
                                     result: None,
                                     reported_at_step: None,
@@ -3335,6 +3597,7 @@ pub(super) fn poll_agy_prompt_bg_loaded(
         sub_progressed |= poll_agy_subagent_tracker(tracker, sub_id, &parent_sid, brain_dir, preloaded, stall_check, &mut out);
     }
 
+    let mut bg_settled = false;
     for (idx, step) in steps.iter().enumerate().skip(agy.pre_turn_steps) {
         if !is_agy_system(step) || step["status"].as_str() != Some("DONE") {
             continue;
@@ -3365,10 +3628,19 @@ pub(super) fn poll_agy_prompt_bg_loaded(
             }
         }
         if agy.seen_system_steps.insert(idx) {
-            settle_bg_tasks_with_system(&mut agy.bg_tasks, idx, step, &mut out, true);
-            settle_bg_tasks_with_system(&mut agy.carry.bg_tasks, idx, step, &mut out, true);
+            bg_settled |= settle_bg_tasks_with_system(&mut agy.bg_tasks, idx, step, &mut out, true);
+            bg_settled |= settle_bg_tasks_with_system(&mut agy.carry.bg_tasks, idx, step, &mut out, true);
         }
     }
+    bg_settled |= settle_bg_tasks_with_manage_task_steps(
+        &mut agy.bg_tasks,
+        &mut agy.carry.bg_tasks,
+        &mut agy.seen_system_steps,
+        &steps,
+        agy.pre_turn_steps,
+        &mut out,
+        true,
+    );
 
     for sub_id in &agy.prompt_sub_order {
         if let Some(tracker) = agy.prompt_subs.get_mut(sub_id) {
@@ -3417,7 +3689,7 @@ pub(super) fn poll_agy_prompt_bg_loaded(
         );
     }
 
-    if !out.is_empty() || bg_added || sub_added || sub_progressed {
+    if !out.is_empty() || bg_added || bg_settled || sub_added || sub_progressed {
         for body in out {
             if let EventBody::ToolResult { id, .. } = &body {
                 if let Some(t) = st.tools.get_mut(id) {
@@ -3559,7 +3831,7 @@ pub(super) fn agy_needs_watch_after_prompt(
     agy.carry.subs.retain(|(_, t)| !t.done || (!t.stopped && !agy_step_handled_before(steps, t.reported_at_step, wake_from)));
     agy.carry
         .bg_tasks
-        .retain(|b| !b.done || (!b.is_daemon && b.timer_cond.is_none() && !agy_step_handled_before(steps, b.reported_at_step, wake_from)));
+        .retain(|b| !b.done || (!b.is_daemon && !b.stopped && b.timer_cond.is_none() && !agy_step_handled_before(steps, b.reported_at_step, wake_from)));
     if !agy.carry.is_empty() {
         return true;
     }
@@ -3579,7 +3851,7 @@ pub(super) fn agy_needs_watch_after_prompt(
     if agy
         .bg_tasks
         .iter()
-        .any(|b| !b.is_daemon && (!b.done || (b.timer_cond.is_none() && !agy_step_handled_before(steps, b.reported_at_step, wake_from))))
+        .any(|b| !b.is_daemon && (!b.done || (!b.stopped && b.timer_cond.is_none() && !agy_step_handled_before(steps, b.reported_at_step, wake_from))))
     {
         return true;
     }
@@ -3597,7 +3869,18 @@ pub(super) fn agy_needs_watch_after_prompt(
             stopped_subs.insert(id.clone());
         }
     }
-    has_pending_agy_async_steps_with_stopped(steps, agy.pre_turn_steps, &stopped_subs)
+    let mut stopped_bg: HashSet<String> = agy
+        .bg_tasks
+        .iter()
+        .filter(|b| b.stopped)
+        .map(|b| b.id.clone())
+        .collect();
+    for b in &agy.carry.bg_tasks {
+        if b.stopped {
+            stopped_bg.insert(b.id.clone());
+        }
+    }
+    has_pending_agy_async_steps_with_stopped(steps, agy.pre_turn_steps, &stopped_subs, &stopped_bg)
 }
 
 pub(super) fn agy_resume_req(watch: &AgyWatch, spec: &StartSpec, next_id: &mut u64, pending: &mut HashMap<u64, Pending>) -> Value {
@@ -3883,6 +4166,7 @@ pub(super) fn step_agy_watch_inner(
     let timed_out = idle_for() >= IDLE_TIMEOUT;
 
     // 1. Discover newly spawned subagents and background tasks from parent transcript steps since pre_turn_steps
+    let mut manage_notices: Vec<(usize, AgyTaskNotice)> = Vec::new();
     while watch.next_parent_discover_step < parent_steps.len() {
         let step_idx = watch.next_parent_discover_step;
         let step = &parent_steps[step_idx];
@@ -3944,6 +4228,7 @@ pub(super) fn step_agy_watch_inner(
                                     is_daemon: false,
                                     timer_cond,
                                     done: false,
+                                    stopped: false,
                                     announced: false,
                                     result: None,
                                     reported_at_step: None,
@@ -3951,6 +4236,11 @@ pub(super) fn step_agy_watch_inner(
                             }
                         }
                     }
+                } else if let Some(notice) = parse_agy_manage_task_terminal(
+                    step,
+                    call.as_ref().map(|(n, a)| (n.as_str(), a)),
+                ) {
+                    manage_notices.push((step_idx, notice));
                 }
             }
             _ => {}
@@ -4005,6 +4295,11 @@ pub(super) fn step_agy_watch_inner(
                 watch.wakeup_seen_at = Some(tokio::time::Instant::now());
                 watch.wakeup_stable_ticks = 0;
             }
+        }
+    }
+    for (idx, notice) in manage_notices {
+        if watch.seen_system_steps.insert(idx) {
+            settle_bg_tasks_with_notice(&mut watch.bg_tasks, Some(idx), &notice, true, &mut watch.out, true);
         }
     }
 
@@ -4144,6 +4439,7 @@ pub(super) fn step_agy_watch_inner(
                                         is_daemon: false,
                                         timer_cond,
                                         done: false,
+                                        stopped: false,
                                         announced: false,
                                         result: None,
                                         reported_at_step: None,
@@ -4279,7 +4575,7 @@ pub(super) fn step_agy_watch_inner(
         && !watch.reopened
         && (!watch.subagents.is_empty() || !watch.bg_tasks.is_empty())
         && watch.subagents.values().all(|t| t.stopped || agy_step_handled_before(&parent_steps, t.reported_at_step, watch.wake_from))
-        && watch.bg_tasks.iter().all(|b| b.is_daemon || b.timer_cond.is_some() || agy_step_handled_before(&parent_steps, b.reported_at_step, watch.wake_from))
+        && watch.bg_tasks.iter().all(|b| b.is_daemon || b.stopped || b.timer_cond.is_some() || agy_step_handled_before(&parent_steps, b.reported_at_step, watch.wake_from))
     {
         let need_resume = !watch.unresumed_items.is_empty();
         return AgyStep::Done(need_resume.then(|| agy_resume_req(watch, spec, next_id, pending)));
@@ -5415,6 +5711,40 @@ impl super::dialect::AcpDialect for AntigravityDialect {
         } else {
             t.name.as_str()
         };
+        if self.state.enabled
+            && !st.loading
+            && is_agy_manage_task_tool(agy_tool)
+            && arg_str(&t.input["Action"])
+                .or_else(|| arg_str(&t.input["action"]))
+                .is_some_and(|a| a.eq_ignore_ascii_case("kill"))
+            && (!self.state.bg_tasks.is_empty()
+                || !self.state.carry.bg_tasks.is_empty()
+                || !self.state.open_bg_calls.is_empty())
+        {
+            let step_status = if status == "failed" { "ERROR" } else { "DONE" };
+            let notice =
+                parse_agy_manage_task_terminal_text(step_status, Some((agy_tool, &t.input)), output);
+            match notice {
+                Some(ref n @ AgyTaskNotice::Canceled { .. }) => {
+                    let settled = settle_agy_bg_with_acp_notice(&mut self.state, st, em, n);
+                    if !settled && !self.state.open_bg_calls.is_empty() {
+                        poll_agy_prompt_bg(&mut self.state, st, em);
+                        let _ = settle_agy_bg_with_acp_notice(&mut self.state, st, em, n);
+                    }
+                }
+                Some(ref n @ AgyTaskNotice::Finished { .. }) => {
+                    // Poll transcript first so any real SYSTEM_MESSAGE (stdout / non-zero exit code)
+                    // takes precedence over "is not running", and any open_bg_calls are discovered first.
+                    poll_agy_prompt_bg(&mut self.state, st, em);
+                    if self.state.parent_transcript.path.is_none() {
+                        let _ = settle_agy_bg_with_acp_notice(&mut self.state, st, em, n);
+                    }
+                }
+                _ => {
+                    poll_agy_prompt_bg(&mut self.state, st, em);
+                }
+            }
+        }
         let bg_parsed = (self.state.enabled
             && !st.loading
             && status == "completed"
@@ -5429,7 +5759,13 @@ impl super::dialect::AcpDialect for AntigravityDialect {
             && !command_text
             && (output.is_empty() || output == "{}")
             && is_agy_bg_tool(agy_tool)
-            && !self.state.open_bg_calls.is_empty()
+            && (!self.state.open_bg_calls.is_empty()
+                || self
+                    .state
+                    .bg_tasks
+                    .iter()
+                    .chain(&self.state.carry.bg_tasks)
+                    .any(|b| !b.done && b.tc_id.as_deref() == Some(id)))
         {
             poll_agy_prompt_bg(&mut self.state, st, em);
             already_settled = st.tools.get(id).is_some_and(|existing| existing.done);
@@ -5466,6 +5802,7 @@ impl super::dialect::AcpDialect for AntigravityDialect {
                         is_daemon: false,
                         timer_cond,
                         done: false,
+                        stopped: false,
                         announced: false,
                         result: None,
                         reported_at_step: None,
