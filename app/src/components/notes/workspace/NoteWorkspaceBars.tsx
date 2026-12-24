@@ -102,6 +102,7 @@ export interface NoteTabsBarProps {
   onCloseTab: (path: string) => void;
   onOpenTabContextMenu: (e: MouseEvent, tab: NoteTab) => void;
   onInstantCreate: () => void;
+  onOpenNewTabMenu?: (e: MouseEvent<HTMLElement>) => void;
   onToggleSplit: () => void;
   onToggleRightDock: (tab: NoteDockTab) => void;
 }
@@ -121,6 +122,7 @@ export function NoteTabsBar({
   onCloseTab,
   onOpenTabContextMenu,
   onInstantCreate,
+  onOpenNewTabMenu,
   onToggleSplit,
   onToggleRightDock,
 }: NoteTabsBarProps) {
@@ -134,6 +136,7 @@ export function NoteTabsBar({
       onCloseTab={onCloseTab}
       onTabContextMenu={onOpenTabContextMenu}
       onNewTab={onInstantCreate}
+      onNewTabContextMenu={onOpenNewTabMenu}
       rightControls={
         <>
           {modeSwitcher}

@@ -7,7 +7,7 @@ import { getT, useLang } from '../../i18n';
 import type { NoteMeta } from '../../notes';
 import { Icon } from '../Icon';
 import { openMenu } from '../Overlay';
-import { deriveDraftTabTitle, type NoteDraft } from './noteDrafts';
+import { deriveDraftTabTitle, draftUntitledLabel, type NoteDraft } from './noteDrafts';
 import {
   computeActiveTabScrollLeft,
   measureTabStripOverflow,
@@ -26,6 +26,7 @@ export interface NoteTabBarProps {
   onCloseTab: (path: string) => void;
   onTabContextMenu: (e: React.MouseEvent, tab: NoteTab) => void;
   onNewTab: () => void;
+  onNewTabContextMenu?: (e: React.MouseEvent<HTMLElement>) => void;
   rightControls: ReactNode;
 }
 
@@ -38,6 +39,7 @@ export function NoteTabBar({
   onCloseTab,
   onTabContextMenu,
   onNewTab,
+  onNewTabContextMenu,
   rightControls,
 }: NoteTabBarProps) {
   useLang();
@@ -49,20 +51,29 @@ export function NoteTabBar({
     moreRight: false,
   });
 
+  const untitledLabels = {
+    markdown: t('draftUntitledPrefix'),
+    notebook: t('newNotebookTitle'),
+    html: t('newHtmlTitle'),
+  };
+
   const resolvedTabs = tabs.map((tab) => {
     const draft = draftById.get(tab.path);
     const isDraftTab = Boolean(draft);
     const meta = isDraftTab ? undefined : noteByPath.get(tab.path);
     const title = draft
-      ? deriveDraftTabTitle(draft, t('draftUntitledPrefix'))
+      ? deriveDraftTabTitle(draft, draftUntitledLabel(draft.docKind, untitledLabels))
       : meta?.title ??
         tab.path
           .split('/')
           .pop()
           ?.replace(/\.(?:md|ipynb|html?)$/i, '') ??
         tab.path;
-    const tabIsNotebook = meta?.docKind === 'notebook' || tab.path.toLowerCase().endsWith('.ipynb');
-    const tabIsHtml = !tabIsNotebook && (meta?.docKind === 'html' || /\.html?$/i.test(tab.path));
+    const tabIsNotebook =
+      draft?.docKind === 'notebook' || meta?.docKind === 'notebook' || tab.path.toLowerCase().endsWith('.ipynb');
+    const tabIsHtml =
+      !tabIsNotebook &&
+      (draft?.docKind === 'html' || meta?.docKind === 'html' || /\.html?$/i.test(tab.path));
     return { tab, isDraftTab, meta, title, tabIsNotebook, tabIsHtml };
   });
   const titlesSignature = resolvedTabs.map((r) => `${r.tab.path}:${r.tab.pinned ? 1 : 0}:${r.title}`).join('\0');
@@ -222,9 +233,10 @@ export function NoteTabBar({
       <button
         type="button"
         className="icon-btn ne-tab-add"
-        title={t('newNote')}
+        title={onNewTabContextMenu ? t('newNoteOrMenuHint') : t('newNote')}
         aria-label={t('newNote')}
         onClick={onNewTab}
+        onContextMenu={onNewTabContextMenu}
       >
         <Icon name="plus" size={14} />
       </button>

@@ -66,6 +66,8 @@ export interface NotebookViewHandle {
 export interface NotebookViewProps extends NotebookMarkdownLinkHandlers {
   raw: string;
   path: string;
+  /** Optional human-readable path used for client-side export filenames when `path` is a virtual draft ID */
+  displayPath?: string;
   readOnly?: boolean;
   dirty?: boolean;
   compact?: boolean;
@@ -446,6 +448,7 @@ export const NotebookView = forwardRef<NotebookViewHandle, NotebookViewProps>(fu
   {
     raw,
     path,
+    displayPath,
     readOnly = false,
     dirty = false,
     compact = false,
@@ -1093,7 +1096,7 @@ export const NotebookView = forwardRef<NotebookViewHandle, NotebookViewProps>(fu
     }
     const cur = docRef.current;
     if (!cur) return;
-    const stem = basename(path).replace(/\.ipynb$/i, '') || 'notebook';
+    const stem = basename(displayPath || path).replace(/\.ipynb$/i, '') || 'notebook';
     const md = notebookToMarkdown(cur, stem);
     void downloadText(`${stem}.md`, md, 'text/markdown').catch((e) => {
       toast(e instanceof Error ? e.message : String(e), 'error');

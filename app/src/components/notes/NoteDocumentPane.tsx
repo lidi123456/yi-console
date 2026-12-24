@@ -31,9 +31,11 @@ import { computeNoteDiff, mergeFrontmatterWithBody, splitFrontmatter } from './n
 import {
   buildVirtualDraftDetail,
   deriveDraftTabTitle,
+  draftUntitledLabel,
   isDraftNotePath,
   patchDraftFromRaw,
   patchDraftProperties,
+  stripDraftSaveExtension,
   toggleDraftCheckboxLine,
   type NoteDraft,
 } from './noteDrafts';
@@ -117,6 +119,8 @@ export interface NoteDocumentPaneProps {
   onClickStatusBacklinks?: () => void;
   onClickStatusMode?: () => void;
   onNewNote?: () => void;
+  onNewNotebook?: () => void;
+  onNewHtml?: () => void;
 }
 
 export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentPaneProps>(function NoteDocumentPane(
@@ -176,6 +180,8 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
     onClickStatusBacklinks,
     onClickStatusMode,
     onNewNote,
+    onNewNotebook,
+    onNewHtml,
   },
   ref,
 ) {
@@ -448,6 +454,7 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
     const nextKey = `${src}::${vaultId}::${notePath ?? ''}`;
     if (prevTargetKeyRef.current !== nextKey) {
       prevTargetKeyRef.current = nextKey;
+      setEditingCrumbTitle(false);
       void flushPendingSaveAsync();
     }
     void loadDetail(notePath);
@@ -491,6 +498,16 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
     setTitleDraft((cur) => (cur === next ? cur : next));
   }, [activeDetail?.meta.vaultId, activeDetail?.meta.path, activeDetail?.meta.title]);
 
+  // Focus & select breadcrumb rename input reliably once mounted
+  useEffect(() => {
+    if (!editingCrumbTitle) return;
+    const el = crumbInputRef.current;
+    if (el) {
+      el.focus();
+      el.select();
+    }
+  }, [editingCrumbTitle]);
+
   // Focus & select inline title right after instant create / draft creation
   const lastFocusSeqRef = useRef(0);
   useEffect(() => {
@@ -504,10 +521,6 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
       /\.(?:ipynb|html?)$/i.test(activeDetail.meta.path);
     if (isIdeDoc) {
       setEditingCrumbTitle(true);
-      window.requestAnimationFrame(() => {
-        crumbInputRef.current?.focus();
-        crumbInputRef.current?.select();
-      });
       return;
     }
     window.requestAnimationFrame(() => {
@@ -591,8 +604,14 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
   );
 
   const handleNotebookSave = useCallback(() => {
+    const curDraftObj = draftRef.current;
+    if (curDraftObj && onSaveDraft) {
+      notebookRef.current?.flush();
+      onSaveDraft(curDraftObj.id);
+      return;
+    }
     void flushPendingSaveAsync();
-  }, [flushPendingSaveAsync]);
+  }, [flushPendingSaveAsync, onSaveDraft]);
 
   useEffect(() => {
     if (!findOpen || !activeDetail) return;
@@ -703,6 +722,12 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
   // unmount always writes to the original `(src, vaultId, path)` and never corrupts the next note.
   const handleChangeRawForTarget = useCallback(
     (target: { src: string; vaultId: string; path: string; etag: string }, nextRaw: string) => {
+      if (isDraftNotePath(target.path)) {
+        if (onUpdateDraft) {
+          onUpdateDraft(target.path, (cur) => patchDraftFromRaw(cur, nextRaw, { preserveFrontmatterBoundary: false }));
+        }
+        return;
+      }
       const targetKey = `${target.src}::${target.vaultId}::${target.path}`;
       const curDetail = detailRef.current;
       const matchesCurrent =
@@ -741,7 +766,7 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
       }
       handleChangeRaw(nextRaw);
     },
-    [commitSave, handleChangeRaw],
+    [commitSave, handleChangeRaw, onUpdateDraft],
   );
 
   const nbTargetVaultId = activeDetail?.meta.vaultId ?? '';
@@ -929,10 +954,10 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
   };
 
   const isNotebook = Boolean(
-    !isDraft && activeDetail && (activeDetail.meta.docKind === 'notebook' || activeDetail.meta.path.toLowerCase().endsWith('.ipynb')),
+    activeDetail && (activeDetail.meta.docKind === 'notebook' || activeDetail.meta.path.toLowerCase().endsWith('.ipynb')),
   );
   const isHtml = Boolean(
-    !isDraft && !isNotebook && activeDetail && (activeDetail.meta.docKind === 'html' || /\.html?$/i.test(activeDetail.meta.path)),
+    !isNotebook && activeDetail && (activeDetail.meta.docKind === 'html' || /\.html?$/i.test(activeDetail.meta.path)),
   );
 
   // Apply deep-link anchors (heading text, L<N>, cell-N, or cell ID) once per target/seq
@@ -1022,7 +1047,20 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
     () => (activeDetail?.meta.folder ? activeDetail.meta.folder.split('/').filter(Boolean) : []),
     [activeDetail?.meta.folder],
   );
-  const displayCrumbTitle = isDraft && draft ? deriveDraftTabTitle(draft, t('draftUntitledPrefix')) : activeDetail?.meta.title ?? '';
+  const draftUntitledPrefix = draftUntitledLabel(draft?.docKind, {
+    markdown: t('draftUntitledPrefix'),
+    notebook: t('newNotebookTitle'),
+    html: t('newHtmlTitle'),
+  });
+  const displayCrumbTitle = isDraft && draft ? deriveDraftTabTitle(draft, draftUntitledPrefix) : activeDetail?.meta.title ?? '';
+  const draftDisplayPath =
+    isDraft && draft
+      ? (() => {
+          const stem = stripDraftSaveExtension(displayCrumbTitle, draft.docKind) || displayCrumbTitle;
+          const ext = draft.docKind === 'notebook' ? 'ipynb' : draft.docKind === 'html' ? 'html' : 'md';
+          return `${draft.folder ? `${draft.folder}/` : ''}${stem}.${ext}`;
+        })()
+      : undefined;
 
   const isReadOnlyMode = editorMode === 'read';
   const modeLabel =
@@ -1065,10 +1103,24 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
           <div className="ne-empty">
             <Icon name="note" size={28} />
             <p>{t('selectNoteHint', { mod: MOD })}</p>
-            {onNewNote && (
-              <button type="button" className="btn soft small" onClick={onNewNote}>
-                <Icon name="plus" size={13} /> {t('newNote')}
-              </button>
+            {(onNewNote || onNewNotebook || onNewHtml) && (
+              <div className="ne-empty-actions">
+                {onNewNote && (
+                  <button type="button" className="btn soft small" onClick={onNewNote}>
+                    <Icon name="plus" size={13} /> {t('newNote')}
+                  </button>
+                )}
+                {onNewNotebook && (
+                  <button type="button" className="btn soft small" onClick={onNewNotebook}>
+                    <Icon name="code" size={13} /> {t('docKindNotebook')}
+                  </button>
+                )}
+                {onNewHtml && (
+                  <button type="button" className="btn soft small" onClick={onNewHtml}>
+                    <Icon name="globe" size={13} /> {t('docKindHtml')}
+                  </button>
+                )}
+              </div>
             )}
           </div>
         </>
@@ -1152,9 +1204,18 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
                   type="text"
                   className="ne-crumb-input"
                   value={titleDraft}
-                  placeholder={t('titlePlaceholder')}
+                  placeholder={isDraft ? draftUntitledPrefix : t('titlePlaceholder')}
                   aria-label={t('titlePlaceholder')}
-                  onChange={(e) => setTitleDraft(e.target.value)}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setTitleDraft(nextVal);
+                    if (isDraft && draft && onUpdateDraft) {
+                      const clean = nextVal.replace(/\r?\n/g, ' ');
+                      onUpdateDraft(draft.id, (cur) =>
+                        cur.title === clean ? cur : { ...cur, title: clean, dirty: true, updatedAt: Date.now() },
+                      );
+                    }
+                  }}
                   onBlur={() => {
                     setEditingCrumbTitle(false);
                     void commitInlineTitle();
@@ -1167,7 +1228,7 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
                       void commitInlineTitle();
                     } else if (e.key === 'Escape') {
                       e.preventDefault();
-                      setTitleDraft(activeDetail.meta.title);
+                      if (!isDraft) setTitleDraft(activeDetail.meta.title);
                       setEditingCrumbTitle(false);
                     }
                   }}
@@ -1176,7 +1237,7 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
                 <button
                   type="button"
                   className="ne-crumb-btn ne-crumb-cur truncate hide-mobile"
-                  title={activeDetail.meta.path}
+                  title={isDraft ? displayCrumbTitle : activeDetail.meta.path}
                   onClick={() => {
                     if (isNotebook || isHtml) {
                       setEditingCrumbTitle(true);
@@ -1424,74 +1485,91 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
                   key={`${activeDetail.meta.vaultId}::${activeDetail.meta.path}`}
                   raw={activeDetail.raw}
                   path={activeDetail.meta.path}
+                  displayPath={draftDisplayPath}
                   compact={isSplit || narrow}
                   viewMode={notebookMode}
                   onViewModeChange={onNotebookModeChange}
                   hideModeToggle={notebookMode !== undefined}
-                  backlinkCount={activeDetail.backlinks.length}
-                  onClickBacklinks={onClickStatusBacklinks}
+                  backlinkCount={isDraft ? undefined : activeDetail.backlinks.length}
+                  onClickBacklinks={isDraft ? undefined : onClickStatusBacklinks}
                   onChange={handleNotebookChange}
                   onSave={handleNotebookSave}
-                  dirty={saveState === 'conflict'}
-                  onLoadOutput={handleNotebookLoadOutput}
-                  onLoadFullRaw={async () => {
-                    notebookRef.current?.flush();
-                    const curDraft = draftRawRef.current;
-                    if (
-                      curDraft &&
-                      curDraft.src === src &&
-                      curDraft.vaultId === activeDetail.meta.vaultId &&
-                      curDraft.path === activeDetail.meta.path
-                    ) {
-                      const flushed = await flushPendingSaveAsync();
-                      const stillDirty = draftRawRef.current;
-                      if (
-                        !flushed &&
-                        stillDirty &&
-                        stillDirty.src === src &&
-                        stillDirty.vaultId === activeDetail.meta.vaultId &&
-                        stillDirty.path === activeDetail.meta.path
-                      ) {
-                        return null;
-                      }
-                    }
-                    const full = await notesCall<NoteDetail>(
-                      'notes.get',
-                      { vaultId: activeDetail.meta.vaultId, path: activeDetail.meta.path, includeFullRaw: true },
-                      src,
-                    );
-                    return full.raw;
-                  }}
-                  onConflictReload={() => {
-                    const hasPendingNb = Boolean(notebookRef.current?.isDirty());
-                    notebookRef.current?.flush();
-                    const curDraft = draftRawRef.current;
-                    if (
-                      hasPendingNb ||
-                      (curDraft &&
-                        curDraft.src === src &&
-                        curDraft.vaultId === activeDetail.meta.vaultId &&
-                        curDraft.path === activeDetail.meta.path)
-                    ) {
-                      setSaveState('conflict');
-                      return;
-                    }
-                    void loadDetail(activeDetail.meta.path, true);
-                  }}
-                  onResolveImage={(rel) => loadNoteAssetUrl(activeDetail.meta.vaultId, rel, activeDetail.meta.path, src)}
-                  onExportMarkdown={async () => {
-                    try {
-                      await flushPendingSaveAsync();
+                  dirty={!isDraft && saveState === 'conflict'}
+                  onLoadOutput={isDraft ? undefined : handleNotebookLoadOutput}
+                  onLoadFullRaw={
+                    isDraft
+                      ? undefined
+                      : async () => {
+                          notebookRef.current?.flush();
+                          const curDraft = draftRawRef.current;
+                          if (
+                            curDraft &&
+                            curDraft.src === src &&
+                            curDraft.vaultId === activeDetail.meta.vaultId &&
+                            curDraft.path === activeDetail.meta.path
+                          ) {
+                            const flushed = await flushPendingSaveAsync();
+                            const stillDirty = draftRawRef.current;
+                            if (
+                              !flushed &&
+                              stillDirty &&
+                              stillDirty.src === src &&
+                              stillDirty.vaultId === activeDetail.meta.vaultId &&
+                              stillDirty.path === activeDetail.meta.path
+                            ) {
+                              return null;
+                            }
+                          }
+                          const full = await notesCall<NoteDetail>(
+                            'notes.get',
+                            { vaultId: activeDetail.meta.vaultId, path: activeDetail.meta.path, includeFullRaw: true },
+                            src,
+                          );
+                          return full.raw;
+                        }
+                  }
+                  onConflictReload={
+                    isDraft
+                      ? undefined
+                      : () => {
+                          const hasPendingNb = Boolean(notebookRef.current?.isDirty());
+                          notebookRef.current?.flush();
+                          const curDraft = draftRawRef.current;
+                          if (
+                            hasPendingNb ||
+                            (curDraft &&
+                              curDraft.src === src &&
+                              curDraft.vaultId === activeDetail.meta.vaultId &&
+                              curDraft.path === activeDetail.meta.path)
+                          ) {
+                            setSaveState('conflict');
+                            return;
+                          }
+                          void loadDetail(activeDetail.meta.path, true);
+                        }
+                  }
+                  onResolveImage={
+                    isDraft
+                      ? undefined
+                      : (rel) => loadNoteAssetUrl(activeDetail.meta.vaultId, rel, activeDetail.meta.path, src)
+                  }
+                  onExportMarkdown={
+                    isDraft
+                      ? undefined
+                      : async () => {
+                          try {
+                            await flushPendingSaveAsync();
                       const res = await notesCall<{ note: NoteDetail }>(
-                        'notes.notebook.exportMarkdown',
-                        { vaultId: activeDetail.meta.vaultId, path: activeDetail.meta.path },
-                        src,
-                      );
-                      onOpenNote(res.note.meta.path, { newTab: true });
-                    } catch (e) {
-                      errorToast(e);
-                    }
-                  }}
+                              'notes.notebook.exportMarkdown',
+                              { vaultId: activeDetail.meta.vaultId, path: activeDetail.meta.path },
+                              src,
+                            );
+                            onOpenNote(res.note.meta.path, { newTab: true });
+                          } catch (e) {
+                            errorToast(e);
+                          }
+                        }
+                  }
                   onOpenWikilink={(target) => onOpenWikilink(target)}
                   onQuoteCell={(cellIndex, text, cellType) =>
                     onAskAiSelection({
@@ -1502,8 +1580,8 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
                   }
                   jumpCellIndex={nbJump?.cellIndex ?? null}
                   jumpSeq={nbJump?.seq ?? 0}
-                  pendingRaw={pendingProposedRaw}
-                  pendingSummary={pendingWrite?.summary}
+                  pendingRaw={isDraft ? null : pendingProposedRaw}
+                  pendingSummary={isDraft ? undefined : pendingWrite?.summary}
                   onAcceptPending={onAcceptAllPending}
                   onRejectPending={onRejectAllPending}
                 />
@@ -1518,12 +1596,13 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
                   key={`${activeDetail.meta.vaultId}::${activeDetail.meta.path}`}
                   raw={activeDetail.raw}
                   path={activeDetail.meta.path}
+                  displayPath={draftDisplayPath}
                   compact={isSplit || narrow}
                   mode={htmlMode}
                   onModeChange={onHtmlModeChange}
                   hideModeBar={htmlMode !== undefined}
-                  backlinkCount={activeDetail.backlinks.length}
-                  onClickBacklinks={onClickStatusBacklinks}
+                  backlinkCount={isDraft ? undefined : activeDetail.backlinks.length}
+                  onClickBacklinks={isDraft ? undefined : onClickStatusBacklinks}
                   onChange={handleChangeRaw}
                   onSave={handleNotebookSave}
                   onQuoteHtml={(snippet, range) =>
@@ -1533,8 +1612,8 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
                       text: snippet,
                     })
                   }
-                  pendingRaw={pendingProposedRaw}
-                  pendingSummary={pendingWrite?.summary}
+                  pendingRaw={isDraft ? null : pendingProposedRaw}
+                  pendingSummary={isDraft ? undefined : pendingWrite?.summary}
                   onAcceptPending={onAcceptAllPending}
                   onRejectPending={onRejectAllPending}
                 />

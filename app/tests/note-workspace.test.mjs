@@ -34,11 +34,15 @@ import {
 } from '../src/components/notes/noteMarkdown.ts';
 import { highlightSearchMatches } from '../src/components/notes/noteSearch.ts';
 import {
+  buildDefaultHtmlDraftRaw,
+  buildDefaultNotebookDraftRaw,
   buildVirtualDraftDetail,
   createDraft,
   deriveDraftDefaultSaveTitle,
   deriveDraftTabTitle,
   draftToRawMarkdown,
+  draftUntitledLabel,
+  extractHtmlDraftHeadings,
   getDraft,
   getRememberedDraftPath,
   isDraftNotePath,
@@ -50,6 +54,7 @@ import {
   resetDraftStoreForTests,
   serializeDraftFrontmatter,
   setRememberedDraftPath,
+  stripDraftSaveExtension,
   stripFrontmatterKeys,
   toggleDraftCheckboxLine,
   updateDraft,
@@ -686,5 +691,113 @@ describe('noteDrafts in-memory unsaved draft model & tab protection', () => {
     assert.match(out, /- Plain item 2/);
     assert.match(out, /- \[x\] Task item 2/);
     assert.equal(out.match(/- \[[ x]\]/g)?.length, 2);
+  });
+
+  it('supports unsaved in-memory drafts for Notebook (.ipynb) and HTML (.html) with outlines and smart titles', () => {
+    resetDraftStoreForTests();
+
+    const labels = { markdown: 'Untitled', notebook: 'Untitled Notebook', html: 'Untitled HTML' };
+    assert.equal(draftUntitledLabel('markdown', labels), 'Untitled');
+    assert.equal(draftUntitledLabel('notebook', labels), 'Untitled Notebook');
+    assert.equal(draftUntitledLabel('html', labels), 'Untitled HTML');
+
+    assert.equal(stripDraftSaveExtension('Benchmark.ipynb', 'notebook'), 'Benchmark');
+    assert.equal(stripDraftSaveExtension('Dashboard.HTML', 'html'), 'Dashboard');
+    assert.equal(stripDraftSaveExtension('Notes.md', 'markdown'), 'Notes');
+
+    // 1. Blank Notebook draft starts clean with valid nbformat 4.5 JSON and zero frontmatter pollution
+    const nbDraft = createDraft({ src: '', vaultId: 'default', docKind: 'notebook', folder: 'Benchmarks' });
+    assert.equal(nbDraft.docKind, 'notebook');
+    assert.equal(nbDraft.dirty, false);
+    assert.equal(nbDraft.frontmatterPrefix, '');
+    assert.equal(nbDraft.body, '');
+    assert.equal(nbDraft.raw, buildDefaultNotebookDraftRaw('python'));
+    assert.equal(deriveDraftTabTitle(nbDraft, labels.notebook), 'Untitled Notebook 1');
+    assert.equal(deriveDraftDefaultSaveTitle(nbDraft, labels.notebook), 'Untitled Notebook 1');
+
+    const nbInitialDetail = buildVirtualDraftDetail(nbDraft);
+    assert.equal(nbInitialDetail.meta.docKind, 'notebook');
+    assert.equal(nbInitialDetail.meta.cellCount, 0);
+    assert.equal(nbInitialDetail.meta.kernelLang, 'python');
+    assert.deepEqual(nbInitialDetail.outline, []);
+
+    // Editing Notebook draft raw updates cells & outline without touching YAML frontmatter
+    const editedNbJson = JSON.stringify(
+      {
+        nbformat: 4,
+        nbformat_minor: 5,
+        metadata: { kernelspec: { display_name: 'Python 3', language: 'python', name: 'python3' } },
+        cells: [
+          { id: 'c0', cell_type: 'markdown', metadata: {}, source: ['# Latency Analysis\n', 'P99 breakdown'] },
+          { id: 'c1', cell_type: 'code', metadata: {}, source: ['print(1 + 1)'], outputs: [] },
+        ],
+      },
+      null,
+      2,
+    );
+    const nbEdited = patchDraftFromRaw(nbDraft, editedNbJson);
+    assert.equal(nbEdited.dirty, true);
+    assert.equal(nbEdited.frontmatterPrefix, '');
+    assert.equal(nbEdited.body, '');
+    assert.equal(deriveDraftDefaultSaveTitle(nbEdited, labels.notebook), 'Latency Analysis');
+
+    const nbDetail = buildVirtualDraftDetail(nbEdited);
+    assert.equal(nbDetail.meta.cellCount, 2);
+    assert.equal(nbDetail.outline.length, 1);
+    assert.equal(nbDetail.outline[0].text, 'Latency Analysis');
+    assert.equal(nbDetail.outline[0].line, 1);
+
+    // 2. Blank HTML draft starts with clean HTML5 starter template and falls back to localized untitled label
+    const htmlDraft = createDraft({ src: '', vaultId: 'default', docKind: 'html', folder: 'Demos' });
+    assert.equal(htmlDraft.docKind, 'html');
+    assert.equal(htmlDraft.dirty, false);
+    assert.equal(htmlDraft.raw, buildDefaultHtmlDraftRaw());
+    assert.equal(deriveDraftTabTitle(htmlDraft, labels.html), 'Untitled HTML 2');
+    assert.equal(deriveDraftDefaultSaveTitle(htmlDraft, labels.html), 'Untitled HTML 2');
+
+    // Editing HTML draft extracts headings (skipping <script>/<style>/<svg>) and derives smart save title from <title>/<h1>
+    const customHtml = [
+      '<!doctype html>',
+      '<html>',
+      '<head>',
+      '  <title>Q4 Capacity Dashboard</title>',
+      '  <style>/* <h1>Not a heading</h1> */</style>',
+      '</head>',
+      '<body>',
+      '  <h1>Q4 Capacity Dashboard</h1>',
+      '  <script>const s = "<h2>Ignored</h2>";</script>',
+      '  <h2>Cluster Breakdown</h2>',
+      '</body>',
+      '</html>',
+    ].join('\n');
+    const htmlEdited = patchDraftFromRaw(htmlDraft, customHtml);
+    assert.equal(htmlEdited.dirty, true);
+    assert.equal(deriveDraftDefaultSaveTitle(htmlEdited, labels.html), 'Q4 Capacity Dashboard');
+
+    const htmlHeadings = extractHtmlDraftHeadings(customHtml);
+    assert.deepEqual(
+      htmlHeadings.map((h) => ({ level: h.level, text: h.text })),
+      [
+        { level: 1, text: 'Q4 Capacity Dashboard' },
+        { level: 2, text: 'Cluster Breakdown' },
+      ],
+    );
+    const htmlDetail = buildVirtualDraftDetail(htmlEdited);
+    assert.equal(htmlDetail.meta.docKind, 'html');
+    assert.equal(htmlDetail.outline.length, 2);
+
+    // Editing only <h1> while keeping the starter <title>Untitled HTML</title> must still derive title from <h1>
+    const h1OnlyHtml = buildDefaultHtmlDraftRaw().replace(
+      '<h1>Untitled HTML</h1>',
+      '<h1>Latency Heatmap</h1>',
+    );
+    const htmlH1Only = patchDraftFromRaw(htmlDraft, h1OnlyHtml);
+    assert.equal(deriveDraftDefaultSaveTitle(htmlH1Only, labels.html), 'Latency Heatmap');
+
+    // Non-markdown drafts ignore property patching cleanly
+    assert.equal(patchDraftProperties(htmlEdited, { status: 'todo' }), htmlEdited);
+    assert.equal(patchDraftProperties(nbEdited, { status: 'todo' }), nbEdited);
+
+    resetDraftStoreForTests();
   });
 });

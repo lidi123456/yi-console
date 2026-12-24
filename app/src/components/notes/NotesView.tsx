@@ -19,6 +19,7 @@ import {
   refreshNotesBootstrap,
   useNotesState,
   type NoteDetail,
+  type NoteDocKind,
   type NoteMeta,
   type NotesListResult,
   type NoteStatus,
@@ -36,9 +37,11 @@ import { NoteRightDock } from './NoteRightDock';
 import { splitFrontmatter } from './noteDiff';
 import { buildPromoteSessionBody } from './noteCopilotContext';
 import {
+  buildDefaultHtmlDraftRaw,
   createDraft,
   deriveDraftDefaultSaveTitle,
   deriveDraftTabTitle,
+  draftUntitledLabel,
   getDraft,
   getDraftStoreVersion,
   getRememberedDraftPath,
@@ -46,6 +49,7 @@ import {
   listDraftsForVault,
   removeDraft,
   setRememberedDraftPath,
+  stripDraftSaveExtension,
   stripFrontmatterKeys,
   subscribeDrafts,
   updateDraft,
@@ -86,6 +90,7 @@ import { usePendingNoteWrites } from './workspace/usePendingNoteWrites';
 import {
   openDocumentOverflowMenu,
   openFolderItemContextMenu,
+  openNewItemMenu,
   openNoteItemContextMenu,
   openSortFilterMenu,
   openTabItemContextMenu,
@@ -729,20 +734,36 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
     }
   }, []);
 
+  const draftPrefixFor = useCallback(
+    (docKind: NoteDocKind | undefined) =>
+      draftUntitledLabel(docKind, {
+        markdown: t('draftUntitledPrefix'),
+        notebook: t('newNotebookTitle'),
+        html: t('newHtmlTitle'),
+      }),
+    [],
+  );
+
   const handleSaveDraft = useCallback(
     async (draftId: string, opts?: { closeAfterSave?: boolean }): Promise<string | null> => {
-      if (savingDraftRef.current.has(draftId)) return null;
-      const draft = getDraft(draftId);
-      if (!draft) return null;
+      if (savingDraftRef.current.has(draftId) || !getDraft(draftId)) return null;
 
-      // Acquire re-entrancy lock BEFORE askText so double-clicks / duplicate Ctrl+S cannot stack modals
+      // Acquire re-entrancy lock synchronously BEFORE any await (flush/askText) so rapid double-clicks
+      // or repeated Ctrl+S cannot create duplicate files or clobber the global dialog.
       savingDraftRef.current.add(draftId);
       setSavingDraftIds(Array.from(savingDraftRef.current));
       try {
-        let title = draft.title.replace(/\r?\n/g, ' ').trim();
+        await Promise.all([
+          primaryPaneRef.current?.flushPendingSaveAsync(),
+          secondaryPaneRef.current?.flushPendingSaveAsync(),
+        ]);
+        const draft = getDraft(draftId);
+        if (!draft) return null;
+
+        let title = stripDraftSaveExtension(draft.title.replace(/\r?\n/g, ' '), draft.docKind) || draft.title.replace(/\r?\n/g, ' ').trim();
         let folderOverride: string | null = null;
         if (!title) {
-          const suggested = deriveDraftDefaultSaveTitle(draft, t('draftUntitledPrefix'));
+          const suggested = deriveDraftDefaultSaveTitle(draft, draftPrefixFor(draft.docKind));
           const folderLabel = draft.folder || t('vaultRoot');
           const entered = (
             await askText({
@@ -760,27 +781,36 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
             .filter(Boolean);
           if (segments.length === 0) return null;
           if (segments.length >= 2) {
-            title = segments.pop()!;
+            const rawLeaf = segments.pop()!;
+            title = stripDraftSaveExtension(rawLeaf, draft.docKind) || rawLeaf;
             const prefix = segments.join('/');
             folderOverride = draft.folder ? `${draft.folder}/${prefix}` : prefix;
           } else {
-            title = segments[0];
+            title = stripDraftSaveExtension(segments[0], draft.docKind) || segments[0];
           }
         }
 
+        await Promise.all([
+          primaryPaneRef.current?.flushPendingSaveAsync(),
+          secondaryPaneRef.current?.flushPendingSaveAsync(),
+        ]);
         const latest = getDraft(draftId);
         if (!latest) return null;
         const targetFolder = folderOverride ?? latest.folder;
 
-        // Pass `raw` directly so horizontal `---` rules and custom Source-mode YAML comments/nesting are preserved losslessly
-        let sentRaw = latest.raw;
+        // Pass `raw` directly so horizontal `---` rules, custom YAML, Notebook JSON, and HTML edits are preserved losslessly.
+        // For an untouched HTML draft, omit `raw` so the backend fills the user's chosen title into `<title>` and `<h1>`.
+        const initialDraftRaw = latest.raw;
+        const useBackendHtmlTemplate =
+          latest.docKind === 'html' && initialDraftRaw === buildDefaultHtmlDraftRaw();
         const res = await notesCall<{ note: NoteDetail }>(
           'notes.create',
           {
             vaultId: latest.vaultId,
             folder: targetFolder,
             title,
-            raw: sentRaw,
+            docKind: latest.docKind,
+            ...(useBackendHtmlTemplate ? {} : { raw: initialDraftRaw }),
           },
           latest.src,
         );
@@ -788,9 +818,14 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
         const savedPath = savedNote.meta.path;
 
         // Flush any edits made while `notes.create` was in flight so no keystrokes are silently dropped
+        let lastFlushedDraftRaw = initialDraftRaw;
         for (let pass = 0; pass < 5; pass++) {
+          await Promise.all([
+            primaryPaneRef.current?.flushPendingSaveAsync(),
+            secondaryPaneRef.current?.flushPendingSaveAsync(),
+          ]);
           const curDraft = getDraft(draftId);
-          if (!curDraft || curDraft.raw === sentRaw) break;
+          if (!curDraft || curDraft.raw === lastFlushedDraftRaw) break;
           const nextRaw = curDraft.raw;
           const patched = await notesCall<{ note: NoteDetail }>(
             'notes.save',
@@ -803,7 +838,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
             latest.src,
           );
           savedNote = patched.note;
-          sentRaw = nextRaw;
+          lastFlushedDraftRaw = nextRaw;
         }
 
         if (targetFolder) expandFolderPath(targetFolder);
@@ -824,19 +859,24 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
         setSavingDraftIds(Array.from(savingDraftRef.current));
       }
     },
-    [expandFolderPath, registerLocalNote, removeTabImmediately, propagatePathRename],
+    [draftPrefixFor, expandFolderPath, registerLocalNote, removeTabImmediately, propagatePathRename],
   );
 
   const handleCloseTab = useCallback(
     async (targetPath: string) => {
       if (isDraftNotePath(targetPath)) {
         if (savingDraftRef.current.has(targetPath)) return;
+        await Promise.all([
+          primaryPaneRef.current?.flushPendingSaveAsync(),
+          secondaryPaneRef.current?.flushPendingSaveAsync(),
+        ]);
+        if (savingDraftRef.current.has(targetPath)) return;
         const draft = getDraft(targetPath);
         if (!draft) {
           removeTabImmediately(targetPath);
           return;
         }
-        const title = deriveDraftTabTitle(draft, t('draftUntitledPrefix'));
+        const title = deriveDraftTabTitle(draft, draftPrefixFor(draft.docKind));
         const choice = await askChoice({
           title: t('draftCloseTitle', { title }),
           message: t('draftCloseMessage'),
@@ -844,7 +884,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
           secondaryText: t('draftDontSave'),
           secondaryDanger: true,
         });
-        if (choice === 'cancel') return;
+        if (choice === 'cancel' || savingDraftRef.current.has(targetPath)) return;
         if (choice === 'secondary') {
           removeDraft(targetPath);
           removeTabImmediately(targetPath);
@@ -855,11 +895,15 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
       }
       removeTabImmediately(targetPath);
     },
-    [handleSaveDraft, removeTabImmediately],
+    [draftPrefixFor, handleSaveDraft, removeTabImmediately],
   );
 
   const handleBulkCloseTabs = useCallback(
     async (mode: 'others' | 'right', anchorPath: string) => {
+      await Promise.all([
+        primaryPaneRef.current?.flushPendingSaveAsync(),
+        secondaryPaneRef.current?.flushPendingSaveAsync(),
+      ]);
       const curTabs = tabsRef.current;
       const preview =
         mode === 'others'
@@ -876,7 +920,9 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
       if (closingDrafts.length > 0) {
         const title =
           closingDrafts.length === 1
-            ? t('draftCloseTitle', { title: deriveDraftTabTitle(closingDrafts[0], t('draftUntitledPrefix')) })
+            ? t('draftCloseTitle', {
+                title: deriveDraftTabTitle(closingDrafts[0], draftPrefixFor(closingDrafts[0].docKind)),
+              })
             : t('draftCloseMultiTitle', { count: closingDrafts.length });
         const choice = await askChoice({
           title,
@@ -936,7 +982,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
         }
       }
     },
-    [handleSaveDraft],
+    [draftPrefixFor, handleSaveDraft],
   );
 
   const handleReopenClosedTab = useCallback(() => {
@@ -1198,18 +1244,20 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
     });
   }, [activePath]);
 
-  // Unsaved in-memory draft creation (for +, Explorer +, Folder +, Mobile FAB, and Templates)
+  // Unsaved in-memory draft creation (for Markdown, Notebook, HTML, Folder +, Mobile FAB, and Templates)
   const openNewDraft = useCallback(
     (opts?: {
+      docKind?: NoteDocKind;
       folder?: string;
       title?: string;
       body?: string;
       properties?: Record<string, unknown>;
       frontmatterPrefix?: string;
     }) => {
+      const docKind: NoteDocKind = opts?.docKind ?? 'markdown';
       const folder = opts?.folder !== undefined ? opts.folder : scope.kind === 'folder' ? scope.folder : '';
-      let properties: Record<string, unknown> | undefined = opts?.properties;
-      if (properties === undefined) {
+      let properties: Record<string, unknown> | undefined = docKind === 'markdown' ? opts?.properties : undefined;
+      if (docKind === 'markdown' && properties === undefined) {
         const inherited: Record<string, unknown> = {};
         if (scope.kind === 'todos') inherited.status = 'todo';
         if (scope.kind === 'project') inherited.project = scope.project;
@@ -1220,65 +1268,47 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
       const draft = createDraft({
         src,
         vaultId,
+        docKind,
         folder,
         title: opts?.title ?? '',
         body: opts?.body ?? '',
         properties,
         frontmatterPrefix: opts?.frontmatterPrefix,
       });
-      // Creating a new draft while in Read mode must exit Read mode so title and body are immediately editable
-      setEditorMode((cur) => {
-        if (cur !== 'read') return cur;
-        lsSet('notes-ed-mode', 'live');
-        return 'live';
-      });
+      if (docKind === 'notebook') {
+        setNotebookMode('notebook');
+      } else if (docKind === 'html') {
+        // Opening a brand-new HTML draft should expose source editing immediately:
+        // force Source under compact (narrow / split-pane) layouts where Split degrades to Preview,
+        // and promote Preview -> Split on standard desktop layouts.
+        setHtmlMode((cur) =>
+          narrow || effectiveSplit ? (cur === 'source' ? cur : 'source') : cur === 'preview' ? 'split' : cur,
+        );
+      } else {
+        // Creating a new Markdown draft while in Read mode must exit Read mode so title and body are immediately editable
+        setEditorMode((cur) => {
+          if (cur !== 'read') return cur;
+          lsSet('notes-ed-mode', 'live');
+          return 'live';
+        });
+      }
       setFocusTitleSignal({ path: draft.id, seq: Date.now() });
       setActivePane('primary');
       openNote(draft.id, { newTab: true, pane: 'primary' });
     },
-    [scope, src, vaultId, openNote],
+    [scope, src, vaultId, narrow, effectiveSplit, openNote],
   );
 
   const handleInstantCreate = (folderOverride?: string) => {
-    openNewDraft({ folder: folderOverride });
+    openNewDraft({ folder: folderOverride, docKind: 'markdown' });
   };
 
-  const handleCreateNotebook = async (folderOverride?: string) => {
-    try {
-      const folder = folderOverride ?? (scope.kind === 'folder' ? scope.folder : '');
-      if (scope.kind === 'trash') setScope({ kind: 'all' });
-      const res = await notesCall<{ note: NoteDetail }>(
-        'notes.create',
-        { vaultId, folder, title: t('newNotebookTitle'), docKind: 'notebook' },
-        src,
-      );
-      if (folder) expandFolderPath(folder);
-      registerLocalNote(res.note.meta);
-      setFocusTitleSignal({ path: res.note.meta.path, seq: Date.now() });
-      setActivePane('primary');
-      openNote(res.note.meta.path, { newTab: true, pane: 'primary' });
-    } catch (e) {
-      errorToast(e);
-    }
+  const handleCreateNotebook = (folderOverride?: string) => {
+    openNewDraft({ folder: folderOverride, docKind: 'notebook' });
   };
 
-  const handleCreateHtml = async (folderOverride?: string) => {
-    try {
-      const folder = folderOverride ?? (scope.kind === 'folder' ? scope.folder : '');
-      if (scope.kind === 'trash') setScope({ kind: 'all' });
-      const res = await notesCall<{ note: NoteDetail }>(
-        'notes.create',
-        { vaultId, folder, title: t('newHtmlTitle'), docKind: 'html' },
-        src,
-      );
-      if (folder) expandFolderPath(folder);
-      registerLocalNote(res.note.meta);
-      setFocusTitleSignal({ path: res.note.meta.path, seq: Date.now() });
-      setActivePane('primary');
-      openNote(res.note.meta.path, { newTab: true, pane: 'primary' });
-    } catch (e) {
-      errorToast(e);
-    }
+  const handleCreateHtml = (folderOverride?: string) => {
+    openNewDraft({ folder: folderOverride, docKind: 'html' });
   };
 
   const activeVault = vaults.find((v) => v.id === vaultId) ?? vaults[0];
@@ -1630,7 +1660,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
   };
 
   const activeDocKind: 'notebook' | 'html' | 'markdown' = (() => {
-    const k = activeDetail?.meta.docKind;
+    const k = activeDetail?.meta.docKind ?? (activePath ? draftById.get(activePath)?.docKind : undefined);
     if (k === 'notebook') return 'notebook';
     if (k === 'html') return 'html';
     const p = (activeDetail?.meta.path ?? activePath ?? '').toLowerCase();
@@ -1779,8 +1809,8 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
                 emptyingTrash={emptyingTrash}
                 onOpenVaultMenu={openVaultMenu}
                 onInstantCreate={handleInstantCreate}
-                onCreateNotebook={(f) => void handleCreateNotebook(f)}
-                onCreateHtml={(f) => void handleCreateHtml(f)}
+                onCreateNotebook={(f) => handleCreateNotebook(f)}
+                onCreateHtml={(f) => handleCreateHtml(f)}
                 onCreateFolder={(parent) => void handleCreateFolder(parent)}
                 onRevealActiveNote={revealActiveNoteInTree}
                 onQueryChange={setQuery}
@@ -1826,8 +1856,8 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
                   openFolderItemContextMenu(e, folder, {
                     isExpanded: expandedSet.has(folder.path),
                     onInstantCreate: (fp) => handleInstantCreate(fp),
-                    onCreateNotebook: (fp) => void handleCreateNotebook(fp),
-                    onCreateHtml: (fp) => void handleCreateHtml(fp),
+                    onCreateNotebook: (fp) => handleCreateNotebook(fp),
+                    onCreateHtml: (fp) => handleCreateHtml(fp),
                     onCreateFolder: (fp) => void handleCreateFolder(fp),
                     onRenameFolder: (f) => void handleRenameFolder(f),
                     onToggleExpanded: toggleFolderExpanded,
@@ -1886,6 +1916,13 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
                     })
                   }
                   onInstantCreate={() => handleInstantCreate()}
+                  onOpenNewTabMenu={(e) =>
+                    openNewItemMenu(e, {
+                      onInstantCreate: () => handleInstantCreate(),
+                      onCreateNotebook: () => handleCreateNotebook(),
+                      onCreateHtml: () => handleCreateHtml(),
+                    })
+                  }
                   onToggleSplit={toggleSplitView}
                   onToggleRightDock={toggleRightDock}
                 />
@@ -1987,6 +2024,8 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
                       setModePersisted(editorMode === 'live' ? 'source' : editorMode === 'source' ? 'read' : 'live')
                     }
                     onNewNote={() => handleInstantCreate()}
+                    onNewNotebook={() => handleCreateNotebook()}
+                    onNewHtml={() => handleCreateHtml()}
                   />
                 </div>
 

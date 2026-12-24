@@ -17,6 +17,7 @@ import type { NotesNavMode, NoteTreeFolder, NoteTreeModel, TimelineDensity, Time
 import { highlightSearchMatches } from '../noteSearch';
 import type { NotePaneId } from '../noteWorkspace';
 import { NOTE_DRAG_MIME, STATUS_DOT, timeGroupLabel, type ScopeFilter } from './workspaceState';
+import { openNewItemMenu } from './workspaceMenus';
 
 const t = getT('notes');
 
@@ -256,6 +257,14 @@ export function NoteSidebarPane({
               e.stopPropagation();
               onInstantCreate(folder.path);
             }}
+            onContextMenu={(e) => {
+              e.stopPropagation();
+              openNewItemMenu(e, {
+                onInstantCreate: () => onInstantCreate(folder.path),
+                onCreateNotebook: () => onCreateNotebook(folder.path),
+                onCreateHtml: () => onCreateHtml(folder.path),
+              });
+            }}
           >
             <Icon name="plus" size={12} />
           </button>
@@ -386,30 +395,21 @@ export function NoteSidebarPane({
         </button>
         <button
           type="button"
-          className="icon-btn"
-          title={t('newNote')}
-          aria-label={t('newNote')}
-          onClick={() => onInstantCreate()}
+          className="icon-btn nl-new-menu-btn"
+          title={t('newItemMenu')}
+          aria-label={t('newItemMenu')}
+          aria-haspopup="menu"
+          onClick={(e) =>
+            openNewItemMenu(e, {
+              onInstantCreate: () => onInstantCreate(),
+              onCreateNotebook: () => onCreateNotebook(),
+              onCreateHtml: () => onCreateHtml(),
+              anchorBottom: true,
+            })
+          }
         >
-          <Icon name="plus" size={15} />
-        </button>
-        <button
-          type="button"
-          className="icon-btn"
-          title={t('newNotebook')}
-          aria-label={t('newNotebook')}
-          onClick={() => onCreateNotebook()}
-        >
-          <Icon name="code" size={14} />
-        </button>
-        <button
-          type="button"
-          className="icon-btn"
-          title={t('newHtml')}
-          aria-label={t('newHtml')}
-          onClick={() => onCreateHtml()}
-        >
-          <Icon name="globe" size={14} />
+          <Icon name="plus" size={14} />
+          <Icon name="down" size={10} />
         </button>
         <button
           type="button"

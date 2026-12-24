@@ -264,6 +264,12 @@
   flex: none;
 }
 
+.nl-new-menu-btn {
+  width: auto;
+  padding: 0 5px;
+  gap: 2px;
+}
+
 .nv-vault-inline {
   display: inline-flex;
   align-items: center;
@@ -1030,6 +1036,15 @@
   gap: 10px;
   color: var(--text-3);
   font-size: 13px;
+}
+
+.ne-empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 2px;
 }
 
 .ne-toolbar {

@@ -4,28 +4,32 @@
 // Drafts survive in-session view switches (Notes <-> Chat) without touching local disk or localStorage
 // until the user explicitly saves them.
 
-import type { NoteDetail, NotePriority, NoteStatus, OutlineHeading } from '../../notes';
+import type { NoteDetail, NoteDocKind, NotePriority, NoteStatus, OutlineHeading } from '../../notes';
+import { extractNotebookOutline, getNotebookLanguage, parseNotebook } from '../notebook/nbModel.ts';
 import { splitFrontmatter } from './noteDiff.ts';
 import { extractNoteHeadings } from './noteSearch.ts';
 
 export const DRAFT_PATH_PREFIX = '__draft__:';
+export const DEFAULT_HTML_PLACEHOLDER_TITLE = 'Untitled HTML';
 
 export interface NoteDraft {
   /** Virtual note path, always `${DRAFT_PATH_PREFIX}${seq}` */
   id: string;
   src: string;
   vaultId: string;
+  /** Document format (`'markdown' | 'notebook' | 'html'`) */
+  docKind: NoteDocKind;
   /** Target vault-relative folder (`''` = vault root) */
   folder: string;
   /** Inline note title (`''` for blank draft, or prefilled for templates like `PRD - 2026-12-08`) */
   title: string;
   /** Exact leading YAML frontmatter block (`''` when none) so body `---` rules are never misclassified as YAML */
   frontmatterPrefix: string;
-  /** Markdown body without leading YAML frontmatter */
+  /** Markdown body without leading YAML frontmatter (empty for notebook/html drafts) */
   body: string;
   /** Frontmatter properties object */
   properties: Record<string, unknown>;
-  /** Full raw Markdown (`frontmatterPrefix + body`) kept in sync across Live/Source/Properties edits */
+  /** Full raw document content kept in sync across editors */
   raw: string;
   /** Monotonic display sequence for "Untitled 1", "Untitled 2" fallback labels */
   seq: number;
@@ -33,6 +37,139 @@ export interface NoteDraft {
   dirty: boolean;
   createdAt: number;
   updatedAt: number;
+}
+
+function escapeHtmlText(s: string): string {
+  return s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function decodeBasicHtmlEntities(s: string): string {
+  return s
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&nbsp;/g, ' ');
+}
+
+/** Generate a clean self-contained HTML5 starter template matching backend `html::default_html_template`. */
+export function buildDefaultHtmlDraftRaw(title?: string): string {
+  const clean = title?.trim() || DEFAULT_HTML_PLACEHOLDER_TITLE;
+  const esc = escapeHtmlText(clean);
+  return [
+    '<!doctype html>',
+    '<html lang="en">',
+    '<head>',
+    '  <meta charset="utf-8">',
+    '  <meta name="viewport" content="width=device-width, initial-scale=1">',
+    '  <meta name="yi-artifact" content="true">',
+    '  <meta name="yi-artifact-type" content="html">',
+    `  <title>${esc}</title>`,
+    '  <style>',
+    '    :root { color-scheme: light dark; font-family: system-ui, -apple-system, sans-serif; }',
+    '    body { margin: 0; padding: 32px; line-height: 1.6; }',
+    '    main { max-width: 820px; margin: 0 auto; }',
+    '    h1 { margin-top: 0; letter-spacing: -0.02em; }',
+    '  </style>',
+    '</head>',
+    '<body>',
+    '  <main>',
+    `    <h1>${esc}</h1>`,
+    '    <p>Start building your interactive HTML artifact here.</p>',
+    '  </main>',
+    '</body>',
+    '</html>',
+    '',
+  ].join('\n');
+}
+
+/** Generate an empty nbformat 4.5 Jupyter Notebook JSON matching backend `notebook::build_notebook_json`. */
+export function buildDefaultNotebookDraftRaw(kernelLang = 'python'): string {
+  const lang = kernelLang.trim().toLowerCase() || 'python';
+  const kernelspec =
+    lang === 'typescript' || lang === 'ts'
+      ? { display_name: 'TypeScript', language: 'typescript', name: 'typescript' }
+      : lang === 'javascript' || lang === 'js'
+        ? { display_name: 'JavaScript', language: 'javascript', name: 'javascript' }
+        : lang === 'rust' || lang === 'rs'
+          ? { display_name: 'Rust', language: 'rust', name: 'rust' }
+          : lang === 'r'
+            ? { display_name: 'R', language: 'R', name: 'ir' }
+            : { display_name: 'Python 3', language: 'python', name: 'python3' };
+  return JSON.stringify(
+    {
+      cells: [],
+      metadata: {
+        kernelspec,
+        language_info: { name: kernelspec.language },
+      },
+      nbformat: 4,
+      nbformat_minor: 5,
+    },
+    null,
+    2,
+  );
+}
+
+function maskHtmlNonProse(raw: string): string {
+  return raw.replace(
+    /<!--[\s\S]*?-->|<(script|style|svg)\b[^>]*>[\s\S]*?<\/\1>/gi,
+    (m) => m.replace(/[^\n]/g, ' '),
+  );
+}
+
+/** Extract `<h1>`–`<h6>` outline headings from raw HTML while preserving 1-based line numbers. */
+export function extractHtmlDraftHeadings(raw: string): OutlineHeading[] {
+  const cleaned = maskHtmlNonProse(raw);
+  const headings: OutlineHeading[] = [];
+  const re = /<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(cleaned)) !== null) {
+    const level = Number(m[1]);
+    const text = decodeBasicHtmlEntities(m[2].replace(/<[^>]+>/g, ' '))
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!text) continue;
+    const line = cleaned.slice(0, m.index).split('\n').length;
+    headings.push({ level, text, line });
+  }
+  return headings;
+}
+
+function extractHtmlDraftTitleCandidates(raw: string): string[] {
+  const cleaned = maskHtmlNonProse(raw);
+  const candidates: string[] = [];
+  for (const re of [/<title\b[^>]*>([\s\S]*?)<\/title>/i, /<h1\b[^>]*>([\s\S]*?)<\/h1>/i]) {
+    const m = re.exec(cleaned);
+    if (!m) continue;
+    const text = decodeBasicHtmlEntities(m[1].replace(/<[^>]+>/g, ' '))
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (text) candidates.push(text);
+  }
+  return candidates;
+}
+
+export function draftUntitledLabel(
+  docKind: NoteDocKind | undefined,
+  labels: { markdown: string; notebook: string; html: string },
+): string {
+  if (docKind === 'notebook') return labels.notebook;
+  if (docKind === 'html') return labels.html;
+  return labels.markdown;
+}
+
+export function stripDraftSaveExtension(name: string, docKind: NoteDocKind): string {
+  const trimmed = name.trim();
+  if (docKind === 'notebook') return trimmed.replace(/\.ipynb$/i, '').trim();
+  if (docKind === 'html') return trimmed.replace(/\.html?$/i, '').trim();
+  return trimmed.replace(/\.md$/i, '').trim();
 }
 
 export function isDraftNotePath(path: string | null | undefined): path is string {
@@ -282,6 +419,16 @@ export function patchDraftFromRaw(
   opts?: { preserveFrontmatterBoundary?: boolean },
 ): NoteDraft {
   if (nextRaw === draft.raw) return draft;
+  if (draft.docKind === 'notebook' || draft.docKind === 'html') {
+    return {
+      ...draft,
+      frontmatterPrefix: '',
+      body: '',
+      raw: nextRaw,
+      dirty: true,
+      updatedAt: Date.now(),
+    };
+  }
   if (opts?.preserveFrontmatterBoundary && nextRaw.startsWith(draft.frontmatterPrefix)) {
     const body = nextRaw.slice(draft.frontmatterPrefix.length);
     return {
@@ -308,6 +455,7 @@ export function patchDraftFromRaw(
 
 /** Apply a PropertiesPanel patch to a draft, keeping `frontmatterPrefix` and `raw` synchronized. */
 export function patchDraftProperties(draft: NoteDraft, patch: Record<string, unknown>): NoteDraft {
+  if (draft.docKind === 'notebook' || draft.docKind === 'html') return draft;
   const merged: Record<string, unknown> = { ...draft.properties };
   for (const [k, v] of Object.entries(patch)) {
     if (v === null || v === undefined || v === '' || (Array.isArray(v) && v.length === 0)) {
@@ -355,24 +503,64 @@ export function deriveDraftTabTitle(draft: Pick<NoteDraft, 'title' | 'seq'>, unt
  * Derive a smart default filename suggestion when the user clicks Save on a draft whose inline title is empty:
  * prefers the first meaningful non-empty body line (stripped of Markdown punctuation), falling back to `${fallback} ${seq}`.
  */
+function sanitizeSuggestedTitle(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^#+\s+/, '')
+    .replace(/^>\s*(?:\[![A-Z]+\]\s*)?/, '')
+    .replace(/^(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?/, '')
+    .replace(/[*_`~]/g, '')
+    .replace(/[\\/:*?"<>|]+/g, '-')
+    .replace(/^\.+/, '')
+    .trim()
+    .slice(0, 60)
+    .trim();
+}
+
 export function deriveDraftDefaultSaveTitle(
-  draft: Pick<NoteDraft, 'title' | 'body' | 'seq'>,
+  draft: Pick<NoteDraft, 'title' | 'body' | 'seq'> & { docKind?: NoteDocKind; raw?: string },
   untitledFallback: string,
 ): string {
   const explicit = draft.title.replace(/\r?\n/g, ' ').trim();
   if (explicit) return explicit;
+
+  if (draft.docKind === 'notebook' && draft.raw) {
+    const parsed = parseNotebook(draft.raw);
+    if (parsed.doc) {
+      const outline = extractNotebookOutline(parsed.doc);
+      if (outline.length > 0) {
+        const cleaned = sanitizeSuggestedTitle(outline[0].text);
+        if (cleaned) return cleaned;
+      }
+      for (const cell of parsed.doc.cells) {
+        if (cell.cell_type !== 'markdown') continue;
+        for (const line of cell.source.split(/\r?\n/)) {
+          const cleaned = sanitizeSuggestedTitle(line);
+          if (cleaned) return cleaned;
+        }
+      }
+    }
+    return `${untitledFallback} ${draft.seq}`;
+  }
+
+  if (draft.docKind === 'html' && draft.raw) {
+    const skipTitles = new Set([
+      DEFAULT_HTML_PLACEHOLDER_TITLE.toLowerCase(),
+      untitledFallback.trim().toLowerCase(),
+    ]);
+    for (const candidate of extractHtmlDraftTitleCandidates(draft.raw)) {
+      const cleaned = sanitizeSuggestedTitle(candidate);
+      if (cleaned && !skipTitles.has(cleaned.toLowerCase())) {
+        return cleaned;
+      }
+    }
+    return `${untitledFallback} ${draft.seq}`;
+  }
+
   for (const rawLine of draft.body.split(/\r?\n/)) {
-    const cleaned = rawLine
-      .trim()
-      .replace(/^#+\s+/, '')
-      .replace(/^>\s*(?:\[![A-Z]+\]\s*)?/, '')
-      .replace(/^(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?/, '')
-      .replace(/[*_`~]/g, '')
-      .replace(/[\\/:*?"<>|]+/g, '-')
-      .replace(/^\.+/, '')
-      .trim();
+    const cleaned = sanitizeSuggestedTitle(rawLine);
     if (cleaned) {
-      return cleaned.slice(0, 60).trim();
+      return cleaned;
     }
   }
   return `${untitledFallback} ${draft.seq}`;
@@ -381,8 +569,82 @@ export function deriveDraftDefaultSaveTitle(
 const VALID_STATUSES = new Set<string>(['todo', 'in_progress', 'in_review', 'done', 'archived']);
 const VALID_PRIORITIES = new Set<string>(['low', 'medium', 'high']);
 
-/** Synthesize a `NoteDetail` object from an in-memory `NoteDraft` so `NoteDocumentPane`, `NoteEditor`, and `PropertiesPanel` render identically to saved notes. */
+/** Synthesize a `NoteDetail` object from an in-memory `NoteDraft` so `NoteDocumentPane`, `NoteEditor`, `NotebookView`, `HtmlArtifactView`, and `PropertiesPanel` render identically to saved notes. */
 export function buildVirtualDraftDetail(draft: NoteDraft): NoteDetail {
+  if (draft.docKind === 'notebook') {
+    const parsed = parseNotebook(draft.raw);
+    const outline: OutlineHeading[] = parsed.doc
+      ? extractNotebookOutline(parsed.doc).map((h) => ({
+          level: h.level,
+          text: h.text,
+          line: h.cellIndex + 1,
+        }))
+      : [];
+    return {
+      meta: {
+        vaultId: draft.vaultId,
+        path: draft.id,
+        folder: draft.folder,
+        title: draft.title,
+        excerpt: '',
+        pinned: false,
+        tags: [],
+        checksDone: 0,
+        checksTotal: 0,
+        createdAt: draft.createdAt,
+        updatedAt: draft.updatedAt,
+        sizeBytes: draft.raw.length,
+        etag: 'draft',
+        sessions: [],
+        inTrash: false,
+        docKind: 'notebook',
+        cellCount: parsed.doc?.cells.length ?? 0,
+        kernelLang: parsed.doc ? getNotebookLanguage(parsed.doc) : 'python',
+      },
+      raw: draft.raw,
+      body: '',
+      properties: {},
+      outline,
+      outlinks: [],
+      backlinks: [],
+      unlinkedMentions: [],
+      frontmatterLines: 0,
+    };
+  }
+
+  if (draft.docKind === 'html') {
+    const outline = extractHtmlDraftHeadings(draft.raw);
+    return {
+      meta: {
+        vaultId: draft.vaultId,
+        path: draft.id,
+        folder: draft.folder,
+        title: draft.title,
+        excerpt: '',
+        pinned: false,
+        tags: [],
+        checksDone: 0,
+        checksTotal: 0,
+        createdAt: draft.createdAt,
+        updatedAt: draft.updatedAt,
+        sizeBytes: draft.raw.length,
+        etag: 'draft',
+        sessions: [],
+        inTrash: false,
+        docKind: 'html',
+        artifactType: 'html',
+      },
+      raw: draft.raw,
+      body: '',
+      properties: {},
+      outline,
+      outlinks: [],
+      backlinks: [],
+      unlinkedMentions: [],
+      frontmatterLines: 0,
+    };
+  }
+
   const prefixLines = draft.frontmatterPrefix
     ? draft.frontmatterPrefix.replace(/\r?\n$/, '').split(/\r?\n/).length
     : 0;
@@ -437,6 +699,7 @@ export function buildVirtualDraftDetail(draft: NoteDraft): NoteDetail {
       etag: 'draft',
       sessions: [],
       inTrash: false,
+      docKind: 'markdown',
     },
     raw: draft.raw,
     body: draft.body,
@@ -469,9 +732,12 @@ function vaultKey(src: string, vaultId: string): string {
 export function createDraft(opts: {
   src: string;
   vaultId: string;
+  docKind?: NoteDocKind;
   folder?: string;
   title?: string;
   body?: string;
+  raw?: string;
+  kernelLang?: string;
   properties?: Record<string, unknown>;
   /** Optional raw YAML frontmatter prefix preserved verbatim (e.g. from a vault template) */
   frontmatterPrefix?: string;
@@ -479,19 +745,34 @@ export function createDraft(opts: {
   const seq = ++draftSeq;
   const id = `${DRAFT_PATH_PREFIX}${seq}`;
   const now = Date.now();
-  const properties = cleanProperties(opts.properties ?? {});
-  const body = opts.body ?? '';
-  const frontmatterPrefix =
-    opts.frontmatterPrefix && opts.frontmatterPrefix.length > 0
-      ? opts.frontmatterPrefix
-      : serializeDraftFrontmatter(properties);
-  const raw = `${frontmatterPrefix}${body}`;
+  const docKind: NoteDocKind = opts.docKind ?? 'markdown';
+  const title = opts.title ?? '';
+  let properties: Record<string, unknown> = {};
+  let body = '';
+  let frontmatterPrefix = '';
+  let raw = '';
+
+  if (docKind === 'notebook') {
+    raw = opts.raw ?? buildDefaultNotebookDraftRaw(opts.kernelLang);
+  } else if (docKind === 'html') {
+    raw = opts.raw ?? buildDefaultHtmlDraftRaw(title);
+  } else {
+    properties = cleanProperties(opts.properties ?? {});
+    body = opts.body ?? '';
+    frontmatterPrefix =
+      opts.frontmatterPrefix && opts.frontmatterPrefix.length > 0
+        ? opts.frontmatterPrefix
+        : serializeDraftFrontmatter(properties);
+    raw = opts.raw ?? `${frontmatterPrefix}${body}`;
+  }
+
   const draft: NoteDraft = {
     id,
     src: opts.src,
     vaultId: opts.vaultId,
+    docKind,
     folder: (opts.folder ?? '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, ''),
-    title: opts.title ?? '',
+    title,
     frontmatterPrefix,
     body,
     properties,

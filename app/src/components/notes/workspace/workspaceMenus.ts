@@ -20,6 +20,30 @@ import type { ScopeFilter } from './workspaceState';
 
 const t = getT('notes');
 
+export function openNewItemMenu(
+  e: ReactMouseEvent<HTMLElement>,
+  opts: {
+    onInstantCreate: () => void;
+    onCreateNotebook: () => void;
+    onCreateHtml: () => void;
+    onCreateFolder?: () => void;
+    anchorBottom?: boolean;
+  },
+) {
+  const pos = opts.anchorBottom
+    ? (() => {
+        const r = e.currentTarget.getBoundingClientRect();
+        return { clientX: r.left, clientY: r.bottom + 4, preventDefault: () => e.preventDefault() };
+      })()
+    : e;
+  openMenu(pos, [
+    { label: t('newMarkdownNote'), icon: 'note', run: opts.onInstantCreate },
+    { label: t('newNotebook'), icon: 'code', run: opts.onCreateNotebook },
+    { label: t('newHtml'), icon: 'globe', run: opts.onCreateHtml },
+    ...(opts.onCreateFolder ? ['-' as const, { label: t('newFolder'), icon: 'new-folder', run: opts.onCreateFolder }] : []),
+  ]);
+}
+
 export function openTemplatesContextMenu(
   e: ReactMouseEvent,
   opts: {
@@ -384,6 +408,10 @@ export function openDocumentOverflowMenu(
     onDeleteNote: (meta: NoteMeta) => void;
   },
 ) {
+  const isMarkdownDoc =
+    det.meta.docKind !== 'notebook' &&
+    det.meta.docKind !== 'html' &&
+    !/\.(?:ipynb|html?)$/i.test(det.meta.path);
   if (isDraftNotePath(det.meta.path)) {
     openMenu(e, [
       {
@@ -391,17 +419,21 @@ export function openDocumentOverflowMenu(
         icon: 'check',
         run: () => opts.onSaveDraft(det.meta.path),
       },
-      {
-        label: t('insertWhiteboard'),
-        icon: 'edit',
-        run: opts.onTriggerWhiteboard,
-      },
-      {
-        label: t('wideCanvas'),
-        icon: 'maximize',
-        active: opts.wideCanvas,
-        run: opts.onToggleWideCanvas,
-      },
+      ...(isMarkdownDoc
+        ? [
+            {
+              label: t('insertWhiteboard'),
+              icon: 'edit',
+              run: opts.onTriggerWhiteboard,
+            },
+            {
+              label: t('wideCanvas'),
+              icon: 'maximize',
+              active: opts.wideCanvas,
+              run: opts.onToggleWideCanvas,
+            },
+          ]
+        : []),
       '-',
       { label: t('settingsTitle'), icon: 'settings', run: opts.onOpenSettings },
       '-',
@@ -416,18 +448,22 @@ export function openDocumentOverflowMenu(
   }
   openMenu(e, [
     ...opts.dispatchItems,
-    '-',
-    {
-      label: t('insertWhiteboard'),
-      icon: 'edit',
-      run: opts.onTriggerWhiteboard,
-    },
-    {
-      label: t('wideCanvas'),
-      icon: 'maximize',
-      active: opts.wideCanvas,
-      run: opts.onToggleWideCanvas,
-    },
+    ...(isMarkdownDoc
+      ? [
+          '-' as const,
+          {
+            label: t('insertWhiteboard'),
+            icon: 'edit',
+            run: opts.onTriggerWhiteboard,
+          },
+          {
+            label: t('wideCanvas'),
+            icon: 'maximize',
+            active: opts.wideCanvas,
+            run: opts.onToggleWideCanvas,
+          },
+        ]
+      : []),
     '-',
     { label: t('historyTitle'), icon: 'clock', run: () => opts.onOpenHistory(det) },
     { label: t('duplicateNote'), icon: 'copy', run: () => opts.onDuplicateNote(det.meta) },

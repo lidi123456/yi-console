@@ -38,6 +38,8 @@ export type HtmlViewportPreset = 'auto' | '768' | '375';
 export interface HtmlArtifactViewProps {
   raw: string;
   path: string;
+  /** Optional human-readable path used for header display and download filenames when `path` is a virtual draft ID */
+  displayPath?: string;
   readOnly?: boolean;
   compact?: boolean;
   mode?: HtmlArtifactMode;
@@ -241,6 +243,7 @@ function HtmlSourceEditor({
 export function HtmlArtifactView({
   raw,
   path,
+  displayPath,
   readOnly = false,
   compact = false,
   mode: controlledMode,
@@ -412,13 +415,13 @@ export function HtmlArtifactView({
   const byteSize = useMemo(() => new TextEncoder().encode(raw).length, [raw]);
 
   const pathParts = useMemo(() => {
-    const norm = path.replace(/\\/g, '/');
+    const norm = (displayPath || path).replace(/\\/g, '/');
     const idx = norm.lastIndexOf('/');
     return {
       dir: idx >= 0 ? norm.slice(0, idx) : '',
       file: idx >= 0 ? norm.slice(idx + 1) : norm || 'artifact.html',
     };
-  }, [path]);
+  }, [displayPath, path]);
 
   const handleCopy = async () => {
     const ok = await writeClipboard(previewSourceNow);
@@ -431,7 +434,7 @@ export function HtmlArtifactView({
   };
 
   const handleDownload = () => {
-    const fname = basename(path) || 'artifact.html';
+    const fname = basename(displayPath || path) || 'artifact.html';
     const safeName = /\.html?$/i.test(fname) ? fname : `${fname}.html`;
     void downloadText(safeName, previewSourceNow, 'text/html').catch((e) => {
       toast(e instanceof Error ? e.message : String(e), 'error');
@@ -500,7 +503,7 @@ export function HtmlArtifactView({
             className="html-art-iframe"
             src={iframeUrl}
             sandbox="allow-scripts"
-            title={basename(path) || t('docKindHtml')}
+            title={basename(displayPath || path) || t('docKindHtml')}
           />
         ) : (
           <div className="html-art-status" role="status">
@@ -619,7 +622,7 @@ export function HtmlArtifactView({
     <div className="html-art-source-hd">
       <div className="html-art-hd-left mono">
         <span className="html-art-source-prefix">{t('htmlSourceHeader')}</span>
-        <span className="html-art-source-path truncate" title={path}>
+        <span className="html-art-source-path truncate" title={displayPath || path}>
           {pathParts.dir ? (
             <>
               <span className="html-art-source-dir">{`${pathParts.dir} / `}</span>
