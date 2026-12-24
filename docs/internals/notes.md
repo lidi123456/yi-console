@@ -14,7 +14,7 @@ Universal local-first Markdown workspace built into the desktop app and `yi-web`
 - **Safety & concurrency**:
   - All vault paths pass canonicalized symlink-safe checks (`resolve_in_vault`), rejecting `..`, absolute paths, `.obsidian/`, `.git/`, and `.trash/` (with `handle_ai_delete` also explicitly rejecting `.trash/`). All note operations require `.md` extensions (`ensure_markdown_path`) and enforce `MAX_NOTE_BYTES` before reading; image asset overwrites (`overwrite_image_asset`) enforce supported image extensions and restrict new targets to the vault's attachment folder.
   - Writes use optimistic concurrency (`expectedEtag` = `<mtime_ms>:<sha256_prefix>`), per-vault write serialization locks, and atomic same-directory temp-file renames. Pending AI writes store `base_etag`, verify against the current file Etag on approval unless `force: true`, and only remove the pending row after disk persistence succeeds.
-  - A 2-second lightweight `(len, mtime)` polling loop refreshes external edits (e.g. Obsidian or editors on disk) and emits `notes.changed` without holding OS directory handles.
+  - `VaultWatchCoordinator` (`crates/notes/src/vault.rs`, driven by `Engine::start_watcher` in `engine.rs`) combines explicit change notifications (200 ms coalesced debounce), a lightweight directory-mtime fingerprint probe (`probe_dir_mtimes`, non-following `.trash` check + canonicalized cycle guard, zero per-file `stat()` when directories are unchanged), and a non-starvable 30 s fallback full reconciliation scan to refresh external edits and emit `notes.changed`.
 
 ## `yi_notes` Client MCP & AI Side-Chat
 
