@@ -6,7 +6,7 @@
 
 mod actions;
 mod browser;
-mod cdp;
+pub mod cdp;
 mod extra;
 mod keys;
 pub mod launch;
@@ -18,7 +18,7 @@ pub mod view;
 pub use actions::{check_url, url_matches};
 pub use browser::{Browser, Dialog, Hooks};
 pub use extra::RawCookie;
-pub use launch::{find_browser, has_display, LaunchOptions, DEFAULT_VIEWPORT};
+pub use launch::{find_browser, has_display, CdpTransport, LaunchOptions, DEFAULT_VIEWPORT};
 pub use view::{CastConfig, DownloadItem, Frame, ViewState};
 pub use snapshot::SnapshotOptions;
 pub use tools::{boundary, category, tool_names, tools, Outcome, UploadRoots, READ_ONLY};

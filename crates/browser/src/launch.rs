@@ -258,9 +258,44 @@ pub async fn private_display(o: &LaunchOptions, prepare: &(dyn Fn(&mut Command) 
     }
 }
 
+/// How the CDP client connects to the launched Chrome/Chromium process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CdpTransport {
+    /// Prefer `--remote-debugging-pipe` on Unix (no loopback TCP port); fall back to TCP WebSocket
+    /// on Windows or when pipe launch/handshake fails.
+    #[default]
+    Auto,
+    /// Require `--remote-debugging-pipe` over FD 3 / FD 4 (Unix only).
+    Pipe,
+    /// Use `--remote-debugging-port=0` with `DevToolsActivePort` over loopback WebSocket.
+    Tcp,
+}
+
+impl CdpTransport {
+    /// Whether `--remote-debugging-pipe` is supported on this target platform.
+    pub const fn is_pipe_supported() -> bool {
+        cfg!(unix)
+    }
+}
+
 pub fn build_args(o: &LaunchOptions) -> Vec<String> {
+    build_args_for_transport(o, CdpTransport::Tcp)
+}
+
+pub fn build_args_for_transport(o: &LaunchOptions, transport: CdpTransport) -> Vec<String> {
+    let debug_flag = match transport {
+        CdpTransport::Pipe => "--remote-debugging-pipe",
+        CdpTransport::Tcp => "--remote-debugging-port=0",
+        CdpTransport::Auto => {
+            if cfg!(unix) {
+                "--remote-debugging-pipe"
+            } else {
+                "--remote-debugging-port=0"
+            }
+        }
+    };
     let mut a: Vec<String> = [
-        "--remote-debugging-port=0",
+        debug_flag,
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-background-networking",
@@ -506,19 +541,11 @@ fn inject_user_agent(args: &mut Vec<String>, ua: &str) {
     }
 }
 
-/// A started Chrome and the browser WebSocket URL read from `DevToolsActivePort`
-pub struct Spawned {
-    pub child: Child,
-    pub ws_url: String,
-}
+/// Rolling tail of Chrome stderr lines kept for launch failure diagnostics.
+pub(crate) type StderrTail = std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>>;
 
-/// Start Chrome. `prepare` runs on the command before spawning (process group / job setup by the caller)
-pub async fn spawn(o: &LaunchOptions, prepare: &(dyn Fn(&mut Command) + Sync)) -> Result<Spawned> {
-    std::fs::create_dir_all(&o.profile_dir)?;
-    // A file left by an earlier run would point at a dead port
-    let port_file = o.profile_dir.join("DevToolsActivePort");
-    let _ = std::fs::remove_file(&port_file);
-    let mut args = build_args(o);
+async fn prepare_args(o: &LaunchOptions, transport: CdpTransport) -> Vec<String> {
+    let mut args = build_args_for_transport(o, transport);
     // Pass a clean desktop User-Agent at process launch in headless mode so every navigation
     // (including target="_blank" / window.open popups, redirects, iframes, and workers) sends
     // `Chrome/<major>.0.0.0` instead of `HeadlessChrome/...` while preserving native Sec-CH-UA.
@@ -527,21 +554,12 @@ pub async fn spawn(o: &LaunchOptions, prepare: &(dyn Fn(&mut Command) + Sync)) -
             inject_user_agent(&mut args, &ua);
         }
     }
-    let mut cmd = Command::new(&o.executable);
-    cmd.args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    for (k, v) in &o.env {
-        cmd.env(k, v);
-    }
-    #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console for the browser process
-    prepare(&mut cmd);
-    let mut child = cmd.spawn().map_err(|e| anyhow!("Failed to start browser {}: {e}", o.executable.display()))?;
+    args
+}
+
+fn drain_stderr(child: &mut Child) -> StderrTail {
     // Chrome logs to stderr all the time: drain it so the pipe never fills, keeping the last lines for errors
-    let tail = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::<String>::new()));
+    let tail: StderrTail = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
     if let Some(e) = child.stderr.take() {
         let tail = tail.clone();
         tokio::spawn(async move {
@@ -556,6 +574,296 @@ pub async fn spawn(o: &LaunchOptions, prepare: &(dyn Fn(&mut Command) + Sync)) -
             }
         });
     }
+    tail
+}
+
+pub(crate) fn format_exit_error(status: std::process::ExitStatus, tail: &StderrTail) -> anyhow::Error {
+    format_exit_message(&status.to_string(), tail)
+}
+
+fn format_exit_message(status: &str, tail: &StderrTail) -> anyhow::Error {
+    let err = tail.lock().unwrap().iter().cloned().collect::<Vec<_>>().join("\n");
+    if err.contains("ProcessSingleton") || err.contains("profile appears to be in use") {
+        return anyhow!("Browser profile directory is in use by another browser process");
+    }
+    anyhow!(
+        "Browser exited right after launch ({status}){}",
+        if err.is_empty() { String::new() } else { format!(": {err}") }
+    )
+}
+
+#[cfg(any(unix, test))]
+pub(crate) fn is_non_fallback_launch_error(err: &anyhow::Error) -> bool {
+    let msg = err.to_string();
+    msg.contains("in use by another browser process") || msg.starts_with("Failed to start browser ")
+}
+
+#[cfg(any(unix, test))]
+pub(crate) fn should_fallback_to_tcp(transport: CdpTransport, pipe_err: &anyhow::Error) -> bool {
+    transport == CdpTransport::Auto && !is_non_fallback_launch_error(pipe_err)
+}
+
+#[cfg(unix)]
+mod unix_pipe {
+    use std::ffi::c_int;
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+
+    /// Chrome reads inbound CDP commands from FD 3 under `--remote-debugging-pipe`.
+    pub const CHROME_READ_FD: RawFd = 3;
+    /// Chrome writes outbound CDP responses/events to FD 4 under `--remote-debugging-pipe`.
+    pub const CHROME_WRITE_FD: RawFd = 4;
+
+    // POSIX fcntl constants (identical on Linux and macOS/Darwin).
+    const F_DUPFD: c_int = 0;
+    const F_GETFD: c_int = 1;
+    const F_SETFD: c_int = 2;
+    const FD_CLOEXEC: c_int = 1;
+
+    // Platform-specific atomic CLOEXEC constants for `pipe2` and `F_DUPFD_CLOEXEC`.
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "riscv64"
+        )
+    ))]
+    const LINUX_O_CLOEXEC: c_int = 0o2000000;
+
+    #[cfg(target_os = "linux")]
+    const F_DUPFD_CLOEXEC: Option<c_int> = Some(1030);
+    #[cfg(target_os = "macos")]
+    const F_DUPFD_CLOEXEC: Option<c_int> = Some(67);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    const F_DUPFD_CLOEXEC: Option<c_int> = None;
+
+    extern "C" {
+        fn pipe(fds: *mut c_int) -> c_int;
+        #[cfg(all(
+            target_os = "linux",
+            any(
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "riscv64"
+            )
+        ))]
+        fn pipe2(fds: *mut c_int, flags: c_int) -> c_int;
+        fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
+        fn close(fd: c_int) -> c_int;
+        // Variadic signature matches POSIX `<fcntl.h>` (required for Apple Silicon aarch64 ABI).
+        fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+    }
+
+    fn retry_eintr(mut f: impl FnMut() -> c_int) -> io::Result<c_int> {
+        loop {
+            let rc = f();
+            if rc != -1 {
+                return Ok(rc);
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+
+    pub(super) fn set_cloexec(fd: RawFd, cloexec: bool) -> io::Result<()> {
+        let flags = retry_eintr(|| unsafe { fcntl(fd, F_GETFD) })?;
+        let next = if cloexec { flags | FD_CLOEXEC } else { flags & !FD_CLOEXEC };
+        if next != flags {
+            retry_eintr(|| unsafe { fcntl(fd, F_SETFD, next) })?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_cloexec(fd: RawFd) -> io::Result<bool> {
+        let flags = retry_eintr(|| unsafe { fcntl(fd, F_GETFD) })?;
+        Ok((flags & FD_CLOEXEC) != 0)
+    }
+
+    /// Ensure pipe FDs never occupy 0/1/2 (e.g., if a daemon started with closed stdio) so
+    /// `Command`'s stdin/stdout/stderr redirection cannot clobber them before `pre_exec`.
+    /// Prefers atomic `F_DUPFD_CLOEXEC` with fallback to `F_DUPFD` + `FD_CLOEXEC`.
+    fn ensure_fd_above_stdio(fd: OwnedFd) -> io::Result<OwnedFd> {
+        let raw = fd.as_raw_fd();
+        if raw >= CHROME_READ_FD {
+            return Ok(fd);
+        }
+        if let Some(cmd) = F_DUPFD_CLOEXEC {
+            match retry_eintr(|| unsafe { fcntl(raw, cmd, CHROME_READ_FD) }) {
+                Ok(moved) => {
+                    let moved_fd = unsafe { OwnedFd::from_raw_fd(moved) };
+                    drop(fd);
+                    return Ok(moved_fd);
+                }
+                Err(err) if err.kind() == io::ErrorKind::InvalidInput => {
+                    // Older kernel without F_DUPFD_CLOEXEC: fall back below.
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        let moved = retry_eintr(|| unsafe { fcntl(raw, F_DUPFD, CHROME_READ_FD) })?;
+        let moved_fd = unsafe { OwnedFd::from_raw_fd(moved) };
+        set_cloexec(moved, true)?;
+        drop(fd);
+        Ok(moved_fd)
+    }
+
+    /// Create an anonymous pipe with `FD_CLOEXEC` set on both ends and FDs >= 3.
+    /// Uses atomic `pipe2(O_CLOEXEC)` on supported Linux architectures so concurrent
+    /// `Command::spawn()` threads cannot inherit open pipe FDs.
+    pub fn pipe_cloexec() -> io::Result<(OwnedFd, OwnedFd)> {
+        let mut fds: [c_int; 2] = [-1, -1];
+        #[cfg(all(
+            target_os = "linux",
+            any(
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "riscv64"
+            )
+        ))]
+        let cloexec_applied = {
+            if unsafe { pipe2(fds.as_mut_ptr(), LINUX_O_CLOEXEC) } == 0 {
+                true
+            } else {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Unsupported || err.kind() == io::ErrorKind::InvalidInput {
+                    if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    false
+                } else {
+                    return Err(err);
+                }
+            }
+        };
+        #[cfg(not(all(
+            target_os = "linux",
+            any(
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "riscv64"
+            )
+        )))]
+        let cloexec_applied = {
+            if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            false
+        };
+
+        // Wrap immediately so any error path closes both ends without leaking.
+        let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        if !cloexec_applied {
+            set_cloexec(read_fd.as_raw_fd(), true)?;
+            set_cloexec(write_fd.as_raw_fd(), true)?;
+        }
+        let read_fd = ensure_fd_above_stdio(read_fd)?;
+        let write_fd = ensure_fd_above_stdio(write_fd)?;
+        Ok((read_fd, write_fd))
+    }
+
+    /// Map `child_read` -> FD 3 and `child_write` -> FD 4 with `FD_CLOEXEC` cleared.
+    ///
+    /// Safe to call inside `Command::pre_exec` between `fork` and `exec`: uses only
+    /// async-signal-safe POSIX calls (`dup2`, `close`, `fcntl`) and allocation-free `io::Error`.
+    pub fn install_child_fds(child_read: RawFd, mut child_write: RawFd) -> io::Result<()> {
+        if child_read == child_write {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+
+        // Guard against clobbering `child_write` when it already occupies FD 3.
+        if child_write == CHROME_READ_FD {
+            child_write = retry_eintr(|| unsafe { fcntl(child_write, F_DUPFD, CHROME_WRITE_FD) })?;
+        }
+
+        if child_read == CHROME_READ_FD {
+            // `dup2(3, 3)` is a POSIX no-op and does not clear `FD_CLOEXEC`.
+            set_cloexec(CHROME_READ_FD, false)?;
+        } else {
+            retry_eintr(|| unsafe { dup2(child_read, CHROME_READ_FD) })?;
+            let _ = unsafe { close(child_read) };
+        }
+
+        if child_write == CHROME_WRITE_FD {
+            set_cloexec(CHROME_WRITE_FD, false)?;
+        } else {
+            retry_eintr(|| unsafe { dup2(child_write, CHROME_WRITE_FD) })?;
+            let _ = unsafe { close(child_write) };
+        }
+
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn swap_fd3_and_fd4_for_test() -> io::Result<()> {
+        let tmp = retry_eintr(|| unsafe { fcntl(CHROME_READ_FD, F_DUPFD, 5 as c_int) })?;
+        retry_eintr(|| unsafe { dup2(CHROME_WRITE_FD, CHROME_READ_FD) })?;
+        retry_eintr(|| unsafe { dup2(tmp, CHROME_WRITE_FD) })?;
+        let _ = unsafe { close(tmp) };
+        set_cloexec(CHROME_READ_FD, true)?;
+        set_cloexec(CHROME_WRITE_FD, true)?;
+        Ok(())
+    }
+}
+
+/// A started Chrome and the browser WebSocket URL read from `DevToolsActivePort`
+pub struct Spawned {
+    pub child: Child,
+    pub ws_url: String,
+}
+
+/// A started Chrome wired to `--remote-debugging-pipe` (FD 3 inbound commands, FD 4 outbound events/responses).
+#[cfg(unix)]
+pub struct SpawnedPipe {
+    pub child: Child,
+    /// Parent read end connected to Chrome's FD 4.
+    pub reader: tokio::net::unix::pipe::Receiver,
+    /// Parent write end connected to Chrome's FD 3.
+    pub writer: tokio::net::unix::pipe::Sender,
+    pub(crate) stderr_tail: StderrTail,
+}
+
+/// A started Chrome process together with its active CDP transport endpoint.
+pub enum SpawnedTransport {
+    Tcp(Spawned),
+    #[cfg(unix)]
+    Pipe(SpawnedPipe),
+}
+
+/// Start Chrome over TCP WebSocket (`--remote-debugging-port=0`). `prepare` runs on the command before
+/// spawning (process group / job setup by the caller).
+pub async fn spawn(o: &LaunchOptions, prepare: &(dyn Fn(&mut Command) + Sync)) -> Result<Spawned> {
+    std::fs::create_dir_all(&o.profile_dir)?;
+    // A file left by an earlier run would point at a dead port
+    let port_file = o.profile_dir.join("DevToolsActivePort");
+    let _ = std::fs::remove_file(&port_file);
+    let args = prepare_args(o, CdpTransport::Tcp).await;
+    let mut cmd = Command::new(&o.executable);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    for (k, v) in &o.env {
+        cmd.env(k, v);
+    }
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console for the browser process
+    prepare(&mut cmd);
+    let mut child = cmd.spawn().map_err(|e| anyhow!("Failed to start browser {}: {e}", o.executable.display()))?;
+    let tail = drain_stderr(&mut child);
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(30) {
         if let Ok(text) = std::fs::read_to_string(&port_file) {
@@ -565,16 +873,117 @@ pub async fn spawn(o: &LaunchOptions, prepare: &(dyn Fn(&mut Command) + Sync)) -
         }
         if let Some(status) = child.try_wait()? {
             tokio::time::sleep(Duration::from_millis(200)).await;
-            let err = tail.lock().unwrap().iter().cloned().collect::<Vec<_>>().join("\n");
-            if err.contains("ProcessSingleton") || err.contains("profile appears to be in use") {
-                bail!("Browser profile directory is in use by another browser process");
-            }
-            bail!("Browser exited right after launch ({status}){}", if err.is_empty() { String::new() } else { format!(": {err}") });
+            return Err(format_exit_error(status, &tail));
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let _ = child.kill().await;
     bail!("Timed out waiting for browser to write DevToolsActivePort")
+}
+
+/// Start Chrome with `--remote-debugging-pipe` wired to FD 3 (commands) and FD 4 (responses/events).
+#[cfg(unix)]
+pub async fn spawn_pipe(o: &LaunchOptions, prepare: &(dyn Fn(&mut Command) + Sync)) -> Result<SpawnedPipe> {
+    use std::os::fd::AsRawFd;
+
+    std::fs::create_dir_all(&o.profile_dir)?;
+    // Clear any stale port file from an earlier TCP run so tools don't mistake it for a live port.
+    let _ = std::fs::remove_file(o.profile_dir.join("DevToolsActivePort"));
+    let args = prepare_args(o, CdpTransport::Pipe).await;
+
+    let (cmd_read, cmd_write) = unix_pipe::pipe_cloexec()
+        .map_err(|e| anyhow!("Failed to create browser command pipe: {e}"))?;
+    let (evt_read, evt_write) = unix_pipe::pipe_cloexec()
+        .map_err(|e| anyhow!("Failed to create browser event pipe: {e}"))?;
+    let child_read_raw = cmd_read.as_raw_fd();
+    let child_write_raw = evt_write.as_raw_fd();
+
+    let mut cmd = Command::new(&o.executable);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    for (k, v) in &o.env {
+        cmd.env(k, v);
+    }
+    prepare(&mut cmd);
+    // Safety: `install_child_fds` calls only async-signal-safe POSIX functions (`dup2`, `close`, `fcntl`)
+    // and allocation-free OS error handling between `fork` and `exec`.
+    unsafe {
+        cmd.pre_exec(move || unix_pipe::install_child_fds(child_read_raw, child_write_raw));
+    }
+
+    let spawn_res = cmd.spawn();
+    // Close child ends immediately in the parent so EOF propagates cleanly on browser exit.
+    drop(cmd_read);
+    drop(evt_write);
+
+    let mut child = spawn_res.map_err(|e| anyhow!("Failed to start browser {}: {e}", o.executable.display()))?;
+    let stderr_tail = drain_stderr(&mut child);
+
+    let writer = match tokio::net::unix::pipe::Sender::from_owned_fd(cmd_write) {
+        Ok(w) => w,
+        Err(e) => {
+            // Reap synchronously so SingletonLock is released before any Auto TCP fallback.
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            bail!("Failed to initialize browser command pipe: {e}");
+        }
+    };
+    let reader = match tokio::net::unix::pipe::Receiver::from_owned_fd(evt_read) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            bail!("Failed to initialize browser event pipe: {e}");
+        }
+    };
+
+    Ok(SpawnedPipe {
+        child,
+        reader,
+        writer,
+        stderr_tail,
+    })
+}
+
+/// Start Chrome using the requested `CdpTransport` (with Unix pipe -> TCP fallback in `Auto` mode).
+pub async fn spawn_with_transport(
+    o: &LaunchOptions,
+    transport: CdpTransport,
+    prepare: &(dyn Fn(&mut Command) + Sync),
+) -> Result<SpawnedTransport> {
+    match transport {
+        CdpTransport::Tcp => Ok(SpawnedTransport::Tcp(spawn(o, prepare).await?)),
+        CdpTransport::Pipe => {
+            #[cfg(unix)]
+            {
+                Ok(SpawnedTransport::Pipe(spawn_pipe(o, prepare).await?))
+            }
+            #[cfg(not(unix))]
+            {
+                bail!("CDP pipe transport (--remote-debugging-pipe) is only supported on Unix platforms");
+            }
+        }
+        CdpTransport::Auto => {
+            #[cfg(unix)]
+            {
+                match spawn_pipe(o, prepare).await {
+                    Ok(pipe) => Ok(SpawnedTransport::Pipe(pipe)),
+                    Err(e) if should_fallback_to_tcp(transport, &e) => {
+                        eprintln!("[yi-browser] pipe spawn failed ({e:#}); falling back to TCP WebSocket");
+                        Ok(SpawnedTransport::Tcp(spawn(o, prepare).await?))
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                Ok(SpawnedTransport::Tcp(spawn(o, prepare).await?))
+            }
+        }
+    }
 }
 
 /// `DevToolsActivePort`: the port on the first line, the browser target path on the second
@@ -724,5 +1133,231 @@ mod tests {
         let before = custom.clone();
         inject_user_agent(&mut custom, "Mozilla/5.0 Chrome/159.0.0.0");
         assert_eq!(custom, before);
+    }
+}
+
+#[cfg(test)]
+mod pipe_tests {
+    use super::*;
+
+    #[test]
+    fn transport_args_switch_between_pipe_and_tcp() {
+        let o = LaunchOptions::new("chrome".into(), "/p".into(), true);
+
+        let tcp = build_args_for_transport(&o, CdpTransport::Tcp);
+        assert!(tcp.contains(&"--remote-debugging-port=0".to_string()));
+        assert!(!tcp.contains(&"--remote-debugging-pipe".to_string()));
+
+        let pipe = build_args_for_transport(&o, CdpTransport::Pipe);
+        assert!(pipe.contains(&"--remote-debugging-pipe".to_string()));
+        assert!(!pipe.contains(&"--remote-debugging-port=0".to_string()));
+
+        let auto = build_args_for_transport(&o, CdpTransport::Auto);
+        if cfg!(unix) {
+            assert!(auto.contains(&"--remote-debugging-pipe".to_string()));
+            assert!(!auto.contains(&"--remote-debugging-port=0".to_string()));
+        } else {
+            assert!(auto.contains(&"--remote-debugging-port=0".to_string()));
+            assert!(!auto.contains(&"--remote-debugging-pipe".to_string()));
+        }
+
+        // Legacy `build_args` keeps TCP flags for backwards compatibility.
+        assert_eq!(build_args(&o), tcp);
+        assert_eq!(CdpTransport::default(), CdpTransport::Auto);
+        assert_eq!(CdpTransport::is_pipe_supported(), cfg!(unix));
+    }
+
+    #[test]
+    fn format_exit_message_detects_profile_lock_and_tail() {
+        let tail: StderrTail = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from([
+            "ERROR: ProcessSingleton: profile appears to be in use".to_string(),
+        ])));
+        let lock_err = format_exit_message("exit status: 21", &tail);
+        assert!(lock_err.to_string().contains("in use by another browser process"));
+
+        let tail2: StderrTail = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from([
+            "fatal: gpu init failed".to_string(),
+        ])));
+        let other_err = format_exit_message("exit status: 1", &tail2);
+        assert!(other_err.to_string().contains("fatal: gpu init failed"));
+    }
+
+    #[test]
+    fn non_fallback_launch_error_and_auto_fallback_classification() {
+        let profile_busy = anyhow!("Browser profile directory is in use by another browser process");
+        let missing_bin = anyhow!("Failed to start browser /nonexistent/chrome: No such file or directory");
+        let handshake_err = anyhow!("Browser CDP pipe handshake failed");
+        let flag_exit = anyhow!("Browser exited right after launch (exit status: 1): unknown flag --remote-debugging-pipe");
+        let pipe_init = anyhow!("Failed to initialize browser command pipe: invalid fd");
+
+        assert!(is_non_fallback_launch_error(&profile_busy));
+        assert!(is_non_fallback_launch_error(&missing_bin));
+        assert!(!is_non_fallback_launch_error(&handshake_err));
+        assert!(!is_non_fallback_launch_error(&flag_exit));
+        assert!(!is_non_fallback_launch_error(&pipe_init));
+
+        assert!(!should_fallback_to_tcp(CdpTransport::Auto, &profile_busy));
+        assert!(!should_fallback_to_tcp(CdpTransport::Auto, &missing_bin));
+        assert!(should_fallback_to_tcp(CdpTransport::Auto, &handshake_err));
+        assert!(should_fallback_to_tcp(CdpTransport::Auto, &flag_exit));
+        assert!(should_fallback_to_tcp(CdpTransport::Auto, &pipe_init));
+        assert!(!should_fallback_to_tcp(CdpTransport::Pipe, &handshake_err));
+        assert!(!should_fallback_to_tcp(CdpTransport::Tcp, &handshake_err));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn auto_spawn_does_not_fallback_on_missing_executable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut o = LaunchOptions::new(
+            dir.path().join("definitely-missing-chrome"),
+            dir.path().join("profile"),
+            true,
+        );
+        o.extra_args.push("--user-agent=Test/1.0".into());
+        let none = |_: &mut Command| {};
+        let err = match spawn_with_transport(&o, CdpTransport::Auto, &none).await {
+            Ok(_) => panic!("expected missing executable to fail"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().starts_with("Failed to start browser "), "{err}");
+    }
+
+    #[cfg(not(unix))]
+    #[tokio::test]
+    async fn pipe_transport_rejected_on_non_unix() {
+        let dir = tempfile::tempdir().unwrap();
+        let o = LaunchOptions::new("chrome.exe".into(), dir.path().to_path_buf(), true);
+        let none = |_: &mut Command| {};
+        let err = match spawn_with_transport(&o, CdpTransport::Pipe, &none).await {
+            Ok(_) => panic!("expected pipe transport to be rejected on non-Unix"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("Unix"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_pipe_roundtrip_over_fd3_and_fd4() {
+        use std::os::fd::AsRawFd;
+
+        let (cmd_read, cmd_write) = unix_pipe::pipe_cloexec().unwrap();
+        let (evt_read, evt_write) = unix_pipe::pipe_cloexec().unwrap();
+        assert!(unix_pipe::is_cloexec(cmd_write.as_raw_fd()).unwrap());
+        assert!(unix_pipe::is_cloexec(evt_read.as_raw_fd()).unwrap());
+        assert!(cmd_read.as_raw_fd() >= unix_pipe::CHROME_READ_FD);
+        assert!(evt_write.as_raw_fd() >= unix_pipe::CHROME_READ_FD);
+
+        let child_read = cmd_read.as_raw_fd();
+        let child_write = evt_write.as_raw_fd();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "exec cat <&3 >&4"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        unsafe {
+            cmd.pre_exec(move || unix_pipe::install_child_fds(child_read, child_write));
+        }
+
+        let mut child = cmd.spawn().unwrap();
+        drop(cmd_read);
+        drop(evt_write);
+
+        let writer = tokio::net::unix::pipe::Sender::from_owned_fd(cmd_write).unwrap();
+        let reader = tokio::net::unix::pipe::Receiver::from_owned_fd(evt_read).unwrap();
+
+        let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let cdp = crate::cdp::Cdp::connect_pipe(reader, writer, move |ev| {
+            let _ = ev_tx.send(ev);
+        })
+        .await
+        .unwrap();
+
+        // `cat <&3 >&4` echoes the NUL-delimited JSON request back with matching `"id": 1`.
+        let res = cdp.call(None, "Test.pipeEcho", serde_json::json!({"ok": true})).await;
+        assert!(res.is_ok(), "pipe roundtrip failed: {res:?}");
+
+        // Dropping `cdp` closes the parent write end (FD 3); `cat` must see EOF and exit 0,
+        // proving neither child pipe end was leaked in the parent process.
+        drop(cdp);
+        let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("child should exit once parent closes FD 3")
+            .unwrap();
+        assert!(status.success(), "unexpected child exit status: {status}");
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ev.method, "Yi.disconnected");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_pipe_handles_fd3_fd4_same_and_swapped_collisions() {
+        use std::os::fd::AsRawFd;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        for swap_mode in [false, true] {
+            let (cmd_read, cmd_write) = unix_pipe::pipe_cloexec().unwrap();
+            let (evt_read, evt_write) = unix_pipe::pipe_cloexec().unwrap();
+            let child_read = cmd_read.as_raw_fd();
+            let child_write = evt_write.as_raw_fd();
+
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", "exec cat <&3 >&4"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true);
+            unsafe {
+                cmd.pre_exec(move || {
+                    // Place pipes onto FD 3/4 first, then exercise either same-FD CLOEXEC clearing
+                    // (`install_child_fds(3, 4)`) or full swap collision (`install_child_fds(4, 3)`).
+                    unix_pipe::install_child_fds(child_read, child_write)?;
+                    if swap_mode {
+                        unix_pipe::swap_fd3_and_fd4_for_test()?;
+                        unix_pipe::install_child_fds(
+                            unix_pipe::CHROME_WRITE_FD,
+                            unix_pipe::CHROME_READ_FD,
+                        )
+                    } else {
+                        unix_pipe::set_cloexec(unix_pipe::CHROME_READ_FD, true)?;
+                        unix_pipe::set_cloexec(unix_pipe::CHROME_WRITE_FD, true)?;
+                        unix_pipe::install_child_fds(
+                            unix_pipe::CHROME_READ_FD,
+                            unix_pipe::CHROME_WRITE_FD,
+                        )
+                    }
+                });
+            }
+
+            let mut child = cmd.spawn().unwrap();
+            drop(cmd_read);
+            drop(evt_write);
+
+            let mut writer = tokio::net::unix::pipe::Sender::from_owned_fd(cmd_write).unwrap();
+            let mut reader = tokio::net::unix::pipe::Receiver::from_owned_fd(evt_read).unwrap();
+
+            let payload = if swap_mode { b"swapped\0".as_slice() } else { b"inplace\0".as_slice() };
+            writer.write_all(payload).await.unwrap();
+            writer.flush().await.unwrap();
+            drop(writer);
+
+            let mut out = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), reader.read_to_end(&mut out))
+                .await
+                .expect("timed out reading echoed pipe bytes")
+                .unwrap();
+            assert_eq!(out, payload);
+
+            let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+                .await
+                .expect("child should exit")
+                .unwrap();
+            assert!(status.success(), "swap_mode={swap_mode}, status={status}");
+        }
     }
 }

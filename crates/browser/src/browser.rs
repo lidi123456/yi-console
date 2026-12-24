@@ -3,7 +3,7 @@
 //! auto-attached per tab via `Target.setAutoAttach { flatten: true }`.
 
 use crate::cdp::{Cdp, Event};
-use crate::launch::{self, LaunchOptions};
+use crate::launch::{self, CdpTransport, LaunchOptions};
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -882,9 +882,20 @@ pub struct Browser {
     pub options: LaunchOptions,
     pub version: String,
     pub debug_port: u16,
+    transport: CdpTransport,
     pub(crate) scope: String,
     /// Tool calls are serialized per scope so independent scopes on a shared profile don't block one another
     pub(crate) op: Arc<tokio::sync::Mutex<()>>,
+}
+
+struct ConnectedBrowser {
+    child: Child,
+    tree: Box<dyn std::any::Any + Send + Sync>,
+    cdp: Cdp,
+    rx: mpsc::UnboundedReceiver<Event>,
+    version: Value,
+    debug_port: u16,
+    transport: CdpTransport,
 }
 
 fn parse_ws_port(ws_url: &str) -> u16 {
@@ -896,8 +907,88 @@ fn parse_ws_port(ws_url: &str) -> u16 {
         .unwrap_or(0)
 }
 
+async fn connect_tcp(options: &LaunchOptions, hooks: &Hooks<'_>) -> Result<ConnectedBrowser> {
+    let spawned = launch::spawn(options, hooks.prepare).await?;
+    let tree = (hooks.attach)(&spawned.child);
+    let (tx, rx) = mpsc::unbounded_channel();
+    let cdp = Cdp::connect(&spawned.ws_url, move |ev| {
+        let _ = tx.send(ev);
+    })
+    .await?;
+    let version = cdp.call(None, "Browser.getVersion", json!({})).await?;
+    let debug_port = parse_ws_port(&spawned.ws_url);
+    Ok(ConnectedBrowser {
+        child: spawned.child,
+        tree,
+        cdp,
+        rx,
+        version,
+        debug_port,
+        transport: CdpTransport::Tcp,
+    })
+}
+
+#[cfg(unix)]
+async fn connect_pipe(options: &LaunchOptions, hooks: &Hooks<'_>) -> Result<ConnectedBrowser> {
+    let mut spawned = launch::spawn_pipe(options, hooks.prepare).await?;
+    let tree = (hooks.attach)(&spawned.child);
+    let (tx, rx) = mpsc::unbounded_channel();
+    let cdp = match Cdp::connect_pipe(spawned.reader, spawned.writer, move |ev| {
+        let _ = tx.send(ev);
+    })
+    .await
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = spawned.child.kill().await;
+            let _ = spawned.child.wait().await;
+            return Err(e);
+        }
+    };
+    let version = match cdp.call(None, "Browser.getVersion", json!({})).await {
+        Ok(v) => v,
+        Err(e) => {
+            // If Chrome exited right after launch (e.g., ProcessSingleton profile lock), surface stderr.
+            for _ in 0..4 {
+                if let Ok(Some(status)) = spawned.child.try_wait() {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    return Err(launch::format_exit_error(status, &spawned.stderr_tail));
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let _ = spawned.child.kill().await;
+            let _ = spawned.child.wait().await;
+            return Err(e.context("Browser CDP pipe handshake failed"));
+        }
+    };
+    Ok(ConnectedBrowser {
+        child: spawned.child,
+        tree,
+        cdp,
+        rx,
+        version,
+        debug_port: 0,
+        transport: CdpTransport::Pipe,
+    })
+}
+
 impl Browser {
-    pub async fn launch(mut options: LaunchOptions, hooks: Hooks<'_>) -> Result<Browser> {
+    /// Launch Chrome over TCP WebSocket (`CdpTransport::Tcp`) to preserve `devtools_target()` / F12
+    /// DevTools compatibility. Callers that prefer `--remote-debugging-pipe` without binding a loopback
+    /// TCP port can use [`Browser::launch_pipe`] or [`Browser::launch_with_transport`].
+    pub async fn launch(options: LaunchOptions, hooks: Hooks<'_>) -> Result<Browser> {
+        Self::launch_with_transport(options, hooks, CdpTransport::Tcp).await
+    }
+
+    pub async fn launch_pipe(options: LaunchOptions, hooks: Hooks<'_>) -> Result<Browser> {
+        Self::launch_with_transport(options, hooks, CdpTransport::Pipe).await
+    }
+
+    pub async fn launch_with_transport(
+        mut options: LaunchOptions,
+        hooks: Hooks<'_>,
+        transport: CdpTransport,
+    ) -> Result<Browser> {
         let mut display = None;
         let mut xvfb_tree = None;
         if !options.headless {
@@ -907,15 +998,54 @@ impl Browser {
                 display = Some(child);
             }
         }
-        let spawned = launch::spawn(&options, hooks.prepare).await?;
-        let tree = (hooks.attach)(&spawned.child);
+        let connected = match transport {
+            CdpTransport::Tcp => connect_tcp(&options, &hooks).await?,
+            CdpTransport::Pipe => {
+                #[cfg(unix)]
+                {
+                    connect_pipe(&options, &hooks).await?
+                }
+                #[cfg(not(unix))]
+                {
+                    bail!("CDP pipe transport (--remote-debugging-pipe) is only supported on Unix platforms");
+                }
+            }
+            CdpTransport::Auto => {
+                #[cfg(unix)]
+                {
+                    match connect_pipe(&options, &hooks).await {
+                        Ok(conn) => conn,
+                        Err(pipe_err) => {
+                            if !launch::should_fallback_to_tcp(CdpTransport::Auto, &pipe_err) {
+                                return Err(pipe_err);
+                            }
+                            eprintln!(
+                                "[yi-browser] pipe transport failed ({pipe_err:#}); falling back to TCP WebSocket"
+                            );
+                            connect_tcp(&options, &hooks).await.map_err(|tcp_err| {
+                                anyhow!(
+                                    "CDP pipe launch failed ({pipe_err:#}); TCP fallback also failed: {tcp_err:#}"
+                                )
+                            })?
+                        }
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    connect_tcp(&options, &hooks).await?
+                }
+            }
+        };
+        let ConnectedBrowser {
+            child,
+            tree,
+            cdp,
+            mut rx,
+            version: v,
+            debug_port,
+            transport: active_transport,
+        } = connected;
         let tree: Box<dyn std::any::Any + Send + Sync> = Box::new((tree, xvfb_tree));
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let cdp = Cdp::connect(&spawned.ws_url, move |ev| {
-            let _ = tx.send(ev);
-        })
-        .await?;
-        let v = cdp.call(None, "Browser.getVersion", json!({})).await?;
         let default_ua = if options.headless && !launch::has_user_agent_arg(&options.extra_args) {
             DefaultUserAgent::from_version(&v)
         } else {
@@ -952,10 +1082,9 @@ impl Browser {
         inner.cdp.call(None, "Browser.setDownloadBehavior", downloads).await?;
         inner.cdp.call(None, "Target.setDiscoverTargets", json!({"discover": true})).await?;
         crate::view::spawn_caster(Arc::downgrade(&inner));
-        let debug_port = parse_ws_port(&spawned.ws_url);
         let op = inner.scope_op(DEFAULT_SCOPE);
         let proc = Arc::new(CoreProcess {
-            child: tokio::sync::Mutex::new(Some(spawned.child)),
+            child: tokio::sync::Mutex::new(Some(child)),
             display: tokio::sync::Mutex::new(display),
             _tree: tree,
         });
@@ -965,12 +1094,18 @@ impl Browser {
             options,
             version: v["product"].as_str().unwrap_or("").to_string(),
             debug_port,
+            transport: active_transport,
             scope: DEFAULT_SCOPE.to_string(),
             op,
         };
         // The first about:blank tab
         b.wait_until(Duration::from_secs(10), |st| st.current_tab_in(DEFAULT_SCOPE).is_some()).await.map_err(|_| anyhow!("Browser did not open an initial tab"))?;
         Ok(b)
+    }
+
+    /// The resolved CDP transport backing this browser (`Pipe` or `Tcp`).
+    pub fn transport(&self) -> CdpTransport {
+        self.transport
     }
 
     pub fn scope(&self) -> &str {
@@ -985,6 +1120,7 @@ impl Browser {
             options: self.options.clone(),
             version: self.version.clone(),
             debug_port: self.debug_port,
+            transport: self.transport,
             scope: scope.to_string(),
             op,
         }
@@ -1360,5 +1496,66 @@ mod tests {
         assert!(de.user_agent.contains("Chrome/159.0.0.0"));
         assert!(de.user_agent.contains("Edg/159.0.0.0"));
         assert_eq!(de.metadata["brands"][0]["brand"], "Microsoft Edge");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn auto_transport_falls_back_to_tcp_on_pipe_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-chrome.sh");
+        let marker = dir.path().join("tcp-invoked");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"--remote-debugging-port=0\" ]; then\n    echo ok > \"$TEST_MARKER\"\n    echo \"tcp-fallback-invoked\" >&2\n    exit 2\n  fi\ndone\necho \"pipe-unsupported\" >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut opts = LaunchOptions::new(script, dir.path().join("profile"), true);
+        opts.extra_args.push("--user-agent=Test/1.0".into());
+        opts.env.push(("TEST_MARKER".into(), marker.to_string_lossy().into_owned()));
+        let none = |_: &mut Command| {};
+        let attach = |_: &Child| -> Box<dyn std::any::Any + Send + Sync> { Box::new(()) };
+
+        let err = match Browser::launch_with_transport(opts, Hooks { prepare: &none, attach: &attach }, CdpTransport::Auto).await {
+            Ok(_) => panic!("expected fake browser script to fail"),
+            Err(e) => e,
+        };
+        let msg = err.to_string();
+        assert!(marker.exists(), "expected Auto mode to invoke TCP fallback, err={msg}");
+        assert!(msg.contains("CDP pipe launch failed"), "{msg}");
+        assert!(msg.contains("pipe-unsupported"), "{msg}");
+        assert!(msg.contains("tcp-fallback-invoked"), "{msg}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn auto_transport_does_not_fallback_on_profile_lock() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-chrome-locked.sh");
+        let marker = dir.path().join("tcp-invoked");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"--remote-debugging-port=0\" ]; then\n    echo ok > \"$TEST_MARKER\"\n    exit 2\n  fi\ndone\necho \"ProcessSingleton: profile appears to be in use\" >&2\nexit 21\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut opts = LaunchOptions::new(script, dir.path().join("profile"), true);
+        opts.extra_args.push("--user-agent=Test/1.0".into());
+        opts.env.push(("TEST_MARKER".into(), marker.to_string_lossy().into_owned()));
+        let none = |_: &mut Command| {};
+        let attach = |_: &Child| -> Box<dyn std::any::Any + Send + Sync> { Box::new(()) };
+
+        let err = match Browser::launch_with_transport(opts, Hooks { prepare: &none, attach: &attach }, CdpTransport::Auto).await {
+            Ok(_) => panic!("expected locked profile to fail"),
+            Err(e) => e,
+        };
+        assert!(!marker.exists(), "Auto mode must not fall back to TCP on profile lock");
+        assert!(err.to_string().contains("in use by another browser process"), "{err}");
     }
 }
