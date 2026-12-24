@@ -139,6 +139,7 @@ fn mk_chaos_session(
         ai_dispatched: false,
         user_taken_over: false,
         active_schedule_count: 0,
+        schedule_count: Some(0),
     }
 }
 

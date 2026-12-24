@@ -3,11 +3,10 @@
 use yi_proto::{DaemonSettings, SessionKind};
 #[cfg(unix)]
 use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-#[cfg(any(unix, test))]
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -1086,8 +1085,278 @@ pub fn extra_args_for_agent(agent_id: &str, settings: &DaemonSettings) -> Vec<St
         .unwrap_or_default()
 }
 
+const TOOL_VERSION_CACHE_VERSION: u32 = 1;
+const MAX_TOOL_VERSION_CACHE_FILE_BYTES: u64 = 64 * 1024;
+const MAX_TOOL_VERSION_CACHE_ENTRIES: usize = 64;
+const MAX_CACHED_VERSION_LEN: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct ToolVersionCacheEntry {
+    #[serde(default)]
+    target: String,
+    mtime_secs: i64,
+    mtime_nanos: u32,
+    size: u64,
+    version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct ToolVersionCache {
+    version: u32,
+    entries: BTreeMap<String, ToolVersionCacheEntry>,
+}
+
+fn tool_version_cache_file() -> PathBuf {
+    crate::paths::base_dir().join("tool-versions.cache")
+}
+
+#[derive(Default)]
+struct ToolVersionCacheState {
+    generation: u64,
+    loaded_path: Option<PathBuf>,
+    entries: BTreeMap<String, ToolVersionCacheEntry>,
+}
+
+fn tool_version_cache_slot() -> &'static Mutex<ToolVersionCacheState> {
+    static SLOT: OnceLock<Mutex<ToolVersionCacheState>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(ToolVersionCacheState::default()))
+}
+
+fn ensure_tool_version_cache_loaded<'a>(
+    state: &'a mut ToolVersionCacheState,
+    cache_file: &Path,
+) -> &'a mut BTreeMap<String, ToolVersionCacheEntry> {
+    if state.loaded_path.as_deref() != Some(cache_file) {
+        state.entries = read_tool_version_cache_file(cache_file);
+        state.loaded_path = Some(cache_file.to_path_buf());
+    }
+    &mut state.entries
+}
+
+fn is_safe_cached_version(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= MAX_CACHED_VERSION_LEN
+        && !s.bytes().any(|b| matches!(b, b'\0' | b'\n' | b'\r'))
+}
+
+fn tool_version_stamp(p: &Path) -> Option<(String, String, i64, u32, u64)> {
+    let meta = std::fs::metadata(p).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let (mtime_secs, mtime_nanos) = match meta.modified() {
+        Ok(t) => match t.duration_since(std::time::UNIX_EPOCH) {
+            Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+            Err(e) => {
+                let d = e.duration();
+                (-(d.as_secs() as i64), d.subsec_nanos())
+            }
+        },
+        Err(_) => return None,
+    };
+    let key = p.to_string_lossy().into_owned();
+    let target = std::fs::canonicalize(p)
+        .ok()
+        .map(|c| c.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Some((key, target, mtime_secs, mtime_nanos, meta.len()))
+}
+
+fn read_tool_version_cache_file(cache_file: &Path) -> BTreeMap<String, ToolVersionCacheEntry> {
+    let Ok(meta) = std::fs::symlink_metadata(cache_file) else {
+        return BTreeMap::new();
+    };
+    if meta.file_type().is_symlink()
+        || !meta.is_file()
+        || meta.len() > MAX_TOOL_VERSION_CACHE_FILE_BYTES
+    {
+        return BTreeMap::new();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return BTreeMap::new();
+        }
+    }
+    let Ok(raw) = std::fs::read(cache_file) else {
+        return BTreeMap::new();
+    };
+    let Ok(parsed) = serde_json::from_slice::<ToolVersionCache>(&raw) else {
+        return BTreeMap::new();
+    };
+    if parsed.version != TOOL_VERSION_CACHE_VERSION {
+        return BTreeMap::new();
+    }
+    parsed
+        .entries
+        .into_iter()
+        .filter(|(k, v)| !k.is_empty() && is_safe_cached_version(&v.version))
+        .take(MAX_TOOL_VERSION_CACHE_ENTRIES)
+        .collect()
+}
+
+fn write_tool_version_cache_file(
+    cache_file: &Path,
+    entries: &BTreeMap<String, ToolVersionCacheEntry>,
+) {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let Some(parent) = cache_file.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let payload = ToolVersionCache {
+        version: TOOL_VERSION_CACHE_VERSION,
+        entries: entries.clone(),
+    };
+    let Ok(bytes) = serde_json::to_vec(&payload) else {
+        return;
+    };
+    if bytes.len() as u64 > MAX_TOOL_VERSION_CACHE_FILE_BYTES {
+        return;
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(
+        ".tool-versions.cache.tmp.{}.{}",
+        std::process::id(),
+        seq
+    ));
+    let write_ok = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(&bytes)?;
+        f.flush()?;
+        Ok(())
+    })();
+    if write_ok.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return;
+    }
+    if std::fs::rename(&tmp, cache_file).is_err() {
+        #[cfg(windows)]
+        {
+            let _ = std::fs::remove_file(cache_file);
+            if std::fs::rename(&tmp, cache_file).is_ok() {
+                return;
+            }
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+fn lookup_cached_tool_version_in(
+    slot: &Mutex<ToolVersionCacheState>,
+    cache_file: &Path,
+    p: &Path,
+) -> (Option<String>, u64) {
+    let stamp = tool_version_stamp(p);
+    let mut state = slot.lock().unwrap();
+    let gen = state.generation;
+    let Some((key, target, mtime_secs, mtime_nanos, size)) = stamp else {
+        return (None, gen);
+    };
+    let entries = ensure_tool_version_cache_loaded(&mut state, cache_file);
+    let hit = entries.get(&key).and_then(|entry| {
+        if entry.target == target
+            && entry.mtime_secs == mtime_secs
+            && entry.mtime_nanos == mtime_nanos
+            && entry.size == size
+            && is_safe_cached_version(&entry.version)
+        {
+            Some(entry.version.clone())
+        } else {
+            None
+        }
+    });
+    (hit, gen)
+}
+
+fn lookup_cached_tool_version(cache_file: &Path, p: &Path) -> (Option<String>, u64) {
+    lookup_cached_tool_version_in(tool_version_cache_slot(), cache_file, p)
+}
+
+fn store_cached_tool_version_in(
+    slot: &Mutex<ToolVersionCacheState>,
+    cache_file: &Path,
+    p: &Path,
+    version: &str,
+    expected_gen: u64,
+) {
+    if !is_safe_cached_version(version) {
+        return;
+    }
+    let Some((key, target, mtime_secs, mtime_nanos, size)) = tool_version_stamp(p) else {
+        return;
+    };
+    // Serialize in-memory mutation and disk persistence under the same mutex and fence by
+    // `generation` so concurrent worker probes never overwrite newer snapshots, race
+    // `remove_file + rename` on Windows, or resurrect stale versions after invalidation.
+    let mut state = slot.lock().unwrap();
+    if state.generation != expected_gen {
+        return;
+    }
+    let entries = ensure_tool_version_cache_loaded(&mut state, cache_file);
+    entries.insert(
+        key,
+        ToolVersionCacheEntry {
+            target,
+            mtime_secs,
+            mtime_nanos,
+            size,
+            version: version.to_string(),
+        },
+    );
+    while entries.len() > MAX_TOOL_VERSION_CACHE_ENTRIES {
+        if let Some(first_key) = entries.keys().next().cloned() {
+            entries.remove(&first_key);
+        } else {
+            break;
+        }
+    }
+    write_tool_version_cache_file(cache_file, entries);
+}
+
+fn store_cached_tool_version(cache_file: &Path, p: &Path, version: &str, expected_gen: u64) {
+    store_cached_tool_version_in(tool_version_cache_slot(), cache_file, p, version, expected_gen);
+}
+
+fn invalidate_tool_version_cache_in(slot: &Mutex<ToolVersionCacheState>, cache_file: &Path) {
+    let mut state = slot.lock().unwrap();
+    state.generation = state.generation.wrapping_add(1);
+    state.loaded_path = Some(cache_file.to_path_buf());
+    state.entries.clear();
+    let _ = std::fs::remove_file(cache_file);
+}
+
+fn invalidate_tool_version_cache_at(cache_file: &Path) {
+    invalidate_tool_version_cache_in(tool_version_cache_slot(), cache_file);
+}
+
+/// Drop cached CLI `--version` metadata so explicit detection refreshes (e.g. after CLI upgrades
+/// where wrapper shims keep identical mtime/size) re-probe live executables.
+pub(crate) fn invalidate_tool_version_cache() {
+    let cache_file = tool_version_cache_file();
+    invalidate_tool_version_cache_at(&cache_file);
+}
+
 pub(crate) fn version_of(p: &Path) -> Option<String> {
-    version_of_timeout(p, Duration::from_secs(8))
+    let cache_file = tool_version_cache_file();
+    let (cached, start_gen) = lookup_cached_tool_version(&cache_file, p);
+    if let Some(ver) = cached {
+        return Some(ver);
+    }
+    let probed = version_of_timeout(p, Duration::from_secs(8))?;
+    store_cached_tool_version(&cache_file, p, &probed, start_gen);
+    Some(probed)
 }
 
 pub fn version_of_timeout(p: &Path, timeout: Duration) -> Option<String> {
@@ -1670,5 +1939,111 @@ mod path_tests {
         // Explicit extension still matches bare filename when requested.
         let explicit = find_in_path_dirs("tool.cmd", &dirs, Some(".EXE;.CMD;.BAT"), true);
         assert_eq!(explicit, vec![d1.join("tool.cmd")]);
+    }
+
+    #[test]
+    fn tool_version_cache_hits_invalidates_on_change_and_rejects_unsafe_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_file = tmp.path().join("tool-versions.cache");
+        let bin = tmp.path().join("demo-tool");
+        std::fs::write(&bin, b"v1-binary-payload").unwrap();
+        // Use a test-local cache slot so parallel tests calling `invalidate_tool_version_cache()`
+        // on the process-global slot cannot race this test's generation counter.
+        let slot = Mutex::new(ToolVersionCacheState::default());
+
+        let (hit, gen0) = lookup_cached_tool_version_in(&slot, &cache_file, &bin);
+        assert!(hit.is_none());
+        store_cached_tool_version_in(&slot, &cache_file, &bin, "1.2.3", gen0);
+        assert_eq!(
+            lookup_cached_tool_version_in(&slot, &cache_file, &bin)
+                .0
+                .as_deref(),
+            Some("1.2.3")
+        );
+
+        // Reloading from disk after clearing in-memory slot still hits.
+        {
+            let mut st = slot.lock().unwrap();
+            st.loaded_path = None;
+            st.entries.clear();
+        }
+        assert_eq!(
+            lookup_cached_tool_version_in(&slot, &cache_file, &bin)
+                .0
+                .as_deref(),
+            Some("1.2.3")
+        );
+
+        // Changing binary size invalidates the cached version.
+        std::fs::write(&bin, b"v2-binary-payload-longer").unwrap();
+        let (hit2, gen1) = lookup_cached_tool_version_in(&slot, &cache_file, &bin);
+        assert!(hit2.is_none());
+
+        // Unsafe version strings (newlines/NUL) are never cached.
+        store_cached_tool_version_in(&slot, &cache_file, &bin, "1.2.3\nevil", gen1);
+        assert!(lookup_cached_tool_version_in(&slot, &cache_file, &bin).0.is_none());
+
+        // Stale probe started before `invalidate_tool_version_cache_in` must not resurrect entries.
+        let (_, before_inv_gen) = lookup_cached_tool_version_in(&slot, &cache_file, &bin);
+        invalidate_tool_version_cache_in(&slot, &cache_file);
+        store_cached_tool_version_in(&slot, &cache_file, &bin, "stale-old-version", before_inv_gen);
+        assert!(lookup_cached_tool_version_in(&slot, &cache_file, &bin).0.is_none());
+        assert!(!cache_file.exists(), "stale store must not recreate invalidated cache file");
+
+        // Concurrent stores across multiple threads must serialize disk writes without losing entries.
+        let bins: Vec<PathBuf> = (0..6)
+            .map(|i| {
+                let p = tmp.path().join(format!("concurrent-bin-{i}"));
+                std::fs::write(&p, format!("payload-{i}")).unwrap();
+                p
+            })
+            .collect();
+        let (_, conc_gen) = lookup_cached_tool_version_in(&slot, &cache_file, &bins[0]);
+        std::thread::scope(|s| {
+            for (i, p) in bins.iter().enumerate() {
+                let slot_ref = &slot;
+                let cf = &cache_file;
+                s.spawn(move || {
+                    store_cached_tool_version_in(slot_ref, cf, p, &format!("2.0.{i}"), conc_gen);
+                });
+            }
+        });
+        {
+            let mut st = slot.lock().unwrap();
+            st.loaded_path = None;
+            st.entries.clear();
+        }
+        for (i, p) in bins.iter().enumerate() {
+            assert_eq!(
+                lookup_cached_tool_version_in(&slot, &cache_file, p)
+                    .0
+                    .as_deref(),
+                Some(format!("2.0.{i}").as_str()),
+                "concurrent cache write lost entry {i}"
+            );
+        }
+
+        // Reject oversized cache files cleanly.
+        let huge_cache = tmp.path().join("huge-tool-versions.cache");
+        std::fs::write(&huge_cache, vec![b' '; (MAX_TOOL_VERSION_CACHE_FILE_BYTES + 16) as usize])
+            .unwrap();
+        assert!(read_tool_version_cache_file(&huge_cache).is_empty());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let sym_cache = tmp.path().join("symlink-tool-versions.cache");
+            std::os::unix::fs::symlink(&cache_file, &sym_cache).unwrap();
+            assert!(
+                read_tool_version_cache_file(&sym_cache).is_empty(),
+                "symlinked tool-versions.cache must be rejected"
+            );
+
+            std::fs::set_permissions(&cache_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(
+                read_tool_version_cache_file(&cache_file).is_empty(),
+                "group/world-readable tool-versions.cache must be rejected"
+            );
+        }
     }
 }

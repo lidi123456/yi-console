@@ -856,9 +856,31 @@ impl Hub {
         self.store.events_since(id, since, 20_000)
     }
 
+    pub fn backlog_since_bounded(
+        &self,
+        id: &str,
+        since: i64,
+        limit: usize,
+    ) -> Result<(Vec<Event>, bool)> {
+        self.get(id)?;
+        self.store.events_since_bounded(id, since, limit.min(20_000))
+    }
+
     pub fn append_backlog_json(&self, id: &str, since: i64, out: &mut String) -> Result<i64> {
         self.get(id)?;
         self.store.append_events_since_json(id, since, 20_000, out)
+    }
+
+    pub fn append_backlog_since_bounded_json(
+        &self,
+        id: &str,
+        since: i64,
+        limit: usize,
+        out: &mut String,
+    ) -> Result<(bool, i64)> {
+        self.get(id)?;
+        self.store
+            .append_events_since_bounded_json(id, since, limit.min(20_000), out)
     }
 
     /// The latest limit events (before empty) or the limit events before `before`, so long sessions don't have to be sent all at once on open.

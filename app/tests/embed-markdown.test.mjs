@@ -623,4 +623,13 @@ describe('ChatView & tableEnhance: scoped pre-paint fitting and fold-safe scroll
     assert.match(tblSrc, /if \(!scope \|\| scope\.contains\(root\)\)/);
     assert.match(tblSrc, /queueMicrotask\(\(\) => \{\s*fitMicrotaskScheduled = false;/);
   });
+
+  test('ChatMarkdown short-circuits equivalent static re-renders and streams.ts marks large catch-ups as isBulk', () => {
+    const mdSrc = fs.readFileSync(path.join(srcDir, 'components/ChatMarkdown.tsx'), 'utf8');
+    assert.match(mdSrc, /prev !== null &&\s*prev\.model === model &&\s*prev\.embedsEnabled === embedsEnabled/);
+    assert.match(mdSrc, /imgCtxEqual\(prev\.ctx, ctx\)\s*\)\s*\{\s*return;\s*\}/);
+    const streamsSrc = fs.readFileSync(path.join(srcDir, 'store/streams.ts'), 'utf8');
+    assert.match(streamsSrc, /const isBulkCatchUp = since === 0 \|\| \(hintLastSeq > since && hintLastSeq - since > 8\);/);
+    assert.match(streamsSrc, /recordHostServerNow\(hostId, r\.serverNow, \{ t0: subT0, t1: Date\.now\(\), isBulk: isBulkCatchUp \}\)/);
+  });
 });

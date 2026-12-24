@@ -1902,3 +1902,91 @@ async fn subscribe_backlog_line_emits_events_live_info_and_trailing_max_seq() {
         "subscribe_backlog_line must end with trailing maxSeq for O(1) ClientHub extraction: {line}"
     );
 }
+
+#[tokio::test]
+async fn history_backlog_line_supports_bounded_since_seq_and_preserves_tail_format() {
+    let store = crate::store::Store::open_memory().unwrap();
+    let sid = "s-hist-since".to_string();
+    let sess: yi_proto::SessionInfo = serde_json::from_value(json!({
+        "id": sid,
+        "tool": "claude",
+        "mode": "structured",
+        "cwd": "/tmp",
+        "title": "s-hist-since",
+        "status": "idle",
+        "createdAt": 1,
+        "updatedAt": 1,
+        "lastSeq": 0,
+        "pendingPermissions": 0,
+        "usage": {}
+    }))
+    .unwrap();
+    store.save_session(&sess).unwrap();
+    let hub = Hub::new(store, DaemonSettings::default());
+    for i in 1..=5 {
+        hub.emit(
+            &sid,
+            0,
+            EventBody::UserMessage {
+                text: format!("msg-{i}"),
+                images: vec![],
+                origin: None,
+            },
+        );
+    }
+
+    // Forward `sinceSeq` query with room for all remaining rows -> `hasMore: false`, echoes `sinceSeq`.
+    let line_all = history_backlog_line(
+        &hub,
+        11,
+        &json!({ "sessionId": sid, "sinceSeq": 2, "limit": 10 }),
+    )
+    .await
+    .unwrap();
+    let parsed_all: Value = serde_json::from_str(&line_all).unwrap();
+    let seqs_all: Vec<i64> = parsed_all["result"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(seqs_all, vec![3, 4, 5]);
+    assert_eq!(parsed_all["result"]["sinceSeq"], 2);
+    assert_eq!(parsed_all["result"]["hasMore"], false);
+    assert_eq!(parsed_all["result"]["maxSeq"], 5);
+    assert!(line_all.ends_with(",\"sinceSeq\":2,\"hasMore\":false,\"maxSeq\":5}}"));
+
+    // Bounded forward `sinceSeq` query truncating at `limit` -> `hasMore: true`.
+    let line_part = history_backlog_line(
+        &hub,
+        12,
+        &json!({ "sessionId": sid, "sinceSeq": 1, "limit": 2 }),
+    )
+    .await
+    .unwrap();
+    let parsed_part: Value = serde_json::from_str(&line_part).unwrap();
+    let seqs_part: Vec<i64> = parsed_part["result"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(seqs_part, vec![2, 3]);
+    assert_eq!(parsed_part["result"]["sinceSeq"], 1);
+    assert_eq!(parsed_part["result"]["hasMore"], true);
+    assert_eq!(parsed_part["result"]["maxSeq"], 3);
+
+    // Legacy tail query without `sinceSeq` omits `sinceSeq` verbatim.
+    let line_tail = history_backlog_line(
+        &hub,
+        13,
+        &json!({ "sessionId": sid, "limit": 2 }),
+    )
+    .await
+    .unwrap();
+    let parsed_tail: Value = serde_json::from_str(&line_tail).unwrap();
+    assert!(parsed_tail["result"].get("sinceSeq").is_none());
+    assert_eq!(parsed_tail["result"]["hasMore"], true);
+    assert_eq!(parsed_tail["result"]["maxSeq"], 5);
+    assert!(line_tail.ends_with(",\"hasMore\":true,\"maxSeq\":5}}"));
+}

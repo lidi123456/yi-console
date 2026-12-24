@@ -902,6 +902,7 @@ pub(crate) fn test_session_info(
         ai_dispatched: false,
         user_taken_over: false,
         active_schedule_count: 0,
+        schedule_count: Some(0),
     }
 }
 

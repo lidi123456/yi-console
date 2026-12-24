@@ -2811,94 +2811,131 @@ impl Store {
     }
 
     pub fn get_session_schedule(&self, id: &str) -> Result<Option<SessionSchedule>> {
-        let c = self.conn.lock().unwrap();
-        Ok(c.query_row(
-            "SELECT id, session_id, name, prompt, kind, cron_expr, overlap_policy,
-                    enabled, paused_reason, max_runs, run_count, consecutive_errors,
-                    expires_at, next_run_at, last_run_at, last_status, last_error,
-                    created_by, created_at, updated_at
-             FROM session_schedules WHERE id = ?1",
-            params![id],
-            row_to_session_schedule,
-        )
-        .optional()?)
+        self.with_read_conn(|c| {
+            Ok(c.query_row(
+                "SELECT id, session_id, name, prompt, kind, cron_expr, overlap_policy,
+                        enabled, paused_reason, max_runs, run_count, consecutive_errors,
+                        expires_at, next_run_at, last_run_at, last_status, last_error,
+                        created_by, created_at, updated_at
+                 FROM session_schedules WHERE id = ?1",
+                params![id],
+                row_to_session_schedule,
+            )
+            .optional()?)
+        })
     }
 
     pub fn list_session_schedules(&self, session_id: Option<&str>) -> Result<Vec<SessionSchedule>> {
-        let c = self.conn.lock().unwrap();
-        let mut out = Vec::new();
-        if let Some(sid) = session_id {
-            let mut st = c.prepare(
-                "SELECT id, session_id, name, prompt, kind, cron_expr, overlap_policy,
-                        enabled, paused_reason, max_runs, run_count, consecutive_errors,
-                        expires_at, next_run_at, last_run_at, last_status, last_error,
-                        created_by, created_at, updated_at
-                 FROM session_schedules WHERE session_id = ?1
-                 ORDER BY enabled DESC, COALESCE(next_run_at, 9223372036854775807) ASC, created_at ASC",
-            )?;
-            for row in st.query_map(params![sid], row_to_session_schedule)? {
-                out.push(row?);
+        self.with_read_conn(|c| {
+            let mut out = Vec::new();
+            if let Some(sid) = session_id {
+                let mut st = c.prepare(
+                    "SELECT id, session_id, name, prompt, kind, cron_expr, overlap_policy,
+                            enabled, paused_reason, max_runs, run_count, consecutive_errors,
+                            expires_at, next_run_at, last_run_at, last_status, last_error,
+                            created_by, created_at, updated_at
+                     FROM session_schedules WHERE session_id = ?1
+                     ORDER BY enabled DESC, COALESCE(next_run_at, 9223372036854775807) ASC, created_at ASC",
+                )?;
+                for row in st.query_map(params![sid], row_to_session_schedule)? {
+                    out.push(row?);
+                }
+            } else {
+                let mut st = c.prepare(
+                    "SELECT id, session_id, name, prompt, kind, cron_expr, overlap_policy,
+                            enabled, paused_reason, max_runs, run_count, consecutive_errors,
+                            expires_at, next_run_at, last_run_at, last_status, last_error,
+                            created_by, created_at, updated_at
+                     FROM session_schedules
+                     ORDER BY enabled DESC, COALESCE(next_run_at, 9223372036854775807) ASC, created_at ASC",
+                )?;
+                for row in st.query_map([], row_to_session_schedule)? {
+                    out.push(row?);
+                }
             }
-        } else {
-            let mut st = c.prepare(
-                "SELECT id, session_id, name, prompt, kind, cron_expr, overlap_policy,
-                        enabled, paused_reason, max_runs, run_count, consecutive_errors,
-                        expires_at, next_run_at, last_run_at, last_status, last_error,
-                        created_by, created_at, updated_at
-                 FROM session_schedules
-                 ORDER BY enabled DESC, COALESCE(next_run_at, 9223372036854775807) ASC, created_at ASC",
-            )?;
-            for row in st.query_map([], row_to_session_schedule)? {
-                out.push(row?);
-            }
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     pub fn list_enabled_session_schedules(&self) -> Result<Vec<SessionSchedule>> {
-        let c = self.conn.lock().unwrap();
-        let mut st = c.prepare(
-            "SELECT id, session_id, name, prompt, kind, cron_expr, overlap_policy,
-                    enabled, paused_reason, max_runs, run_count, consecutive_errors,
-                    expires_at, next_run_at, last_run_at, last_status, last_error,
-                    created_by, created_at, updated_at
-             FROM session_schedules WHERE enabled = 1
-             ORDER BY COALESCE(next_run_at, 9223372036854775807) ASC, created_at ASC",
-        )?;
-        let mut out = Vec::new();
-        for row in st.query_map([], row_to_session_schedule)? {
-            out.push(row?);
-        }
-        Ok(out)
+        self.with_read_conn(|c| {
+            let mut st = c.prepare(
+                "SELECT id, session_id, name, prompt, kind, cron_expr, overlap_policy,
+                        enabled, paused_reason, max_runs, run_count, consecutive_errors,
+                        expires_at, next_run_at, last_run_at, last_status, last_error,
+                        created_by, created_at, updated_at
+                 FROM session_schedules WHERE enabled = 1
+                 ORDER BY COALESCE(next_run_at, 9223372036854775807) ASC, created_at ASC",
+            )?;
+            let mut out = Vec::new();
+            for row in st.query_map([], row_to_session_schedule)? {
+                out.push(row?);
+            }
+            Ok(out)
+        })
     }
 
     pub fn count_session_schedules(&self, session_id: Option<&str>) -> Result<usize> {
-        let c = self.conn.lock().unwrap();
-        let count: i64 = if let Some(sid) = session_id {
-            c.query_row(
-                "SELECT COUNT(*) FROM session_schedules WHERE session_id = ?1",
-                params![sid],
-                |r| r.get(0),
-            )?
-        } else {
-            c.query_row("SELECT COUNT(*) FROM session_schedules", [], |r| r.get(0))?
-        };
-        Ok(count.max(0) as usize)
+        self.with_read_conn(|c| {
+            let count: i64 = if let Some(sid) = session_id {
+                c.query_row(
+                    "SELECT COUNT(*) FROM session_schedules WHERE session_id = ?1",
+                    params![sid],
+                    |r| r.get(0),
+                )?
+            } else {
+                c.query_row("SELECT COUNT(*) FROM session_schedules", [], |r| r.get(0))?
+            };
+            Ok(count.max(0) as usize)
+        })
     }
 
+    #[allow(dead_code)]
     pub fn active_schedule_counts_by_session(&self) -> Result<HashMap<String, u32>> {
-        let c = self.conn.lock().unwrap();
-        let mut st = c.prepare(
-            "SELECT session_id, COUNT(*) FROM session_schedules WHERE enabled = 1 GROUP BY session_id",
-        )?;
-        let mut out = HashMap::new();
-        for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
-            let (sid, n) = row?;
-            if n > 0 {
-                out.insert(sid, n.min(u32::MAX as i64) as u32);
+        self.with_read_conn(|c| {
+            let mut st = c.prepare(
+                "SELECT session_id, COUNT(*) FROM session_schedules WHERE enabled = 1 GROUP BY session_id",
+            )?;
+            let mut out = HashMap::new();
+            for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+                let (sid, n) = row?;
+                if n > 0 {
+                    out.insert(sid, n.min(u32::MAX as i64) as u32);
+                }
             }
-        }
-        Ok(out)
+            Ok(out)
+        })
+    }
+
+    /// Return `(total_count, active_count)` of `session_schedules` per session in a single read query.
+    pub fn schedule_counts_by_session(&self) -> Result<HashMap<String, (u32, u32)>> {
+        self.with_read_conn(|c| {
+            let mut st = c.prepare(
+                "SELECT session_id, COUNT(*), SUM(CASE WHEN enabled = 1 THEN 1 ELSE 0 END)
+                 FROM session_schedules
+                 GROUP BY session_id",
+            )?;
+            let mut out = HashMap::new();
+            for row in st.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })? {
+                let (sid, total, active) = row?;
+                if total > 0 {
+                    out.insert(
+                        sid,
+                        (
+                            total.min(u32::MAX as i64) as u32,
+                            active.max(0).min(u32::MAX as i64) as u32,
+                        ),
+                    );
+                }
+            }
+            Ok(out)
+        })
     }
 
     pub fn delete_session_schedule(&self, id: &str) -> Result<bool> {
@@ -2950,32 +2987,33 @@ impl Store {
         schedule_id: &str,
         limit: usize,
     ) -> Result<Vec<SessionScheduleRun>> {
-        let c = self.conn.lock().unwrap();
-        let lim = limit.clamp(1, 200) as i64;
-        let mut st = c.prepare(
-            "SELECT id, schedule_id, session_id, scheduled_at, triggered_at, status, reason, manual
-             FROM session_schedule_runs
-             WHERE schedule_id = ?1
-             ORDER BY triggered_at DESC, rowid DESC
-             LIMIT ?2",
-        )?;
-        let mut out = Vec::new();
-        for row in st.query_map(params![schedule_id, lim], |r| {
-            let manual: i64 = r.get(7)?;
-            Ok(SessionScheduleRun {
-                id: r.get(0)?,
-                schedule_id: r.get(1)?,
-                session_id: r.get(2)?,
-                scheduled_at: r.get(3)?,
-                triggered_at: r.get(4)?,
-                status: r.get(5)?,
-                reason: r.get(6)?,
-                manual: manual != 0,
-            })
-        })? {
-            out.push(row?);
-        }
-        Ok(out)
+        self.with_read_conn(|c| {
+            let lim = limit.clamp(1, 200) as i64;
+            let mut st = c.prepare(
+                "SELECT id, schedule_id, session_id, scheduled_at, triggered_at, status, reason, manual
+                 FROM session_schedule_runs
+                 WHERE schedule_id = ?1
+                 ORDER BY triggered_at DESC, rowid DESC
+                 LIMIT ?2",
+            )?;
+            let mut out = Vec::new();
+            for row in st.query_map(params![schedule_id, lim], |r| {
+                let manual: i64 = r.get(7)?;
+                Ok(SessionScheduleRun {
+                    id: r.get(0)?,
+                    schedule_id: r.get(1)?,
+                    session_id: r.get(2)?,
+                    scheduled_at: r.get(3)?,
+                    triggered_at: r.get(4)?,
+                    status: r.get(5)?,
+                    reason: r.get(6)?,
+                    manual: manual != 0,
+                })
+            })? {
+                out.push(row?);
+            }
+            Ok(out)
+        })
     }
 
     /// Persist a structured set of code-review findings submitted via `review.submit_findings`
@@ -3182,6 +3220,45 @@ impl Store {
         Ok(out)
     }
 
+    /// Events with `seq > since`, at most `limit` (ascending by seq), plus whether more rows exist beyond `limit`.
+    pub fn events_since_bounded(
+        &self,
+        session_id: &str,
+        since: i64,
+        limit: usize,
+    ) -> Result<(Vec<Event>, bool)> {
+        if limit == 0 {
+            let more = self.with_read_conn(|c| {
+                let exists: i64 = c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM events WHERE session_id = ?1 AND seq > ?2 LIMIT 1)",
+                    params![session_id, since],
+                    |r| r.get(0),
+                )?;
+                Ok(exists != 0)
+            })?;
+            return Ok((Vec::new(), more));
+        }
+        let mut raw_rows: Vec<(i64, i64, String)> = self.with_read_conn(|c| {
+            let mut st = c.prepare(
+                "SELECT seq, ts, body FROM events WHERE session_id = ?1 AND seq > ?2
+                 ORDER BY seq ASC LIMIT ?3",
+            )?;
+            let rows = st.query_map(params![session_id, since, limit as i64 + 1], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })?;
+        let more = raw_rows.len() > limit;
+        raw_rows.truncate(limit);
+        let mut out = Vec::with_capacity(raw_rows.len());
+        for (seq, ts, body) in raw_rows {
+            if let Ok(body) = serde_json::from_str::<EventBody>(&body) {
+                out.push(Event { seq, ts, body });
+            }
+        }
+        Ok((out, more))
+    }
+
     /// Append a JSON array `[...]` of events with `seq > since` directly into `out`, returning the max `seq` emitted.
     /// Zero per-event `String` allocations and zero `serde_json` lexing on non-handoff rows.
     pub fn append_events_since_json(
@@ -3227,6 +3304,67 @@ impl Store {
         }
         out.push(']');
         Ok(max_seq)
+    }
+
+    /// Append a JSON array `[...]` of up to `limit` events with `seq > since` directly into `out`,
+    /// returning `(has_more, max_seq)` so bulk incremental catch-up can detect truncation without extra queries.
+    pub fn append_events_since_bounded_json(
+        &self,
+        session_id: &str,
+        since: i64,
+        limit: usize,
+        out: &mut String,
+    ) -> Result<(bool, i64)> {
+        if limit == 0 {
+            let more = self.with_read_conn(|c| {
+                let exists: i64 = c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM events WHERE session_id = ?1 AND seq > ?2 LIMIT 1)",
+                    params![session_id, since],
+                    |r| r.get(0),
+                )?;
+                Ok(exists != 0)
+            })?;
+            out.push_str("[]");
+            return Ok((more, 0));
+        }
+        let mut raw_rows: Vec<(i64, i64, String, String)> = self.with_read_conn(|c| {
+            let mut st = c.prepare(
+                "SELECT seq, ts, kind, body FROM events WHERE session_id = ?1 AND seq > ?2
+                 ORDER BY seq ASC LIMIT ?3",
+            )?;
+            let rows = st.query_map(params![session_id, since, limit as i64 + 1], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })?;
+        let more = raw_rows.len() > limit;
+        raw_rows.truncate(limit);
+        let extra: usize = raw_rows.iter().map(|(_, _, _, b)| b.len() + 40).sum();
+        out.reserve(extra + 2);
+        out.push('[');
+        let mut first = true;
+        let mut max_seq = 0i64;
+        for (seq, ts, kind, body) in &raw_rows {
+            let mark = out.len();
+            if !first {
+                out.push(',');
+            }
+            if append_raw_event_json(out, *seq, *ts, kind, body) {
+                first = false;
+                if *seq > max_seq {
+                    max_seq = *seq;
+                }
+            } else {
+                out.truncate(mark);
+            }
+        }
+        out.push(']');
+        Ok((more, max_seq))
     }
 
     pub fn last_plan(&self, session_id: &str) -> Result<Option<EventBody>> {
@@ -4273,6 +4411,7 @@ mod tests {
             ai_dispatched: false,
             user_taken_over: false,
             active_schedule_count: 0,
+            schedule_count: Some(0),
         }
     }
 

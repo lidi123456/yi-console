@@ -898,7 +898,7 @@ export async function loadSession(hostId: string, sid: string, force = false) {
   if (d.loaded && !force) {
     const info = sessionInfo(hostId, sid);
     const delta = info && info.lastSeq > d.contiguousSeq ? info.lastSeq - d.contiguousSeq : 0;
-    if (delta > cacheWindowSize()) {
+    if (delta > historyTail()) {
       replaceCachedWindow = true;
     } else {
       const bo = staleBackoff.get(key);
@@ -922,7 +922,7 @@ export async function loadSession(hostId: string, sid: string, force = false) {
     if (d.loaded) {
       const info = sessionInfo(hostId, sid);
       const delta = info && info.lastSeq > d.contiguousSeq ? info.lastSeq - d.contiguousSeq : 0;
-      if (delta <= cacheWindowSize()) {
+      if (delta <= historyTail()) {
         if (hostStatus(hostId).status === 'connected') {
           const bo = staleBackoff.get(key);
           const behindInfo =
@@ -1088,9 +1088,17 @@ export function catchUp(hostId: string, sid: string, expectedLastSeq?: number): 
       const clearBefore = d.clearSeq;
       const wasSubscribed = d.subscribed;
       const subT0 = Date.now();
-      const r = await rpc(hostId, 'session.subscribe', { sessionId: sid, sinceSeq: since, tail: historyTail() });
+      const hintLastSeq = Math.max(expectedLastSeq ?? 0, sessionInfo(hostId, sid)?.lastSeq ?? 0);
+      // Matches `ClientHub`'s `BULK_CATCHUP_MIN_DELTA`: gaps > 8 offload to `BulkLane::Session`,
+      // so `serverNow` is sampled before bulk transfer finishes and must calibrate with `isBulk: true`.
+      const isBulkCatchUp = since === 0 || (hintLastSeq > since && hintLastSeq - since > 8);
+      const subParams: Record<string, unknown> = { sessionId: sid, sinceSeq: since, tail: historyTail() };
+      if (since > 0 && hintLastSeq > since) {
+        subParams.expectedLastSeq = hintLastSeq;
+      }
+      const r = await rpc(hostId, 'session.subscribe', subParams);
       if (sessionData.get(key) !== d || !syncGen.isCurrent(key, myGen)) return;
-      recordHostServerNow(hostId, r.serverNow, { t0: subT0, t1: Date.now(), isBulk: since === 0 });
+      recordHostServerNow(hostId, r.serverNow, { t0: subT0, t1: Date.now(), isBulk: isBulkCatchUp });
       const sameClear = d.clearSeq === clearBefore;
       const clearHistoryBeforeApply = !!r.reset && sameClear;
       if (clearHistoryBeforeApply) {
@@ -1185,7 +1193,7 @@ export function catchUpHost(hostId: string) {
       if (d.loaded) {
         const info = sessionInfo(hostId, sid);
         const delta = info && info.lastSeq > d.contiguousSeq ? info.lastSeq - d.contiguousSeq : 0;
-        if (delta > cacheWindowSize()) {
+        if (delta > historyTail()) {
           loadSession(hostId, sid, true).catch(() => {});
         } else {
           void catchUp(hostId, sid, info?.lastSeq);

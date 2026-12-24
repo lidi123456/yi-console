@@ -168,7 +168,8 @@ export const ChatMarkdown = memo(function ChatMarkdown({
   const [katexTick, setKatexTick] = useState(0);
   const needsKatexRef = useRef(false);
   const prevRenderRef = useRef<{
-    fingerprints: string[];
+    model: DiagramMarkdownResult;
+    fingerprints: string[] | null;
     ctx: ImgCtx | null;
     lang: string;
     streaming: boolean;
@@ -264,16 +265,35 @@ export const ChatMarkdown = memo(function ChatMarkdown({
   useLayoutEffect(() => {
     const root = ref.current;
     if (!root) return;
-    const frag = model.cloneContent();
-    const nextFingerprints = Array.from(frag.childNodes, (n) => blockFingerprint(n, model, embedsEnabled));
     const prev = prevRenderRef.current;
+    // Skip DOM rebuild and hydration completely when all render inputs are equivalent
+    // (e.g. upstream re-renders passing a fresh `ctx` object with identical fields on static messages).
+    if (
+      prev !== null &&
+      prev.model === model &&
+      prev.embedsEnabled === embedsEnabled &&
+      prev.lang === lang &&
+      prev.streaming === streaming &&
+      prev.katexTick === katexTick &&
+      imgCtxEqual(prev.ctx, ctx)
+    ) {
+      return;
+    }
+    const frag = model.cloneContent();
     const canReusePrefix =
       prev !== null &&
+      prev.fingerprints !== null &&
       prev.embedsEnabled === embedsEnabled &&
       prev.lang === lang &&
       prev.streaming === streaming &&
       prev.katexTick === katexTick &&
       imgCtxEqual(prev.ctx, ctx);
+    // Avoid serializing every top-level node via `el.outerHTML` on static historical mounts;
+    // block fingerprints are only needed while streaming or incrementally updating an existing stream.
+    const nextFingerprints =
+      streaming || canReusePrefix
+        ? Array.from(frag.childNodes, (n) => blockFingerprint(n, model, embedsEnabled))
+        : null;
 
     const portalOpts: PortalReconcileOpts | null =
       embedsEnabled && model.embeds.length > 0
@@ -294,7 +314,7 @@ export const ChatMarkdown = memo(function ChatMarkdown({
       root,
       frag,
       prev?.fingerprints ?? [],
-      nextFingerprints,
+      nextFingerprints ?? [],
       canReusePrefix,
       portalOpts,
       preserveTableScrollLeft,
@@ -330,6 +350,7 @@ export const ChatMarkdown = memo(function ChatMarkdown({
     const katexJustLoaded = prev !== null && prev.katexTick !== katexTick;
 
     prevRenderRef.current = {
+      model,
       fingerprints: nextFingerprints,
       ctx,
       lang,

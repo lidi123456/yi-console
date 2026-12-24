@@ -16,9 +16,9 @@ impl Hub {
             .into_iter()
             .filter_map(|(id, items)| serde_json::from_str(&items).ok().map(|q| (id, q)))
             .collect();
-        let active_schedule_counts = self
+        let schedule_counts = self
             .store
-            .active_schedule_counts_by_session()
+            .schedule_counts_by_session()
             .unwrap_or_default();
         let max_seqs = self.store.max_seqs_by_session().ok();
         const REPAIRED_UPDATED_AT_META_KEY: &str = "migration_repaired_updated_at_v1";
@@ -34,8 +34,11 @@ impl Hub {
         let mut map = self.sessions.lock().unwrap();
         let settings = self.settings.read().unwrap().clone();
         for mut info in list {
-            // Authoritative count always comes from `session_schedules`, never stale `sessions` JSON.
-            info.active_schedule_count = active_schedule_counts.get(&info.id).copied().unwrap_or(0);
+            // Authoritative counts always come from `session_schedules`, never stale `sessions` JSON.
+            let (total_schedules, active_schedules) =
+                schedule_counts.get(&info.id).copied().unwrap_or((0, 0));
+            info.schedule_count = Some(total_schedules);
+            info.active_schedule_count = active_schedules;
             info.model_config_pending = false;
             // Sessions from before the parameter cache (or not started since) take cached parameters; an old
             // `model[k=v,…]` string becomes the base model once its values are populated.
@@ -736,6 +739,7 @@ impl Hub {
             ai_dispatched: p.ai_dispatched,
             user_taken_over: false,
             active_schedule_count: 0,
+            schedule_count: Some(0),
         };
         if let Err(e) = self.store.save_session(&info) {
             if p.computer_use {
@@ -1212,6 +1216,7 @@ impl Hub {
             ai_dispatched: false,
             user_taken_over: false,
             active_schedule_count: 0,
+            schedule_count: Some(0),
         };
 
         self.store.save_session_with_events(&info, &offline_evs, orig_ts)?;

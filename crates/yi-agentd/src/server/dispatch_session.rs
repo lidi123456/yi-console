@@ -100,11 +100,17 @@ pub(super) async fn dispatch(
         SESSION_HISTORY => {
             let sid = s(&p, "sessionId")?.to_string();
             let before = p["beforeSeq"].as_i64();
+            let since = p["sinceSeq"].as_i64().filter(|&v| v > 0 && before.is_none());
             let limit = p["limit"].as_u64().unwrap_or(500) as usize;
             let hub2 = hub.clone();
             tokio::task::spawn_blocking(move || -> Result<Value> {
-                let (events, more) = hub2.backlog_tail(&sid, before, limit)?;
-                Ok(json!({ "events": events, "hasMore": more }))
+                if let Some(since_seq) = since {
+                    let (events, more) = hub2.backlog_since_bounded(&sid, since_seq, limit)?;
+                    Ok(json!({ "events": events, "sinceSeq": since_seq, "hasMore": more }))
+                } else {
+                    let (events, more) = hub2.backlog_tail(&sid, before, limit)?;
+                    Ok(json!({ "events": events, "hasMore": more }))
+                }
             })
             .await??
         }

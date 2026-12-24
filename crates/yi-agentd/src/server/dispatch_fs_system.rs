@@ -1,6 +1,6 @@
 //! RPC dispatch for filesystem, code navigation, history, ports, stats, settings, proxy, relay, and daemon control.
 
-use super::{acp_agents, agents, parse_agent_param, raw_agent_or_tool, s, tools};
+use super::{agents, parse_agent_param, raw_agent_or_tool, s};
 use crate::hub::Hub;
 use anyhow::Result;
 use yi_proto::*;
@@ -55,10 +55,11 @@ pub(super) async fn dispatch(
         HELLO => {
             let hub2 = hub.clone();
             let (agent_list, tools, acp_list) = tokio::task::spawn_blocking(move || {
-                // Single unified detection pass populates the hub's registry cache; legacy projections reuse it.
-                let agent_list = agents(&hub2, false);
-                let tools = tools(&hub2, false);
-                let acp_list = acp_agents(&hub2, false);
+                // Run a single detection + account-summary pass and project legacy views directly from it.
+                let settings = hub2.settings.read().unwrap().clone();
+                let agent_list = hub2.agents.detect(&settings, &hub2.accounts, false);
+                let tools = hub2.agents.legacy_tools_from_detected(&agent_list, &settings);
+                let acp_list = hub2.agents.legacy_acp_agents_from_detected(&agent_list);
                 (agent_list, tools, acp_list)
             })
             .await?;

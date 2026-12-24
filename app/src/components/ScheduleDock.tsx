@@ -170,6 +170,10 @@ export function ScheduleDock({
 
   useEffect(() => {
     if (!eligible || !connected || isSchedulesUnsupported(hostId)) return;
+    if (info.scheduleCount === 0) {
+      setSchedules([]);
+      return;
+    }
     let alive = true;
     rpc<SessionSchedule[]>(hostId, 'session.schedules.list', { sessionId: info.id })
       .then((list) => {
@@ -181,7 +185,7 @@ export function ScheduleDock({
     return () => {
       alive = false;
     };
-  }, [hostId, info.id, info.activeScheduleCount, eligible, connected]);
+  }, [hostId, info.id, info.scheduleCount, info.activeScheduleCount, eligible, connected]);
 
   useEffect(() => {
     if (!eligible) return;

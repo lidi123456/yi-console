@@ -835,6 +835,7 @@ pub(super) fn live(hub: &Hub, id: &str, mode: SessionMode, status: SessionStatus
         ai_dispatched: false,
         user_taken_over: false,
         active_schedule_count: 0,
+        schedule_count: Some(0),
     };
     let rt = new_rt(info);
     let (tx, rx) = mpsc::unbounded_channel();
@@ -2770,6 +2771,7 @@ fn restore_repairs_updated_at_polluted_by_account_switched() {
         ai_dispatched: false,
         user_taken_over: false,
         active_schedule_count: 0,
+        schedule_count: Some(0),
     };
 
     // 1) Polluted exited session with prior turn
@@ -11653,6 +11655,7 @@ fn restore_preserves_seq_monotonicity_clears_transient_before_save_and_skips_emp
         ai_dispatched: false,
         user_taken_over: false,
         active_schedule_count: 0,
+        schedule_count: Some(0),
     };
 
     {
@@ -12438,6 +12441,7 @@ fn restore_gates_repaired_updated_at_and_uses_batch_max_seq_preserving_pending_c
         ai_dispatched: false,
         user_taken_over: false,
         active_schedule_count: 0,
+        schedule_count: Some(0),
     };
 
     // Seed initial pre-migration database with a polluted session, stale last_seq, and non-zero pending_permissions.
@@ -12602,6 +12606,7 @@ fn restore_does_not_set_repaired_updated_at_flag_when_repair_query_fails() {
         ai_dispatched: false,
         user_taken_over: false,
         active_schedule_count: 0,
+        schedule_count: Some(0),
     };
 
     let store = Store::open(&db).unwrap();

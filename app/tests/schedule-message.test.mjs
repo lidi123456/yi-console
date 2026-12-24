@@ -112,6 +112,7 @@ describe('schedule UI & store regression guards', () => {
     const modalSrc = readFileSync(join(APP_SRC, 'components/ScheduleModal.tsx'), 'utf8');
     const composerSrc = readFileSync(join(APP_SRC, 'components/Composer.tsx'), 'utf8');
     assert.match(dockSrc, /getHostClockOffset\(hostId\)/);
+    assert.match(dockSrc, /if \(info\.scheduleCount === 0\)/);
     assert.match(dockSrc, /case 'skipped':\s*return \{[^}]*t\('statusSkipped'\)/);
     assert.match(dockSrc, /formatCronCadence\(s\.cronExpr\)/);
     assert.match(modalSrc, /getHostClockOffset\(hostId\)/);

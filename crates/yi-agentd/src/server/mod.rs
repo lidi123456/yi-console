@@ -1251,14 +1251,26 @@ async fn history_backlog_line(hub: &Arc<Hub>, id: u64, p: &Value) -> Result<Stri
     use std::fmt::Write as _;
     let sid = s(p, "sessionId")?.to_string();
     let before = p["beforeSeq"].as_i64();
+    let since = p["sinceSeq"].as_i64().filter(|&v| v > 0 && before.is_none());
     let limit = p["limit"].as_u64().unwrap_or(500) as usize;
     let hub2 = hub.clone();
     tokio::task::spawn_blocking(move || -> Result<String> {
         let mut out = String::with_capacity(256);
         let _ = write!(&mut out, "{{\"id\":{id},\"result\":{{\"events\":");
-        let (has_more, max_seq) = hub2.append_backlog_tail_json(&sid, before, limit, &mut out)?;
-        // Trailing `hasMore` + `maxSeq` let `ClientHub` splice `events` into `subscribe` with zero JSON parsing.
-        let _ = write!(&mut out, ",\"hasMore\":{has_more},\"maxSeq\":{max_seq}}}}}");
+        if let Some(since_seq) = since {
+            let (has_more, max_seq) =
+                hub2.append_backlog_since_bounded_json(&sid, since_seq, limit, &mut out)?;
+            // Echo `sinceSeq` only when requested so legacy tail callers keep the exact original shape,
+            // while v2 bulk catch-up clients can distinguish server-side forward filtering from old daemons.
+            let _ = write!(
+                &mut out,
+                ",\"sinceSeq\":{since_seq},\"hasMore\":{has_more},\"maxSeq\":{max_seq}}}}}"
+            );
+        } else {
+            let (has_more, max_seq) = hub2.append_backlog_tail_json(&sid, before, limit, &mut out)?;
+            // Trailing `hasMore` + `maxSeq` let `ClientHub` splice `events` into `subscribe` with zero JSON parsing.
+            let _ = write!(&mut out, ",\"hasMore\":{has_more},\"maxSeq\":{max_seq}}}}}");
+        }
         Ok(out)
     })
     .await?

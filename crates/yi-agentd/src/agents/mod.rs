@@ -1211,8 +1211,14 @@ impl AgentRegistry {
     ) -> Vec<AgentInfo> {
         let fp = detect_settings_fingerprint(settings);
         let (cached, start_gen) = {
-            let g = self.detect_cache.lock().unwrap();
-            if !refresh && g.settings_fp == fp {
+            let mut g = self.detect_cache.lock().unwrap();
+            if refresh {
+                // Bump generation and clear cached entries up front so an earlier in-flight
+                // `refresh == false` probe cannot overwrite this refresh when it finishes later.
+                g.generation = g.generation.wrapping_add(1);
+                g.entries = None;
+                (None, g.generation)
+            } else if g.settings_fp == fp {
                 if let Some(entries) = g.entries.clone() {
                     (Some(entries), g.generation)
                 } else {
@@ -1225,17 +1231,53 @@ impl AgentRegistry {
         let mut list = match cached {
             Some(entries) => entries,
             None => {
+                if refresh {
+                    crate::tools::invalidate_tool_version_cache();
+                }
                 let all_agents = self.all(settings);
-                let detected: Vec<AgentInfo> = std::thread::scope(|s| {
-                    let handles: Vec<_> = all_agents
+                let total = all_agents.len();
+                let detected: Vec<AgentInfo> = if total <= 1 {
+                    all_agents
                         .into_iter()
-                        .map(|agent| s.spawn(move || agent.detect_info(settings)))
-                        .collect();
-                    handles
-                        .into_iter()
-                        .filter_map(|h| h.join().ok())
+                        .map(|agent| agent.detect_info(settings))
                         .collect()
-                });
+                } else {
+                    // Bound concurrent CLI `--version` spawns so low-core VMs do not thrash disk I/O
+                    // launching 15+ large executables simultaneously on cold boot.
+                    let workers = std::thread::available_parallelism()
+                        .map(|n| n.get().clamp(2, 6))
+                        .unwrap_or(4)
+                        .min(total);
+                    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                    let agents_ref = &all_agents;
+                    let next_ref = &next_idx;
+                    let mut indexed: Vec<(usize, AgentInfo)> = std::thread::scope(|s| {
+                        let handles: Vec<_> = (0..workers)
+                            .map(|_| {
+                                s.spawn(move || {
+                                    let mut local = Vec::new();
+                                    loop {
+                                        let i = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        if i >= agents_ref.len() {
+                                            break;
+                                        }
+                                        local.push((i, agents_ref[i].detect_info(settings)));
+                                    }
+                                    local
+                                })
+                            })
+                            .collect();
+                        let mut out = Vec::with_capacity(total);
+                        for h in handles {
+                            if let Ok(part) = h.join() {
+                                out.extend(part);
+                            }
+                        }
+                        out
+                    });
+                    indexed.sort_by_key(|(i, _)| *i);
+                    indexed.into_iter().map(|(_, info)| info).collect()
+                };
                 let mut g = self.detect_cache.lock().unwrap();
                 if g.generation == start_gen {
                     g.settings_fp = fp;
@@ -1262,17 +1304,16 @@ impl AgentRegistry {
         list
     }
 
-    /// Project unified `AgentInfo` + non-AI workspace entries (`Shell`/`Files`/`Browser`) into legacy `Vec<ToolInfo>`.
-    pub fn legacy_tools(
+    /// Project an already-detected `AgentInfo` list + non-AI workspace entries (`Shell`/`Files`/`Browser`)
+    /// into legacy `Vec<ToolInfo>` without repeating account / provider-auth summary queries.
+    pub fn legacy_tools_from_detected(
         &self,
+        detected: &[AgentInfo],
         settings: &DaemonSettings,
-        accounts: &AccountManager,
-        refresh: bool,
     ) -> Vec<ToolInfo> {
-        let detected = self.detect(settings, accounts, refresh);
         let mut by_kind: HashMap<ToolKind, &AgentInfo> = HashMap::new();
         let mut any_custom_acp_available = false;
-        for info in &detected {
+        for info in detected {
             if info.custom {
                 if info.enabled && info.available {
                     any_custom_acp_available = true;
@@ -1328,6 +1369,38 @@ impl AgentRegistry {
             .collect()
     }
 
+    /// Project unified `AgentInfo` + non-AI workspace entries (`Shell`/`Files`/`Browser`) into legacy `Vec<ToolInfo>`.
+    pub fn legacy_tools(
+        &self,
+        settings: &DaemonSettings,
+        accounts: &AccountManager,
+        refresh: bool,
+    ) -> Vec<ToolInfo> {
+        let detected = self.detect(settings, accounts, refresh);
+        self.legacy_tools_from_detected(&detected, settings)
+    }
+
+    /// Project custom ACP entries from an already-detected `AgentInfo` list into legacy `Vec<AcpAgentInfo>`.
+    pub fn legacy_acp_agents_from_detected(&self, detected: &[AgentInfo]) -> Vec<AcpAgentInfo> {
+        detected
+            .iter()
+            .filter(|a| a.custom)
+            .filter_map(|a| {
+                let slug = a.id.custom_acp_slug()?.to_string();
+                Some(AcpAgentInfo {
+                    id: slug,
+                    name: a.display_name.clone(),
+                    enabled: a.enabled,
+                    available: a.available,
+                    path: a.path.clone(),
+                    version: a.version.clone(),
+                    color: a.color.clone(),
+                    login_hint: a.login_hint.clone(),
+                })
+            })
+            .collect()
+    }
+
     /// Project custom ACP entries from unified detection into legacy `Vec<AcpAgentInfo>`.
     pub fn legacy_acp_agents(
         &self,
@@ -1335,23 +1408,8 @@ impl AgentRegistry {
         accounts: &AccountManager,
         refresh: bool,
     ) -> Vec<AcpAgentInfo> {
-        self.detect(settings, accounts, refresh)
-            .into_iter()
-            .filter(|a| a.custom)
-            .filter_map(|a| {
-                let slug = a.id.custom_acp_slug()?.to_string();
-                Some(AcpAgentInfo {
-                    id: slug,
-                    name: a.display_name,
-                    enabled: a.enabled,
-                    available: a.available,
-                    path: a.path,
-                    version: a.version,
-                    color: a.color,
-                    login_hint: a.login_hint,
-                })
-            })
-            .collect()
+        let detected = self.detect(settings, accounts, refresh);
+        self.legacy_acp_agents_from_detected(&detected)
     }
 
     /// Clear cached per-binary CLI flag probes across all registered built-in agents.
@@ -2032,6 +2090,115 @@ mod tests {
                 allowed_markers,
             );
         }
+    }
+
+    #[test]
+    fn detect_refresh_bumps_generation_preventing_stale_cold_probe_overwrite() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc as std_mpsc;
+
+        struct StagedDetectAgent {
+            inner: AcmeAgent,
+            calls: AtomicUsize,
+            first_started_tx: Mutex<Option<std_mpsc::Sender<()>>>,
+            release_first_rx: Mutex<Option<std_mpsc::Receiver<()>>>,
+        }
+
+        impl AiAgent for StagedDetectAgent {
+            fn id(&self) -> &AgentId {
+                self.inner.id()
+            }
+            fn display_name(&self) -> &str {
+                self.inner.display_name()
+            }
+            fn legacy_tool_kind(&self) -> Option<ToolKind> {
+                self.inner.legacy_tool_kind()
+            }
+            fn capabilities(&self, settings: &DaemonSettings) -> AgentCapabilities {
+                self.inner.capabilities(settings)
+            }
+            fn permission_modes(&self, mode: SessionMode) -> &'static [&'static str] {
+                self.inner.permission_modes(mode)
+            }
+            fn resolve_program(&self, settings: &DaemonSettings) -> Result<PathBuf> {
+                self.inner.resolve_program(settings)
+            }
+            fn detect_info(&self, settings: &DaemonSettings) -> AgentInfo {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                let mut info = self.inner.detect_info(settings);
+                if n == 0 {
+                    if let Some(tx) = self.first_started_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.release_first_rx.lock().unwrap().take() {
+                        let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
+                    }
+                    info.version = Some("1.0.0-stale".into());
+                } else {
+                    info.version = Some("2.0.0-fresh".into());
+                }
+                info
+            }
+            fn inject_mcp(&self, servers: &[McpServerConfig], extra_args: &mut Vec<String>) -> Vec<Value> {
+                self.inner.inject_mcp(servers, extra_args)
+            }
+            fn start_structured(
+                &self,
+                spec: StartSpec,
+                em: Emitter,
+                rx: mpsc::UnboundedReceiver<AdapterCmd>,
+            ) {
+                self.inner.start_structured(spec, em, rx);
+            }
+            fn model_policy(&self) -> &dyn AgentModelPolicy {
+                self.inner.model_policy()
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (started_tx, started_rx) = std_mpsc::channel();
+        let (release_tx, release_rx) = std_mpsc::channel();
+        let agent: Arc<dyn AiAgent> = Arc::new(StagedDetectAgent {
+            inner: AcmeAgent::new(),
+            calls: AtomicUsize::new(0),
+            first_started_tx: Mutex::new(Some(started_tx)),
+            release_first_rx: Mutex::new(Some(release_rx)),
+        });
+        let mut builtins_by_id = HashMap::new();
+        builtins_by_id.insert(agent.id().as_str().to_string(), agent.clone());
+        let registry = Arc::new(AgentRegistry {
+            builtins_ordered: vec![agent],
+            builtins_by_id,
+            detect_cache: Mutex::new(DetectCache::default()),
+        });
+        let accounts = Arc::new(AccountManager::with_dirs(
+            registry.clone(),
+            tmp.path().join("base"),
+            tmp.path().join("home"),
+        ));
+        let settings = DaemonSettings::default();
+
+        // Start slow cold `detect(refresh=false)` in background.
+        let reg1 = registry.clone();
+        let acc1 = accounts.clone();
+        let set1 = settings.clone();
+        let slow_handle = std::thread::spawn(move || reg1.detect(&set1, &acc1, false));
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("cold detect should start");
+
+        // Run `detect(refresh=true)` while cold detect is still blocked -> bumps generation & populates cache.
+        let refreshed = registry.detect(&settings, &accounts, true);
+        assert_eq!(refreshed[0].version.as_deref(), Some("2.0.0-fresh"));
+
+        // Release the earlier cold detect; it returns its own result but MUST NOT overwrite the cache.
+        let _ = release_tx.send(());
+        let stale = slow_handle.join().unwrap();
+        assert_eq!(stale[0].version.as_deref(), Some("1.0.0-stale"));
+
+        // Subsequent cached read must still serve the refreshed version.
+        let after = registry.detect(&settings, &accounts, false);
+        assert_eq!(after[0].version.as_deref(), Some("2.0.0-fresh"));
     }
 }
 

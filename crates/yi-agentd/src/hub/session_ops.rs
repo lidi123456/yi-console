@@ -183,8 +183,27 @@ impl Hub {
             .and_then(|rt| rt.turn.lock().unwrap().active_schedule_id.clone())
     }
 
+    /// Update in-memory `SessionInfo.schedule_count` / `active_schedule_count` (derived from
+    /// `session_schedules`) and broadcast `EV_SESSION_UPDATED` when changed.
+    pub fn set_schedule_counts(&self, sid: &str, total_count: u32, active_count: u32) {
+        let Ok(rt) = self.get(sid) else {
+            return;
+        };
+        let updated = {
+            let mut info = rt.info.lock().unwrap();
+            if info.schedule_count == Some(total_count) && info.active_schedule_count == active_count {
+                return;
+            }
+            info.schedule_count = Some(total_count);
+            info.active_schedule_count = active_count;
+            info.clone()
+        };
+        self.broadcast_updated(&updated);
+    }
+
     /// Update in-memory `SessionInfo.active_schedule_count` (derived from `session_schedules`)
     /// and broadcast `EV_SESSION_UPDATED` when changed.
+    #[allow(dead_code)]
     pub fn set_active_schedule_count(&self, sid: &str, count: u32) {
         let Ok(rt) = self.get(sid) else {
             return;

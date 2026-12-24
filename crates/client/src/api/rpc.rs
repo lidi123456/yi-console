@@ -202,42 +202,74 @@ async fn serialize_subscribe_offload(sub: SubscribeRawEnvelope) -> Result<String
     }
 }
 
-/// O(1) zero-parse splitter for canonical `yi-agentd` `session.history` replies of the shape
-/// `{"events":[...],"hasMore":<bool>,"maxSeq":<i64>}`. Returns `(events_array_slice, has_more, max_seq)`.
-pub(super) fn split_history_fast(raw: &str) -> Option<(&str, bool, i64)> {
+/// Minimum expected event gap before offloading an incremental `session.subscribe(sinceSeq > 0)`
+/// catch-up onto `BulkLane::Session` on remote v2 SSH hosts. Smaller gaps (including 0-event idle
+/// switch-backs) stay on the main channel as a single lightweight RPC.
+const BULK_CATCHUP_MIN_DELTA: i64 = 8;
+
+/// O(1) zero-parse splitter for canonical `yi-agentd` `session.history` replies of either shape:
+/// - `{"events":[...],"hasMore":<bool>,"maxSeq":<i64>}`
+/// - `{"events":[...],"sinceSeq":<i64>,"hasMore":<bool>,"maxSeq":<i64>}`
+/// Returns `(events_array_slice, echoed_since_seq, has_more, max_seq)`.
+pub(super) fn split_history_fast_with_since(raw: &str) -> Option<(&str, Option<i64>, bool, i64)> {
     if !raw.starts_with("{\"events\":[") {
         return None;
     }
     let body = raw.strip_suffix('}')?;
-    let search_from = floor_char_boundary(body, body.len().saturating_sub(64));
-    let rel = body[search_from..].rfind("],\"hasMore\":")?;
-    let arr_end = search_from + rel + 1;
-    let tail = &body[arr_end + ",\"hasMore\":".len()..];
-    let (has_more, rest) = if let Some(r) = tail.strip_prefix("true") {
+    let search_from = floor_char_boundary(body, body.len().saturating_sub(96));
+    let tail_window = &body[search_from..];
+    let (arr_end, since_echo, has_more_rest) = if let Some(rel) = tail_window.rfind("],\"sinceSeq\":") {
+        let arr_end = search_from + rel + 1;
+        let after_since = &body[arr_end + ",\"sinceSeq\":".len()..];
+        let hm_rel = after_since.find(",\"hasMore\":")?;
+        let since_seq: i64 = after_since[..hm_rel].parse().ok()?;
+        (arr_end, Some(since_seq), &after_since[hm_rel + ",\"hasMore\":".len()..])
+    } else {
+        let rel = tail_window.rfind("],\"hasMore\":")?;
+        let arr_end = search_from + rel + 1;
+        (arr_end, None, &body[arr_end + ",\"hasMore\":".len()..])
+    };
+    let (has_more, rest) = if let Some(r) = has_more_rest.strip_prefix("true") {
         (true, r)
-    } else if let Some(r) = tail.strip_prefix("false") {
+    } else if let Some(r) = has_more_rest.strip_prefix("false") {
         (false, r)
     } else {
         return None;
     };
     let max_seq: i64 = rest.strip_prefix(",\"maxSeq\":")?.parse().ok()?;
     let events_slice = &raw["{\"events\":".len()..arr_end];
+    Some((events_slice, since_echo, has_more, max_seq))
+}
+
+/// O(1) zero-parse splitter for canonical `yi-agentd` `session.history` replies of the shape
+/// `{"events":[...],"hasMore":<bool>,"maxSeq":<i64>}`. Returns `(events_array_slice, has_more, max_seq)`.
+pub(super) fn split_history_fast(raw: &str) -> Option<(&str, bool, i64)> {
+    let (events_slice, _, has_more, max_seq) = split_history_fast_with_since(raw)?;
     Some((events_slice, has_more, max_seq))
 }
 
-/// Splice a borrowed `[...]` events JSON array into a small `SubscribeRawEnvelope` into a single
-/// contiguous `String` without parsing or re-validating `events_array_json`.
-pub(super) fn build_merged_subscribe_json(
+/// O(1) extraction of the first event's `seq` from a canonical `[{"seq":<i64>,...}]` JSON slice.
+fn first_event_seq_fast(events_slice: &str) -> Option<i64> {
+    let rest = events_slice.strip_prefix("[{\"seq\":")?;
+    let end = rest.bytes().position(|b| !b.is_ascii_digit() && b != b'-')?;
+    rest[..end].parse().ok()
+}
+
+/// Splice a borrowed `[...]` events JSON array (plus optional trailing delta events) into a small
+/// `SubscribeRawEnvelope` in one contiguous allocation without parsing `events_array_json`.
+pub(super) fn build_merged_subscribe_json_with_append(
     sub: &SubscribeRawEnvelope,
     events_array_json: &str,
-    has_more: bool,
+    append: &[Box<RawValue>],
+    has_more: Option<bool>,
     max_seq: i64,
 ) -> String {
     use std::fmt::Write as _;
+    let append_bytes: usize = append.iter().map(|e| e.get().len() + 1).sum();
     let extra = sub.info.as_deref().map_or(0, |v| v.get().len())
         + sub.live.as_deref().map_or(0, |v| v.get().len())
         + sub.terminal.as_deref().map_or(0, |v| v.get().len());
-    let mut out = String::with_capacity(events_array_json.len() + extra + 128);
+    let mut out = String::with_capacity(events_array_json.len() + append_bytes + extra + 128);
     out.push('{');
     let mut need_comma = false;
     if let Some(info) = sub.info.as_deref() {
@@ -249,8 +281,31 @@ pub(super) fn build_merged_subscribe_json(
         out.push(',');
     }
     out.push_str("\"events\":");
-    out.push_str(events_array_json);
-    let _ = write!(&mut out, ",\"hasMore\":{has_more}");
+    if append.is_empty() {
+        out.push_str(events_array_json);
+    } else if let Some(inner) = events_array_json
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+    {
+        out.push('[');
+        let mut need_ev_comma = !inner.trim().is_empty();
+        if need_ev_comma {
+            out.push_str(inner);
+        }
+        for ev in append {
+            if need_ev_comma {
+                out.push(',');
+            }
+            out.push_str(ev.get());
+            need_ev_comma = true;
+        }
+        out.push(']');
+    } else {
+        out.push_str(events_array_json);
+    }
+    if let Some(more) = has_more {
+        let _ = write!(&mut out, ",\"hasMore\":{more}");
+    }
     if let Some(now) = sub.server_now {
         let _ = write!(&mut out, ",\"serverNow\":{now}");
     }
@@ -269,6 +324,117 @@ pub(super) fn build_merged_subscribe_json(
     }
     let _ = write!(&mut out, ",\"maxSeq\":{max_seq}}}");
     out
+}
+
+/// Splice a borrowed `[...]` events JSON array into a small `SubscribeRawEnvelope` into a single
+/// contiguous `String` without parsing or re-validating `events_array_json`.
+pub(super) fn build_merged_subscribe_json(
+    sub: &SubscribeRawEnvelope,
+    events_array_json: &str,
+    has_more: bool,
+    max_seq: i64,
+) -> String {
+    build_merged_subscribe_json_with_append(sub, events_array_json, &[], Some(has_more), max_seq)
+}
+
+/// Apply fresh metadata from a forward-delta `session.subscribe` reply onto `sub` and classify
+/// whether any destructive event (`reset`, `cleared`, `rewound`) invalidated the base history window.
+fn apply_delta_env_metadata(
+    sub: &mut SubscribeRawEnvelope,
+    sub_reset: &mut bool,
+    refetch_anchor: &mut i64,
+    hist_max: i64,
+    delta_env: SubscribeRawEnvelope,
+) -> (bool, Vec<Box<RawValue>>) {
+    let delta_max = raw_events_max_seq(&delta_env.events);
+    let delta_info_last = delta_env
+        .info
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<InfoLastSeqOnly>(raw.get()).ok())
+        .and_then(|i| i.last_seq)
+        .unwrap_or(0);
+    *refetch_anchor = (*refetch_anchor).max(delta_max).max(delta_info_last);
+    // Always synchronize session metadata from the newer `delta_env` (even when `invalidated == true`
+    // and we refetch `events`), overwriting both `live` and `terminal` whenever `info` is present so
+    // Structured<->Terminal switches never leave stale mode-specific fields behind.
+    if delta_env.info.is_some() {
+        sub.info = delta_env.info;
+        sub.live = delta_env.live;
+        sub.terminal = delta_env.terminal;
+    } else {
+        if delta_env.live.is_some() {
+            sub.live = delta_env.live;
+        }
+        if delta_env.terminal.is_some() {
+            sub.terminal = delta_env.terminal;
+        }
+    }
+    if delta_env.server_now.is_some() {
+        sub.server_now = delta_env.server_now;
+    }
+    if delta_env.reset.is_some() {
+        sub.reset = delta_env.reset;
+        *sub_reset = delta_env.reset == Some(true);
+    }
+    let mut invalidated = delta_env.reset == Some(true);
+    let mut append = Vec::new();
+    for ev in delta_env.events {
+        if let Ok(meta) = serde_json::from_str::<EventSeqKindOnly>(ev.get()) {
+            if matches!(meta.kind.as_str(), "cleared" | "rewound") {
+                invalidated = true;
+                break;
+            }
+            if meta.seq > hist_max {
+                append.push(ev);
+            }
+        }
+    }
+    (invalidated, append)
+}
+
+/// When concurrent `session.history` raced slightly ahead of `session.subscribe(tail: 0)` on an
+/// active running session (`hist_max > anchor`), safely trim trailing live events `seq > anchor`
+/// without discarding and re-downloading the entire multi-MB history window.
+///
+/// Refuses to trim (returning `None` so caller refetches) if:
+/// - `anchor <= 0` or skew exceeds `max_skew`,
+/// - any dropped event `seq > anchor` is destructive (`cleared` or `rewound`), or
+/// - the remaining tail does not end at `anchor` (indicating a gap/rewind affecting `anchor`).
+///
+/// Dropped live events `seq > anchor` are already guaranteed to arrive via live `session.event`
+/// pushes because `session.subscribe` registered the subscription before reading `anchor`.
+fn try_trim_safe_reverse_skew(
+    events: &mut Vec<Box<RawValue>>,
+    anchor: i64,
+    max_skew: i64,
+) -> Option<i64> {
+    if anchor <= 0 || events.is_empty() {
+        return None;
+    }
+    let hist_max = raw_events_max_seq(events);
+    if hist_max <= anchor || (hist_max - anchor) > max_skew {
+        return None;
+    }
+    let mut keep_len = events.len();
+    while keep_len > 0 {
+        let meta = serde_json::from_str::<EventSeqKindOnly>(events[keep_len - 1].get()).ok()?;
+        if meta.seq <= anchor {
+            break;
+        }
+        if matches!(meta.kind.as_str(), "cleared" | "rewound") {
+            return None;
+        }
+        keep_len -= 1;
+    }
+    if keep_len == 0 {
+        return None;
+    }
+    let last_kept_seq = raw_event_seq(&events[keep_len - 1]);
+    if last_kept_seq != anchor {
+        return None;
+    }
+    events.truncate(keep_len);
+    Some(last_kept_seq)
 }
 
 fn raw_events_max_seq(events: &[Box<RawValue>]) -> i64 {
@@ -573,13 +739,184 @@ impl ClientHub {
         }
     }
 
+    /// Best-effort bulk incremental catch-up (`sinceSeq > 0` with large expected gap) on remote v2 SSH hosts:
+    /// runs lightweight `session.subscribe(sinceSeq: 0, tail: 0)` on the main channel in parallel with
+    /// `session.history(sinceSeq: since, limit: bulk_limit)` on `BulkLane::Session` (1 RTT, zero main-channel
+    /// head-of-line blocking). Returns `Ok(None)` to fall back safely to main-channel `session.subscribe`
+    /// whenever the bulk lane drops, a burst exceeds `bulk_limit`, or destructive rewind/clear skew occurs.
+    async fn subscribe_catchup_bulk(
+        &self,
+        rpc: &RpcConn,
+        bulk: &RpcConn,
+        sid_val: &Value,
+        since: i64,
+        expected_last_seq: i64,
+        tail: u64,
+    ) -> Result<Option<(String, i64, bool)>> {
+        let delta = (expected_last_seq - since).max(1) as u64;
+        let bulk_limit = (delta.saturating_add(32)).clamp(64, tail.max(200).saturating_add(64).min(2000));
+        let sub_params = json!({ "sessionId": sid_val, "sinceSeq": 0, "tail": 0 });
+        let hist_params = json!({ "sessionId": sid_val, "sinceSeq": since, "limit": bulk_limit });
+        let (sub_res, hist_res) = tokio::join!(
+            rpc.call_raw("session.subscribe", sub_params),
+            bulk.call_raw("session.history", hist_params),
+        );
+        let sub_raw = sub_res?;
+        let mut sub: SubscribeRawEnvelope = serde_json::from_str(&sub_raw)?;
+        // Incremental catch-up responses omit `hasMore` (matching daemon `subscribe_backlog_line`).
+        sub.has_more = None;
+        let sub_ev_max = raw_events_max_seq(&sub.events);
+        let info_last_seq = sub
+            .info
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<InfoLastSeqOnly>(raw.get()).ok())
+            .and_then(|i| i.last_seq);
+        let Some(anchor) = (match info_last_seq {
+            Some(ls) => Some(ls.max(sub_ev_max)),
+            None if sub_ev_max > 0 => Some(sub_ev_max),
+            None => None,
+        }) else {
+            return Ok(None);
+        };
+        let mut sub_reset = sub.reset == Some(true);
+
+        if anchor == since {
+            let out = build_merged_subscribe_json_with_append(&sub, "[]", &[], None, since);
+            return Ok(Some((out, since, sub_reset)));
+        }
+        if anchor < since {
+            return Ok(None);
+        }
+
+        let Ok(hist_raw) = hist_res else {
+            return Ok(None);
+        };
+
+        if let Some((events_slice, since_echo, has_more, hist_max)) = split_history_fast_with_since(&hist_raw) {
+            if since_echo == Some(since) {
+                if !has_more && hist_max == anchor {
+                    let out = build_merged_subscribe_json_with_append(&sub, events_slice, &[], None, hist_max);
+                    return Ok(Some((out, hist_max, sub_reset)));
+                }
+                if !has_more && hist_max > since && hist_max < anchor && (anchor - hist_max) <= 64 {
+                    let delta_params = json!({ "sessionId": sid_val, "sinceSeq": hist_max });
+                    if let Ok(delta_raw) = rpc.call_raw("session.subscribe", delta_params).await {
+                        if let Ok(delta_env) = parse_json_offload::<SubscribeRawEnvelope>(delta_raw).await {
+                            let mut refetch_anchor = anchor;
+                            let (invalidated, append) = apply_delta_env_metadata(
+                                &mut sub,
+                                &mut sub_reset,
+                                &mut refetch_anchor,
+                                hist_max,
+                                delta_env,
+                            );
+                            if !invalidated {
+                                sub.has_more = None;
+                                let final_max = append
+                                    .last()
+                                    .map(|e| raw_event_seq(e))
+                                    .unwrap_or(hist_max)
+                                    .max(hist_max);
+                                let out = build_merged_subscribe_json_with_append(
+                                    &sub,
+                                    events_slice,
+                                    &append,
+                                    None,
+                                    final_max,
+                                );
+                                return Ok(Some((out, final_max, sub_reset)));
+                            }
+                        }
+                    }
+                    return Ok(None);
+                }
+                if hist_max > anchor && (hist_max - anchor) <= 64 {
+                    if let Ok(mut hist) = parse_json_offload::<HistoryRawEnvelope>(hist_raw).await {
+                        if let Some(final_max) = try_trim_safe_reverse_skew(&mut hist.events, anchor, 64) {
+                            sub.events = hist.events;
+                            sub.has_more = None;
+                            return Ok(Some((serialize_subscribe_offload(sub).await?, final_max, sub_reset)));
+                        }
+                    }
+                }
+                return Ok(None);
+            }
+
+            // Older v2 daemon ignored `sinceSeq` and returned a tail slice: reject immediately when empty
+            // or when fast O(1) prefix extraction proves `first_seq > since + 1`; non-canonical key order
+            // falls through to `parse_json_offload` for authoritative verification.
+            if events_slice == "[]"
+                || first_event_seq_fast(events_slice).is_some_and(|first| first > since + 1)
+                || hist_max < since
+            {
+                return Ok(None);
+            }
+            if hist_max > anchor && (hist_max - anchor) > 64 {
+                return Ok(None);
+            }
+            if hist_max < anchor && (anchor - hist_max) > 64 {
+                return Ok(None);
+            }
+        }
+
+        // General/old-daemon JSON fallback: strip any overlapping `seq <= since` rows after verifying prefix coverage.
+        let Ok(mut hist) = parse_json_offload::<HistoryRawEnvelope>(hist_raw).await else {
+            return Ok(None);
+        };
+        let first_seq = hist.events.first().map(|e| raw_event_seq(e)).unwrap_or(0);
+        if first_seq == 0 || first_seq > since + 1 {
+            return Ok(None);
+        }
+        hist.events.retain(|e| raw_event_seq(e) > since);
+        let hist_max = raw_events_max_seq(&hist.events);
+        if hist_max == anchor {
+            sub.events = hist.events;
+            sub.has_more = None;
+            return Ok(Some((serialize_subscribe_offload(sub).await?, hist_max, sub_reset)));
+        }
+        if hist_max > since && hist_max < anchor && (anchor - hist_max) <= 64 {
+            let delta_params = json!({ "sessionId": sid_val, "sinceSeq": hist_max });
+            if let Ok(delta_raw) = rpc.call_raw("session.subscribe", delta_params).await {
+                if let Ok(delta_env) = parse_json_offload::<SubscribeRawEnvelope>(delta_raw).await {
+                    let mut refetch_anchor = anchor;
+                    let (invalidated, append) = apply_delta_env_metadata(
+                        &mut sub,
+                        &mut sub_reset,
+                        &mut refetch_anchor,
+                        hist_max,
+                        delta_env,
+                    );
+                    if !invalidated {
+                        hist.events.extend(append);
+                        let final_max = raw_events_max_seq(&hist.events);
+                        sub.events = hist.events;
+                        sub.has_more = None;
+                        return Ok(Some((serialize_subscribe_offload(sub).await?, final_max, sub_reset)));
+                    }
+                }
+            }
+            return Ok(None);
+        }
+        if hist_max > anchor && (hist_max - anchor) <= 64 {
+            if let Some(final_max) = try_trim_safe_reverse_skew(&mut hist.events, anchor, 64) {
+                sub.events = hist.events;
+                sub.has_more = None;
+                return Ok(Some((serialize_subscribe_offload(sub).await?, final_max, sub_reset)));
+            }
+        }
+        Ok(None)
+    }
+
     /// `session.subscribe` returning `(raw_json, max_seq, reset)`.
-    /// - Incremental catch-up (`sinceSeq > 0`) or Local hosts: single RPC on the main channel with O(1)
-    ///   watermark extraction (zero parsing of `events`).
-    /// - Remote v2 hosts with `session_bulk`: concurrent `session.subscribe(tail: 0)` on main +
-    ///   `session.history(limit: tail)` on `session_bulk` (1 RTT), splicing the borrowed `[...]` events
-    ///   slice in one allocation when `hist_max == anchor`, and reconciling forward deltas / `/clear` /
-    ///   `rewind` skew cleanly.
+    /// - Small incremental catch-ups (`sinceSeq > 0`, delta <= 8) or Local hosts: single RPC on the
+    ///   main channel with O(1) watermark extraction (zero parsing of `events`).
+    /// - Large incremental catch-ups (`sinceSeq > 0`, expected delta > 8) on remote v2 hosts:
+    ///   concurrent `session.subscribe(tail: 0)` on main + `session.history(sinceSeq)` on `session_bulk`
+    ///   (1 RTT, zero main-channel head-of-line blocking), with automatic fallback to main on skew/errors.
+    /// - Initial loads (`sinceSeq == 0`) on remote v2 hosts with `session_bulk`: concurrent
+    ///   `session.subscribe(tail: 0)` on main + `session.history(limit: tail)` on `session_bulk` (1 RTT),
+    ///   zero-parse splicing exact matches and small forward deltas, safely trimming harmless live-append
+    ///   reverse skew without re-downloading, and refetching on destructive `/clear`/`rewind` skew.
     /// - Legacy v1 hosts: serial `session.subscribe(tail: 1)` then `session.history`.
     async fn subscribe_raw(
         &self,
@@ -588,8 +925,28 @@ impl ClientHub {
         mut params: Value,
         peer_proto: u32,
     ) -> Result<(String, i64, bool)> {
+        // Strip client-internal hint before sending any wire RPC.
+        let expected_last_seq = params
+            .as_object_mut()
+            .and_then(|m| m.remove("expectedLastSeq"))
+            .and_then(|v| v.as_i64());
         let since = params["sinceSeq"].as_i64().unwrap_or(0);
         if since > 0 {
+            let should_try_bulk = peer_proto >= 2
+                && expected_last_seq.is_some_and(|exp| exp > since && (exp - since) > BULK_CATCHUP_MIN_DELTA)
+                && !c.bulk.lock().await.local;
+            if should_try_bulk {
+                if let Some(bulk) = self.bulk_rpc(c, BulkLane::Session).await {
+                    let sid_val = params["sessionId"].clone();
+                    let tail = params["tail"].as_u64().unwrap_or(200);
+                    if let Some(res) = self
+                        .subscribe_catchup_bulk(rpc, &bulk, &sid_val, since, expected_last_seq.unwrap(), tail)
+                        .await?
+                    {
+                        return Ok(res);
+                    }
+                }
+            }
             let raw = rpc.call_raw("session.subscribe", params).await?;
             return extract_subscribe_meta_async(raw).await;
         }
@@ -658,106 +1015,127 @@ impl ClientHub {
             return Ok((sub_raw, 0, sub_reset));
         }
 
-        // Fast zero-parse 1-RTT splice when concurrent `session.history` matches `anchor_opt`.
+        let mut refetch_anchor = anchor_opt.unwrap_or(0);
+        let max_skew = (tail as i64).min(64);
+        let mut skip_hist_parse = false;
+
+        // Fast zero-parse 1-RTT splice when concurrent `session.history` matches `anchor_opt`,
+        // or zero-parse forward-delta splice when only a small live delta arrived during subscribe.
         if let Ok(ref hist_raw) = hist_res {
             if let Some((events_slice, has_more, hist_max)) = split_history_fast(hist_raw) {
                 if anchor_opt.is_none_or(|anchor| hist_max == anchor) {
                     let merged = build_merged_subscribe_json(&sub, events_slice, has_more, hist_max);
                     return Ok((merged, hist_max, sub_reset));
                 }
-            }
-        }
-
-        let mut refetch_anchor = anchor_opt.unwrap_or(0);
-        let mut merged = false;
-        let mut final_max = sub_ev_max;
-        if let Ok(hist_raw) = hist_res {
-            if let Ok(mut hist) = parse_json_offload::<HistoryRawEnvelope>(hist_raw).await {
-                let hist_max = raw_events_max_seq(&hist.events);
-                match anchor_opt {
-                    None => {
-                        sub.events = hist.events;
-                        sub.has_more = Some(hist.has_more);
-                        final_max = hist_max;
-                        merged = true;
-                    }
-                    Some(anchor) if hist_max == anchor => {
-                        sub.events = hist.events;
-                        sub.has_more = Some(hist.has_more);
-                        final_max = hist_max;
-                        merged = true;
-                    }
-                    Some(anchor)
-                        if hist_max > 0
-                            && hist_max < anchor
-                            && (anchor - hist_max) <= (tail as i64).min(64) =>
-                    {
+                if let Some(anchor) = anchor_opt {
+                    if hist_max > 0 && hist_max < anchor && (anchor - hist_max) <= max_skew {
+                        // Already handling forward delta on the fast path: never fall through to parse
+                        // `hist_raw` or re-send a duplicate `session.subscribe(sinceSeq: hist_max)` if the
+                        // delta RPC fails, parse fails, or a destructive `cleared`/`rewound` invalidates it.
+                        skip_hist_parse = true;
                         let delta_params = json!({ "sessionId": sid_val, "sinceSeq": hist_max });
                         if let Ok(delta_raw) = rpc.call_raw("session.subscribe", delta_params).await {
                             if let Ok(delta_env) = parse_json_offload::<SubscribeRawEnvelope>(delta_raw).await {
-                                let delta_max = raw_events_max_seq(&delta_env.events);
-                                let delta_info_last = delta_env
-                                    .info
-                                    .as_deref()
-                                    .and_then(|raw| serde_json::from_str::<InfoLastSeqOnly>(raw.get()).ok())
-                                    .and_then(|i| i.last_seq)
-                                    .unwrap_or(0);
-                                refetch_anchor = refetch_anchor.max(delta_max).max(delta_info_last);
-                                // Always synchronize session metadata from the newer `delta_env` (even when
-                                // `invalidated == true` and we refetch `events`), overwriting both `live` and
-                                // `terminal` whenever `info` is present so Structured<->Terminal switches never
-                                // leave stale mode-specific fields behind.
-                                if delta_env.info.is_some() {
-                                    sub.info = delta_env.info;
-                                    sub.live = delta_env.live;
-                                    sub.terminal = delta_env.terminal;
-                                } else {
-                                    if delta_env.live.is_some() {
-                                        sub.live = delta_env.live;
-                                    }
-                                    if delta_env.terminal.is_some() {
-                                        sub.terminal = delta_env.terminal;
-                                    }
-                                }
-                                if delta_env.server_now.is_some() {
-                                    sub.server_now = delta_env.server_now;
-                                }
-                                if delta_env.reset.is_some() {
-                                    sub.reset = delta_env.reset;
-                                    sub_reset = delta_env.reset == Some(true);
-                                }
-                                let mut invalidated = delta_env.reset == Some(true);
-                                let mut append = Vec::new();
-                                for ev in delta_env.events {
-                                    if let Ok(meta) = serde_json::from_str::<EventSeqKindOnly>(ev.get()) {
-                                        if matches!(meta.kind.as_str(), "cleared" | "rewound") {
-                                            invalidated = true;
-                                            break;
-                                        }
-                                        if meta.seq > hist_max {
-                                            append.push(ev);
-                                        }
-                                    }
-                                }
+                                let (invalidated, append) = apply_delta_env_metadata(
+                                    &mut sub,
+                                    &mut sub_reset,
+                                    &mut refetch_anchor,
+                                    hist_max,
+                                    delta_env,
+                                );
                                 if !invalidated {
-                                    hist.events.extend(append);
-                                    let tail_usize = tail as usize;
-                                    if hist.events.len() > tail_usize {
-                                        let drop_n = hist.events.len() - tail_usize;
-                                        hist.events.drain(..drop_n);
-                                        hist.has_more = true;
-                                    }
-                                    final_max = raw_events_max_seq(&hist.events);
-                                    sub.events = hist.events;
-                                    sub.has_more = Some(hist.has_more);
-                                    merged = true;
+                                    let final_max = append
+                                        .last()
+                                        .map(|e| raw_event_seq(e))
+                                        .unwrap_or(hist_max)
+                                        .max(hist_max);
+                                    let merged = build_merged_subscribe_json_with_append(
+                                        &sub,
+                                        events_slice,
+                                        &append,
+                                        Some(has_more),
+                                        final_max,
+                                    );
+                                    return Ok((merged, final_max, sub_reset));
                                 }
                             }
                         }
+                    } else if hist_max == 0 || hist_max.abs_diff(anchor) > (max_skew as u64) {
+                        // Empty history or skew beyond `max_skew` would only be discarded after parsing;
+                        // skip deserializing `hist_raw` and go straight to anchored refetch.
+                        skip_hist_parse = true;
                     }
-                    // `hist_max > anchor` (concurrent /clear, rewind, or history raced ahead of subscribe),
-                    // or gap exceeded delta threshold: discard concurrent history and refetch anchored at `anchor + 1`.
-                    _ => {}
+                }
+            }
+        }
+
+        let mut merged = false;
+        let mut final_max = sub_ev_max;
+        if !skip_hist_parse {
+            if let Ok(hist_raw) = hist_res {
+                if let Ok(mut hist) = parse_json_offload::<HistoryRawEnvelope>(hist_raw).await {
+                    let hist_max = raw_events_max_seq(&hist.events);
+                    match anchor_opt {
+                        None => {
+                            sub.events = hist.events;
+                            sub.has_more = Some(hist.has_more);
+                            final_max = hist_max;
+                            merged = true;
+                        }
+                        Some(anchor) if hist_max == anchor => {
+                            sub.events = hist.events;
+                            sub.has_more = Some(hist.has_more);
+                            final_max = hist_max;
+                            merged = true;
+                        }
+                        Some(anchor)
+                            if hist_max > 0
+                                && hist_max < anchor
+                                && (anchor - hist_max) <= max_skew =>
+                        {
+                            let delta_params = json!({ "sessionId": sid_val, "sinceSeq": hist_max });
+                            if let Ok(delta_raw) = rpc.call_raw("session.subscribe", delta_params).await {
+                                if let Ok(delta_env) = parse_json_offload::<SubscribeRawEnvelope>(delta_raw).await {
+                                    let (invalidated, append) = apply_delta_env_metadata(
+                                        &mut sub,
+                                        &mut sub_reset,
+                                        &mut refetch_anchor,
+                                        hist_max,
+                                        delta_env,
+                                    );
+                                    if !invalidated {
+                                        hist.events.extend(append);
+                                        let tail_usize = tail as usize;
+                                        if hist.events.len() > tail_usize {
+                                            let drop_n = hist.events.len() - tail_usize;
+                                            hist.events.drain(..drop_n);
+                                            hist.has_more = true;
+                                        }
+                                        final_max = raw_events_max_seq(&hist.events);
+                                        sub.events = hist.events;
+                                        sub.has_more = Some(hist.has_more);
+                                        merged = true;
+                                    }
+                                }
+                            }
+                        }
+                        // Harmless live-append reverse skew (`hist_max > anchor`): trim trailing events `seq > anchor`
+                        // in 1 RTT instead of discarding and re-downloading the entire history payload over SSH.
+                        // Falls through to anchored refetch if any dropped event is `cleared`/`rewound` or `anchor` is missing.
+                        Some(anchor)
+                            if hist_max > anchor && (hist_max - anchor) <= max_skew =>
+                        {
+                            if let Some(trimmed_max) =
+                                try_trim_safe_reverse_skew(&mut hist.events, anchor, max_skew)
+                            {
+                                sub.events = hist.events;
+                                sub.has_more = Some(hist.has_more);
+                                final_max = trimmed_max;
+                                merged = true;
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
         }

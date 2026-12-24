@@ -597,6 +597,11 @@ pub struct SessionInfo {
     /// Derived from `session_schedules` on restore/mutation (never authoritative in `sessions` JSON).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub active_schedule_count: u32,
+    /// Total number of scheduled tasks (enabled + paused) belonging to this session.
+    /// Always populated (`Some(n)`) by current daemons so frontends can skip `session.schedules.list`
+    /// when `Some(0)`, while remaining `None` on older daemons for backwards-compatible fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_count: Option<u32>,
 }
 
 impl SessionInfo {

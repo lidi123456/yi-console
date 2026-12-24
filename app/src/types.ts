@@ -320,6 +320,8 @@ export interface SessionInfo {
   userTakenOver?: boolean;
   /** Number of enabled daemon-hosted scheduled tasks belonging to this session */
   activeScheduleCount?: number;
+  /** Total daemon-hosted scheduled tasks (enabled + paused); `0` lets the UI skip empty list RPCs */
+  scheduleCount?: number;
 }
 
 export interface ReviewSessionMeta {

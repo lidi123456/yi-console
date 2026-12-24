@@ -1623,15 +1623,16 @@ impl SessionScheduler {
         });
     }
 
-    /// Synchronize `SessionInfo.active_schedule_count` from `session_schedules` and broadcast
-    /// `EV_SCHEDULES_UPDATED` (plus `EV_SESSION_UPDATED` if the active count changed).
+    /// Synchronize `SessionInfo.schedule_count` and `active_schedule_count` from `session_schedules`
+    /// and broadcast `EV_SCHEDULES_UPDATED` (plus `EV_SESSION_UPDATED` if counts changed).
     pub fn sync_session_state(&self, hub: &Hub, session_id: &str) {
         let now = self.now();
         let Ok(rows) = hub.store.list_session_schedules(Some(session_id)) else {
             return;
         };
+        let total_count = rows.len().min(u32::MAX as usize) as u32;
         let active_count = rows.iter().filter(|s| s.enabled).count().min(u32::MAX as usize) as u32;
-        hub.set_active_schedule_count(session_id, active_count);
+        hub.set_schedule_counts(session_id, total_count, active_count);
         let enriched: Vec<SessionSchedule> = rows.into_iter().map(|s| self.enrich(s, now)).collect();
         hub.publish_global(
             methods::EV_SCHEDULES_UPDATED,
@@ -1795,6 +1796,7 @@ mod tests {
             ai_dispatched: false,
             user_taken_over: false,
             active_schedule_count: 0,
+            schedule_count: Some(0),
         };
         hub.store.save_session(&info).unwrap();
         hub.test_insert_session(info)
@@ -2299,6 +2301,7 @@ mod tests {
         let hub2 = Hub::with_accounts(store2, yi_proto::DaemonSettings::default(), accounts2);
         crate::hub::test_hold_launches(&hub2);
         assert_eq!(hub2.info("s-rest").unwrap().active_schedule_count, 1);
+        assert_eq!(hub2.info("s-rest").unwrap().schedule_count, Some(1));
 
         // Queue a scheduled trigger while running, then adopt into a Bot -> pauses schedule & clears queue
         let _rx2 = crate::hub::test_attach_mock_adapter(&hub2, "s-rest", yi_proto::SessionStatus::Running);
@@ -2326,6 +2329,7 @@ mod tests {
         assert!(!after.enabled);
         assert_eq!(after.paused_reason.as_deref(), Some("adopted_by_bot"));
         assert_eq!(hub2.info("s-rest").unwrap().active_schedule_count, 0);
+        assert_eq!(hub2.info("s-rest").unwrap().schedule_count, Some(1));
         assert!(hub2.info("s-rest").unwrap().queued.is_empty());
     }
 
