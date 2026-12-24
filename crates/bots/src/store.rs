@@ -11,8 +11,16 @@ use sha2::{Digest, Sha256};
 use std::fmt;
 use std::path::Path;
 use std::str::FromStr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use yi_proto::{error_codes, AppError};
+
+pub use crate::async_store::{AsyncBotStore, DEFAULT_ASYNC_STORE_CONCURRENCY};
+
+pub const MS_PER_DAY: i64 = 86_400_000;
+pub const DEFAULT_EVENT_RETENTION_DAYS: u32 = 30;
+pub const DEFAULT_RUN_RETENTION_DAYS: u32 = 90;
+pub const DEFAULT_INTERACTION_RETENTION_DAYS: u32 = 90;
+pub const DEFAULT_PRUNE_BATCH_LIMIT: usize = 500;
 
 pub const MEMORY_MAX_TOTAL: usize = 80;
 pub const MEMORY_MAX_SCOPE: usize = 40;
@@ -619,8 +627,51 @@ pub struct RoutineRun {
     pub ended_at: Option<i64>,
 }
 
+/// Configurable retention windows and batch cap for [`Store::prune_telemetry`].
+///
+/// Any `*_retention_days` set to `0` disables pruning for that table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetentionPolicy {
+    /// Retention window in days for terminal `ycp_events` rows (default: 30).
+    pub event_retention_days: u32,
+    /// Retention window in days for terminal `routine_runs` rows (default: 90).
+    pub run_retention_days: u32,
+    /// Retention window in days for terminal `interactions` rows (default: 90).
+    pub interaction_retention_days: u32,
+    /// Maximum rows deleted per table in a single sweep (default: 500).
+    pub batch_limit: usize,
+}
+
+impl Default for RetentionPolicy {
+    fn default() -> Self {
+        Self {
+            event_retention_days: DEFAULT_EVENT_RETENTION_DAYS,
+            run_retention_days: DEFAULT_RUN_RETENTION_DAYS,
+            interaction_retention_days: DEFAULT_INTERACTION_RETENTION_DAYS,
+            batch_limit: DEFAULT_PRUNE_BATCH_LIMIT,
+        }
+    }
+}
+
+/// Summary of rows removed during one [`Store::prune_telemetry`] sweep.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PruneReport {
+    pub events_deleted: usize,
+    pub runs_deleted: usize,
+    pub interactions_deleted: usize,
+}
+
+impl PruneReport {
+    pub const fn total_deleted(&self) -> usize {
+        self.events_deleted + self.runs_deleted + self.interactions_deleted
+    }
+}
+
+#[derive(Clone)]
 pub struct Store {
-    db: Mutex<Connection>,
+    db: Arc<Mutex<Connection>>,
 }
 
 impl Store {
@@ -634,13 +685,17 @@ impl Store {
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-16000; PRAGMA foreign_keys=ON;",
         )?;
         Self::init(&c)?;
-        Ok(Store { db: Mutex::new(c) })
+        Ok(Store {
+            db: Arc::new(Mutex::new(c)),
+        })
     }
 
     pub fn open_memory() -> Result<Store> {
         let c = Connection::open_in_memory()?;
         Self::init(&c)?;
-        Ok(Store { db: Mutex::new(c) })
+        Ok(Store {
+            db: Arc::new(Mutex::new(c)),
+        })
     }
 
     fn ensure_column(c: &Connection, table: &str, col: &str, def: &str) -> Result<()> {
@@ -973,6 +1028,7 @@ impl Store {
             CREATE INDEX IF NOT EXISTS idx_bindings_conn ON connector_bindings(connector_id);
             CREATE INDEX IF NOT EXISTS idx_bindings_bot ON connector_bindings(bot_id);
             CREATE INDEX IF NOT EXISTS idx_ycp_events_bot ON ycp_events(bot_id, at DESC);
+            CREATE INDEX IF NOT EXISTS idx_ycp_events_disp_at ON ycp_events(disposition, at);
             CREATE INDEX IF NOT EXISTS idx_ycp_events_thread ON ycp_events(bot_id, thread);
             CREATE INDEX IF NOT EXISTS idx_ycp_events_bot_task ON ycp_events(bot_id, task_id);
             CREATE INDEX IF NOT EXISTS idx_tasks_bot ON tasks(bot_id, created_at DESC);
@@ -988,6 +1044,7 @@ impl Store {
             CREATE INDEX IF NOT EXISTS idx_ycp_outbox_state_lease ON ycp_outbox(state, lease_expires_at);
             CREATE INDEX IF NOT EXISTS idx_ycp_outbox_bot ON ycp_outbox(bot_id, created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_routine_runs_bot ON routine_runs(bot_id, routine_id, started_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_routine_runs_state_started ON routine_runs(state, started_at);
             ",
         )?;
         Ok(())
@@ -3241,6 +3298,144 @@ impl Store {
             params![dismiss_cutoff],
         )?;
         Ok(a + b)
+    }
+
+    // ---------- Telemetry Retention Pruning ----------
+
+    /// Prune expired terminal telemetry rows (`ycp_events`, `routine_runs`, and `interactions`)
+    /// in bounded batches while strictly preserving all active, in-flight, and pending records:
+    /// - `ycp_events`: never deletes `queued` or `held` events, events referenced by any `pending`
+    ///   interaction (`event_id` or `payload.args.event_ids`), or events linked to a non-terminal task
+    ///   (`ycp_events.task_id` or `tasks.event_ids`).
+    /// - `routine_runs`: never deletes `queued` or `running` runs.
+    /// - `interactions`: never deletes `pending` interactions.
+    pub fn prune_telemetry(&self, now_ms: i64, policy: &RetentionPolicy) -> Result<PruneReport> {
+        if policy.batch_limit == 0 {
+            return Ok(PruneReport::default());
+        }
+        let batch_limit = i64::try_from(policy.batch_limit).unwrap_or(i64::MAX);
+        let cutoff = |days: u32| -> Option<i64> {
+            if days == 0 {
+                None
+            } else {
+                Some(now_ms.saturating_sub(i64::from(days).saturating_mul(MS_PER_DAY)))
+            }
+        };
+
+        let event_cutoff = cutoff(policy.event_retention_days);
+        let run_cutoff = cutoff(policy.run_retention_days);
+        let interaction_cutoff = cutoff(policy.interaction_retention_days);
+
+        if event_cutoff.is_none() && run_cutoff.is_none() && interaction_cutoff.is_none() {
+            return Ok(PruneReport::default());
+        }
+
+        let mut conn = self.db.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut report = PruneReport::default();
+
+        if let Some(ev_cutoff) = event_cutoff {
+            // Collect event IDs referenced by any pending interaction (including multi-event
+            // `payload.args.event_ids`) or by any non-terminal task's `event_ids` JSON array.
+            let mut protected_event_ids = std::collections::HashSet::new();
+            {
+                let mut st = tx.prepare(
+                    "SELECT event_id, payload_json FROM interactions WHERE state = 'pending'",
+                )?;
+                let mut rows = st.query([])?;
+                while let Some(r) = rows.next()? {
+                    let eid: Option<String> = r.get(0)?;
+                    let payload_s: String = r.get(1)?;
+                    let payload: Value = serde_json::from_str(&payload_s).unwrap_or(Value::Null);
+                    let mut ids = Vec::new();
+                    collect_interaction_event_ids(eid.as_deref(), &payload, &mut ids);
+                    protected_event_ids.extend(ids);
+                }
+            }
+            {
+                let mut st = tx.prepare(
+                    "SELECT event_ids FROM tasks WHERE state NOT IN ('done', 'failed', 'stopped')",
+                )?;
+                let mut rows = st.query([])?;
+                while let Some(r) = rows.next()? {
+                    let raw: String = r.get(0)?;
+                    if let Ok(ids) = serde_json::from_str::<Vec<String>>(&raw) {
+                        for id in ids {
+                            let trimmed = id.trim();
+                            if !trimmed.is_empty() {
+                                protected_event_ids.insert(trimmed.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut to_delete: Vec<String> = Vec::with_capacity(policy.batch_limit.min(1024));
+            {
+                let mut st = tx.prepare(
+                    "SELECT e.id FROM ycp_events e \
+                     WHERE e.at < ?1 \
+                       AND e.disposition NOT IN ('queued', 'held') \
+                       AND NOT EXISTS ( \
+                           SELECT 1 FROM interactions i \
+                           WHERE i.state = 'pending' AND i.event_id = e.id \
+                       ) \
+                       AND NOT EXISTS ( \
+                           SELECT 1 FROM tasks t \
+                           WHERE t.id = e.task_id AND t.state NOT IN ('done', 'failed', 'stopped') \
+                       ) \
+                     ORDER BY e.at ASC, e.rowid ASC",
+                )?;
+                let mut rows = st.query(params![ev_cutoff])?;
+                while to_delete.len() < policy.batch_limit {
+                    let Some(r) = rows.next()? else {
+                        break;
+                    };
+                    let id: String = r.get(0)?;
+                    if !protected_event_ids.contains(&id) {
+                        to_delete.push(id);
+                    }
+                }
+            }
+
+            if !to_delete.is_empty() {
+                let mut del_st = tx.prepare("DELETE FROM ycp_events WHERE id = ?1")?;
+                for id in &to_delete {
+                    report.events_deleted += del_st.execute(params![id])?;
+                }
+            }
+        }
+
+        if let Some(r_cutoff) = run_cutoff {
+            report.runs_deleted = tx.execute(
+                "DELETE FROM routine_runs \
+                 WHERE id IN ( \
+                     SELECT id FROM routine_runs \
+                     WHERE state NOT IN ('queued', 'running') \
+                       AND COALESCE(ended_at, started_at) < ?1 \
+                     ORDER BY COALESCE(ended_at, started_at) ASC, rowid ASC \
+                     LIMIT ?2 \
+                 )",
+                params![r_cutoff, batch_limit],
+            )?;
+        }
+
+        if let Some(i_cutoff) = interaction_cutoff {
+            report.interactions_deleted = tx.execute(
+                "DELETE FROM interactions \
+                 WHERE id IN ( \
+                     SELECT id FROM interactions \
+                     WHERE state != 'pending' \
+                       AND COALESCE(resolved_at, created_at) < ?1 \
+                     ORDER BY COALESCE(resolved_at, created_at) ASC, rowid ASC \
+                     LIMIT ?2 \
+                 )",
+                params![i_cutoff, batch_limit],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(report)
     }
 
     // ---------- Stats ----------

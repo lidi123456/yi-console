@@ -15,9 +15,10 @@ use crate::types::{
 };
 use crate::vault::{
     atomic_write, ensure_markdown_path, ensure_note_path, index_note_from_raw, is_note_file_name,
-    normalize_folder, normalize_rel_path, overwrite_image_asset, read_image_asset,
-    resolve_existing_image_asset, resolve_in_vault, sanitize_filename, save_image_asset,
-    strip_note_ext, VaultIndex, MAX_ASSET_BYTES, MAX_NOTE_BYTES,
+    normalize_folder, normalize_rel_path, overwrite_image_asset, probe_dir_mtimes,
+    read_image_asset, resolve_existing_image_asset, resolve_in_vault, sanitize_filename,
+    save_image_asset, strip_note_ext, VaultIndex, VaultPollOutcome, VaultWatchCoordinator,
+    DEFAULT_WATCH_PROBE_INTERVAL_MS, MAX_ASSET_BYTES, MAX_NOTE_BYTES,
 };
 use anyhow::{bail, Result};
 use base64::Engine as _;
@@ -130,6 +131,7 @@ pub struct Engine {
     pub(crate) store: Store,
     pub(crate) identity: Identity,
     pub(crate) indexes: RwLock<HashMap<String, Arc<VaultIndex>>>,
+    pub(crate) watcher: Arc<VaultWatchCoordinator>,
     sessions: Mutex<HashMap<(String, String), ObservedSession>>,
     session_policies: Mutex<HashMap<(String, String), String>>,
     connected_hosts: Mutex<HashSet<String>>,
@@ -155,6 +157,7 @@ impl Engine {
             store,
             identity,
             indexes: RwLock::new(HashMap::new()),
+            watcher: Arc::new(VaultWatchCoordinator::default()),
             sessions: Mutex::new(HashMap::new()),
             session_policies: Mutex::new(HashMap::new()),
             connected_hosts: Mutex::new(HashSet::new()),
@@ -345,20 +348,73 @@ impl Engine {
         self.identity.clone()
     }
 
+    /// Notify the hybrid vault watcher about an external or hook-triggered change so it runs
+    /// a coalesced 200ms debounced delta refresh without waiting for the fallback interval.
+    pub fn notify_vault_change(&self, vault_id: &str, rel_path: Option<String>) {
+        self.watcher.notify_change(vault_id, rel_path);
+    }
+
+    /// Access the hybrid vault watch coordinator.
+    pub fn watch_coordinator(&self) -> &Arc<VaultWatchCoordinator> {
+        &self.watcher
+    }
+
     pub fn start_watcher(self: &Arc<Self>) {
         let me = Arc::downgrade(self);
         tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(2));
+            let probe_interval = Duration::from_millis(DEFAULT_WATCH_PROBE_INTERVAL_MS);
+            let mut ticker = tokio::time::interval(probe_interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Skip the immediate t=0 tick right after startup `refresh_all_indexes`.
+            ticker.tick().await;
+            let mut last_probe = tokio::time::Instant::now();
             loop {
-                ticker.tick().await;
+                let watcher = {
+                    let Some(engine) = me.upgrade() else {
+                        break;
+                    };
+                    engine.watcher.clone()
+                };
+                let triggered_by_event = tokio::select! {
+                    ev = watcher.recv_notification() => {
+                        if ev.is_none() {
+                            break;
+                        }
+                        watcher.coalesce_burst().await;
+                        true
+                    }
+                    _ = ticker.tick() => false,
+                };
+                let run_periodic_probe =
+                    !triggered_by_event || last_probe.elapsed() >= probe_interval;
+                if run_periodic_probe {
+                    last_probe = tokio::time::Instant::now();
+                }
                 let Some(engine) = me.upgrade() else {
                     break;
                 };
                 let eng = engine.clone();
-                let changed_vaults = tokio::task::spawn_blocking(move || eng.poll_external_changes())
-                    .await
-                    .unwrap_or_default();
+                let changed_vaults = tokio::task::spawn_blocking(move || {
+                    let mut changed = Vec::new();
+                    let mut seen = HashSet::new();
+                    if triggered_by_event {
+                        for vid in eng.poll_notified_changes() {
+                            if seen.insert(vid.clone()) {
+                                changed.push(vid);
+                            }
+                        }
+                    }
+                    if run_periodic_probe {
+                        for vid in eng.poll_external_changes() {
+                            if seen.insert(vid.clone()) {
+                                changed.push(vid);
+                            }
+                        }
+                    }
+                    changed
+                })
+                .await
+                .unwrap_or_default();
                 for vid in changed_vaults {
                     engine.emit_changed("note", Some(&vid), None);
                 }
@@ -366,33 +422,76 @@ impl Engine {
         });
     }
 
-    /// Compare lightweight `(len, mtime_ns)` fingerprints on disk against the cached index without holding directory locks.
+    /// Apply debounced explicit `notify_change` batches collected by the hybrid watcher.
+    fn poll_notified_changes(&self) -> Vec<String> {
+        let batches = self.watcher.take_all_pending_changes();
+        if batches.is_empty() {
+            return vec![];
+        }
+        let Ok(vaults) = self.store.list_vaults() else {
+            let now = now_ms();
+            for batch in batches {
+                self.watcher.requeue_coalesced_change(batch, now);
+            }
+            return vec![];
+        };
+        let now = now_ms();
+        let mut changed = Vec::new();
+        for batch in batches {
+            let Some(v) = vaults
+                .iter()
+                .find(|v| v.id == batch.vault_id && v.available)
+            else {
+                continue;
+            };
+            let prev = {
+                let g = self.indexes.read().unwrap();
+                g.get(&v.id).cloned()
+            };
+            match self
+                .watcher
+                .apply_coalesced_change(v, prev.as_deref(), &batch, now)
+            {
+                Ok((VaultPollOutcome::Changed { .. }, Some(fresh))) => {
+                    self.indexes
+                        .write()
+                        .unwrap()
+                        .insert(v.id.clone(), Arc::new(fresh));
+                    changed.push(v.id.clone());
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    self.watcher.requeue_coalesced_change(batch, now);
+                }
+            }
+        }
+        changed
+    }
+
+    /// Hybrid external-change check: uses lightweight directory-mtime probes on every tick
+    /// (skipping full file walks whenever unchanged) plus deterministic 30s fallback reconciliation.
     fn poll_external_changes(&self) -> Vec<String> {
         let Ok(vaults) = self.store.list_vaults() else {
             return vec![];
         };
+        let now = now_ms();
         let mut changed = Vec::new();
         for v in vaults {
             if !v.available {
                 continue;
             }
-            let disk_fp = VaultIndex::disk_fingerprint(&v);
-            let canon_root = std::fs::canonicalize(Path::new(&v.root_path)).ok();
             let prev = {
                 let g = self.indexes.read().unwrap();
                 g.get(&v.id).cloned()
             };
-            let same = prev.as_ref().is_some_and(|idx| {
-                idx.canon_root.as_deref() == canon_root.as_deref() && idx.fingerprint == disk_fp
-            });
-            if !same {
-                if let Ok(fresh) = VaultIndex::scan_incremental(&v, prev.as_deref(), &[]) {
-                    self.indexes
-                        .write()
-                        .unwrap()
-                        .insert(v.id.clone(), Arc::new(fresh));
-                    changed.push(v.id);
-                }
+            if let Ok((VaultPollOutcome::Changed { .. }, Some(fresh))) =
+                self.watcher.poll_vault(&v, prev.as_deref(), now)
+            {
+                self.indexes
+                    .write()
+                    .unwrap()
+                    .insert(v.id.clone(), Arc::new(fresh));
+                changed.push(v.id);
             }
         }
         changed
@@ -401,11 +500,14 @@ impl Engine {
     pub fn refresh_all_indexes(&self) -> Result<()> {
         let vaults = self.store.list_vaults()?;
         let existing: HashMap<String, Arc<VaultIndex>> = self.indexes.read().unwrap().clone();
+        let now = now_ms();
         let mut map = HashMap::new();
         for v in vaults {
             if v.available {
                 let prev = existing.get(&v.id).map(Arc::as_ref);
+                let pre_fp = probe_dir_mtimes(&v);
                 if let Ok(idx) = VaultIndex::scan_incremental(&v, prev, &[]) {
+                    self.watcher.record_vault_synced_with_fp(&v.id, pre_fp, now);
                     map.insert(v.id, Arc::new(idx));
                 }
             }
@@ -427,21 +529,27 @@ impl Engine {
             let g = self.indexes.read().unwrap();
             g.get(&vault.id).cloned()
         };
+        let pre_fp = probe_dir_mtimes(vault);
         let idx = VaultIndex::scan_incremental(vault, prev.as_deref(), force_reparse)?;
         self.indexes
             .write()
             .unwrap()
             .insert(vault.id.clone(), Arc::new(idx));
+        self.watcher
+            .record_vault_synced_with_fp(&vault.id, pre_fp, now_ms());
         Ok(())
     }
 
     /// Force a full disk rescan without reusing any cached `VaultIndex` entries.
     pub(crate) fn refresh_vault_full(&self, vault: &VaultConfig) -> Result<()> {
+        let pre_fp = probe_dir_mtimes(vault);
         let idx = VaultIndex::scan(vault)?;
         self.indexes
             .write()
             .unwrap()
             .insert(vault.id.clone(), Arc::new(idx));
+        self.watcher
+            .record_vault_synced_with_fp(&vault.id, pre_fp, now_ms());
         Ok(())
     }
 
@@ -822,6 +930,7 @@ impl Engine {
             ));
         }
         self.indexes.write().unwrap().remove(&id);
+        self.watcher.remove_vault(&id);
         let mut settings = self.store.get_settings()?;
         let mut settings_dirty = false;
         if settings.active_vault_id.as_deref() == Some(id.as_str()) {

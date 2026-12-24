@@ -28,13 +28,13 @@ use crate::builtin::{self, BuiltinHandle, APP_INSTANCE};
 use crate::config::BotConfig;
 use crate::guides::ConnectorGuide;
 use crate::prompt::{self, ConnectorSummary, McpServerSummary};
-use crate::store::{SessionRef, Store};
+use crate::store::{AsyncBotStore, SessionRef, Store};
 use crate::ycp::protocol::{BindingView, InboxEvent};
 use crate::ycp::{YcpGateway, DEFAULT_PORT};
 use anyhow::Result;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use yi_proto::{error_codes, AppError};
 
@@ -205,6 +205,7 @@ pub struct Engine {
     pub(super) me: Weak<Engine>,
     pub backend: Arc<dyn DaemonBackend>,
     pub store: Store,
+    pub async_store: AsyncBotStore,
     pub ycp: YcpGateway,
     pub(super) builtins: Mutex<HashMap<String, Arc<BuiltinHandle>>>,
     pub(super) bots: Mutex<HashMap<String, BotRt>>,
@@ -226,6 +227,7 @@ pub struct Engine {
     pub(super) mcp_tools_cache: Mutex<McpToolsCache>,
     pub(in crate::engine) resync_state: AtomicU8,
     pub(in crate::engine) shutting_down: AtomicBool,
+    pub(super) last_telemetry_prune_ms: AtomicI64,
     tick_stop: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
 }
 
@@ -264,10 +266,12 @@ impl Engine {
             .and_then(|s| s.parse::<u16>().ok())
             .unwrap_or(DEFAULT_PORT);
         let ycp = YcpGateway::new(backend.data_dir(), preferred_port);
+        let async_store = AsyncBotStore::new(store.clone());
         Arc::new_cyclic(|me| Engine {
             me: me.clone(),
             backend,
             store,
+            async_store,
             ycp,
             builtins: Mutex::new(HashMap::new()),
             bots: Mutex::new(HashMap::new()),
@@ -285,6 +289,7 @@ impl Engine {
             mcp_tools_cache: Mutex::new(McpToolsCache::default()),
             resync_state: AtomicU8::new(0),
             shutting_down: AtomicBool::new(false),
+            last_telemetry_prune_ms: AtomicI64::new(0),
             tick_stop: Mutex::new(None),
         })
     }

@@ -4881,3 +4881,546 @@ async fn notes_list_refresh_true_performs_full_rescan_bypassing_cache() {
         .unwrap()
         .contains("Real body content"));
 }
+
+#[test]
+fn vault_watch_coordinator_skips_unchanged_and_detects_create_rename_delete() {
+    use crate::vault::{VaultPollOutcome, VaultWatchCoordinator, VaultWatchDecision};
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("Sub")).unwrap();
+    std::fs::write(root.join("Alpha.md"), "# Alpha\n\nInitial body.\n").unwrap();
+    std::fs::write(
+        root.join("Sub/Init.ipynb"),
+        r#"{"cells":[],"metadata":{},"nbformat":4,"nbformat_minor":5}"#,
+    )
+    .unwrap();
+
+    let vault = crate::types::VaultConfig {
+        id: "v-watch-1".into(),
+        name: "WatchVault".into(),
+        root_path: root.display().to_string(),
+        attachment_folder: "attachments".into(),
+        daily_folder: "Daily".into(),
+        daily_format: "YYYY-MM-DD".into(),
+        is_default: true,
+        is_obsidian: false,
+        available: true,
+        created_at: 0,
+    };
+
+    let mut idx = VaultIndex::scan(&vault).unwrap();
+    let coord = VaultWatchCoordinator::new(200, 30_000);
+    let t0 = 1_700_000_000_000i64;
+    coord.seed_vault(&vault, t0);
+
+    // 1. Unchanged vault before fallback interval: 0 full scans, pure dir-only probe skips
+    for offset in [2_000i64, 4_000, 6_000] {
+        let (outcome, fresh) = coord.poll_vault(&vault, Some(&idx), t0 + offset).unwrap();
+        assert_eq!(
+            outcome,
+            VaultPollOutcome::Unchanged {
+                decision: VaultWatchDecision::Unchanged,
+                did_full_scan: false,
+            }
+        );
+        assert!(fresh.is_none());
+    }
+    let stats_idle = coord.stats(&vault.id);
+    assert_eq!(stats_idle.dir_probes, 3);
+    assert_eq!(stats_idle.unchanged_skips, 3);
+    assert_eq!(stats_idle.dir_change_scans, 0);
+    assert_eq!(stats_idle.full_reconciles, 0);
+    assert_eq!(stats_idle.delta_refreshes, 0);
+
+    // 2. Creating a new .md file is detected immediately via directory fingerprint change
+    std::fs::write(root.join("Created.md"), "# Created\n\nHello.\n").unwrap();
+    let (outcome, fresh) = coord.poll_vault(&vault, Some(&idx), t0 + 8_000).unwrap();
+    assert_eq!(
+        outcome,
+        VaultPollOutcome::Changed {
+            decision: VaultWatchDecision::DirFingerprintChanged,
+            did_full_scan: true,
+        }
+    );
+    idx = fresh.expect("fresh index after create");
+    assert!(idx.notes.contains_key("Created.md"));
+
+    // Next poll with no further disk edits returns Unchanged again
+    let (outcome, fresh) = coord.poll_vault(&vault, Some(&idx), t0 + 10_000).unwrap();
+    assert_eq!(
+        outcome,
+        VaultPollOutcome::Unchanged {
+            decision: VaultWatchDecision::Unchanged,
+            did_full_scan: false,
+        }
+    );
+    assert!(fresh.is_none());
+
+    // 3. Same-directory rename of .md is detected immediately (even within the same timestamp tick)
+    std::fs::rename(root.join("Created.md"), root.join("Renamed.md")).unwrap();
+    let (outcome, fresh) = coord.poll_vault(&vault, Some(&idx), t0 + 12_000).unwrap();
+    assert_eq!(
+        outcome,
+        VaultPollOutcome::Changed {
+            decision: VaultWatchDecision::DirFingerprintChanged,
+            did_full_scan: true,
+        }
+    );
+    idx = fresh.expect("fresh index after rename");
+    assert!(!idx.notes.contains_key("Created.md"));
+    assert!(idx.notes.contains_key("Renamed.md"));
+
+    // 4. Creating, renaming, and deleting a nested .ipynb notebook is detected immediately
+    std::fs::write(
+        root.join("Sub/Added.ipynb"),
+        r#"{"cells":[],"metadata":{},"nbformat":4,"nbformat_minor":5}"#,
+    )
+    .unwrap();
+    let (outcome, fresh) = coord.poll_vault(&vault, Some(&idx), t0 + 14_000).unwrap();
+    assert_eq!(
+        outcome,
+        VaultPollOutcome::Changed {
+            decision: VaultWatchDecision::DirFingerprintChanged,
+            did_full_scan: true,
+        }
+    );
+    idx = fresh.expect("fresh index after ipynb create");
+    assert!(idx.notes.contains_key("Sub/Added.ipynb"));
+
+    std::fs::rename(root.join("Sub/Added.ipynb"), root.join("Sub/Moved.ipynb")).unwrap();
+    let (outcome, fresh) = coord.poll_vault(&vault, Some(&idx), t0 + 16_000).unwrap();
+    assert_eq!(
+        outcome,
+        VaultPollOutcome::Changed {
+            decision: VaultWatchDecision::DirFingerprintChanged,
+            did_full_scan: true,
+        }
+    );
+    idx = fresh.expect("fresh index after ipynb rename");
+    assert!(!idx.notes.contains_key("Sub/Added.ipynb"));
+    assert!(idx.notes.contains_key("Sub/Moved.ipynb"));
+
+    std::fs::remove_file(root.join("Sub/Moved.ipynb")).unwrap();
+    std::fs::remove_file(root.join("Renamed.md")).unwrap();
+    let (outcome, fresh) = coord.poll_vault(&vault, Some(&idx), t0 + 18_000).unwrap();
+    assert_eq!(
+        outcome,
+        VaultPollOutcome::Changed {
+            decision: VaultWatchDecision::DirFingerprintChanged,
+            did_full_scan: true,
+        }
+    );
+    idx = fresh.expect("fresh index after delete");
+    assert!(!idx.notes.contains_key("Sub/Moved.ipynb"));
+    assert!(!idx.notes.contains_key("Renamed.md"));
+    assert_eq!(coord.stats(&vault.id).full_reconciles, 0);
+}
+
+#[test]
+fn vault_watch_coordinator_coalesces_notify_burst_and_catches_inplace_edit_on_fallback() {
+    use crate::vault::{
+        probe_dir_mtimes, VaultPollOutcome, VaultWatchCoordinator, VaultWatchDecision,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let alpha_path = root.join("Alpha.md");
+    let beta_path = root.join("Beta.md");
+    std::fs::write(&alpha_path, "# Alpha\n\ninitial alpha\n").unwrap();
+    std::fs::write(&beta_path, "# Beta\n\ninitial beta\n").unwrap();
+
+    let vault = crate::types::VaultConfig {
+        id: "v-watch-2".into(),
+        name: "FallbackVault".into(),
+        root_path: root.display().to_string(),
+        attachment_folder: "attachments".into(),
+        daily_folder: "Daily".into(),
+        daily_format: "YYYY-MM-DD".into(),
+        is_default: true,
+        is_obsidian: false,
+        available: true,
+        created_at: 0,
+    };
+
+    let mut idx = VaultIndex::scan(&vault).unwrap();
+    let coord = VaultWatchCoordinator::new(200, 30_000);
+    let t0 = 1_800_000_000_000i64;
+    coord.seed_vault(&vault, t0);
+
+    // 1. Burst of notify_change events within the 200ms debounce window coalesces cleanly
+    std::fs::write(&alpha_path, "# Alpha\n\nnotified alpha update\n").unwrap();
+    std::fs::write(&beta_path, "# Beta\n\nnotified beta update\n").unwrap();
+    coord.notify_change_at(&vault.id, Some("Alpha.md".into()), t0 + 1_000);
+    coord.notify_change_at(&vault.id, Some("Beta.md".into()), t0 + 1_040);
+    coord.notify_change_at(&vault.id, Some("Alpha.md".into()), t0 + 1_080);
+    coord.notify_change_at(&vault.id, Some("Alpha.md".into()), t0 + 1_120);
+
+    // Inside debounce window (130ms after last event at t0 + 1120): must defer, 0 scans
+    assert!(coord.take_ready_changes(t0 + 1_250).is_empty());
+    let (mid_outcome, mid_fresh) = coord.poll_vault(&vault, Some(&idx), t0 + 1_250).unwrap();
+    assert_eq!(
+        mid_outcome,
+        VaultPollOutcome::Unchanged {
+            decision: VaultWatchDecision::Unchanged,
+            did_full_scan: false,
+        }
+    );
+    assert!(mid_fresh.is_none());
+
+    // Once debounce window elapses (t0 + 1320 >= t0 + 1120 + 200): single coalesced DeltaRefresh
+    let (delta_outcome, delta_fresh) = coord.poll_vault(&vault, Some(&idx), t0 + 1_320).unwrap();
+    assert_eq!(
+        delta_outcome,
+        VaultPollOutcome::Changed {
+            decision: VaultWatchDecision::DeltaRefresh {
+                rel_paths: vec!["Alpha.md".into(), "Beta.md".into()],
+                vault_wide: false,
+                coalesced_count: 4,
+            },
+            did_full_scan: true,
+        }
+    );
+    idx = delta_fresh.expect("fresh index after coalesced delta refresh");
+    assert!(idx.notes["Alpha.md"].body_lower.contains("notified alpha update"));
+    assert!(idx.notes["Beta.md"].body_lower.contains("notified beta update"));
+    assert_eq!(coord.stats(&vault.id).delta_refreshes, 1);
+    assert_eq!(coord.stats(&vault.id).full_reconciles, 0);
+    assert_eq!(coord.last_full_reconcile_ms(&vault.id), Some(t0));
+
+    // 2. Same-dir in-place file edit (without bumping parent dir mtime or calling notify_change):
+    // skipped before fallback window, then deterministically caught at now_ms >= last_full_reconcile_ms + 30_000
+    let dir_fp_before = probe_dir_mtimes(&vault);
+    std::fs::write(
+        &alpha_path,
+        "# Alpha\n\nin-place external edit caught by deterministic 30s fallback reconciliation\n",
+    )
+    .unwrap();
+    // Simulate a filesystem whose parent directory mtime stays frozen on in-place file overwrite
+    if probe_dir_mtimes(&vault) != dir_fp_before {
+        // Re-baseline dir_fp only if the host OS bumped directory mtime on truncate/write,
+        // preserving last_full_reconcile_ms = t0 so we strictly exercise the fallback path.
+        coord.seed_vault(&vault, t0);
+    }
+
+    // Before fallback deadline (t0 + 29_999 < t0 + 30_000): Unchanged, 0 full scans
+    let (pre_outcome, pre_fresh) = coord.poll_vault(&vault, Some(&idx), t0 + 29_999).unwrap();
+    assert_eq!(
+        pre_outcome,
+        VaultPollOutcome::Unchanged {
+            decision: VaultWatchDecision::Unchanged,
+            did_full_scan: false,
+        }
+    );
+    assert!(pre_fresh.is_none());
+    assert_eq!(coord.stats(&vault.id).full_reconciles, 0);
+
+    // At fallback deadline (t0 + 30_000 >= t0 + 30_000): triggers FallbackFullReconcile and catches edit
+    let (fb_outcome, fb_fresh) = coord.poll_vault(&vault, Some(&idx), t0 + 30_000).unwrap();
+    assert_eq!(
+        fb_outcome,
+        VaultPollOutcome::Changed {
+            decision: VaultWatchDecision::FallbackFullReconcile,
+            did_full_scan: true,
+        }
+    );
+    idx = fb_fresh.expect("fresh index after fallback full reconciliation");
+    assert!(idx.notes["Alpha.md"]
+        .body_lower
+        .contains("deterministic 30s fallback reconciliation"));
+    assert_eq!(coord.stats(&vault.id).full_reconciles, 1);
+    assert_eq!(coord.last_full_reconcile_ms(&vault.id), Some(t0 + 30_000));
+
+    // Subsequent poll before next 30s window skips cleanly again
+    let (post_outcome, post_fresh) = coord.poll_vault(&vault, Some(&idx), t0 + 32_000).unwrap();
+    assert_eq!(
+        post_outcome,
+        VaultPollOutcome::Unchanged {
+            decision: VaultWatchDecision::Unchanged,
+            did_full_scan: false,
+        }
+    );
+    assert!(post_fresh.is_none());
+}
+
+#[tokio::test]
+async fn vault_watch_coordinator_async_channel_coalesces_burst_and_engine_refreshes() {
+    use crate::vault::VaultWatchCoordinator;
+    use std::collections::BTreeSet;
+
+    // 1. Direct async event channel burst coalescing
+    let coord = Arc::new(VaultWatchCoordinator::new(80, 30_000));
+    let consumer = coord.clone();
+    let handle = tokio::spawn(async move {
+        let first = consumer.recv_notification().await;
+        assert!(first.is_some());
+        consumer.coalesce_burst().await;
+        consumer.take_all_pending_changes()
+    });
+    tokio::task::yield_now().await;
+
+    for path in ["A.md", "B.md", "A.md", "Sub/C.ipynb", "B.md"] {
+        coord.notify_change("v-async", Some(path.into()));
+    }
+
+    let batches = handle.await.unwrap();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].vault_id, "v-async");
+    assert_eq!(batches[0].coalesced_count, 5);
+    assert!(!batches[0].vault_wide);
+    assert_eq!(
+        batches[0].rel_paths,
+        BTreeSet::from(["A.md".into(), "B.md".into(), "Sub/C.ipynb".into()])
+    );
+
+    // 2. End-to-end Engine::notify_vault_change triggers immediate debounced index refresh
+    let tmp = TempDir::new().unwrap();
+    let hub = ClientHub::new(tmp.path().join("client"), None, false, Arc::new(|_| {}));
+    let notes = crate::start(&hub, &tmp.path().join("app"), "TestPC").unwrap();
+    let vault = notes.engine.resolve_vault(None).unwrap();
+    let ext_path = std::path::Path::new(&vault.root_path).join("Hooked.md");
+    std::fs::write(&ext_path, "# Hooked\n\nUpdated via external hook.\n").unwrap();
+
+    notes
+        .engine
+        .notify_vault_change(&vault.id, Some("Hooked.md".into()));
+
+    let mut found = false;
+    for _ in 0..30 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let listed = notes.engine.command("notes.list", json!({})).await.unwrap();
+        if listed["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["path"] == "Hooked.md")
+        {
+            found = true;
+            break;
+        }
+    }
+    assert!(
+        found,
+        "Engine::notify_vault_change should refresh external note within debounce window"
+    );
+}
+
+#[test]
+fn vault_watch_coordinator_ignores_hidden_dir_churn_clock_skew_mixed_burst_and_symlinks() {
+    use crate::vault::{
+        probe_dir_mtimes, VaultPollOutcome, VaultWatchCoordinator, VaultWatchDecision,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("Sub")).unwrap();
+    for ignored in [".git", ".obsidian", ".yi-notes", "node_modules"] {
+        std::fs::create_dir_all(root.join(ignored)).unwrap();
+    }
+    let alpha_path = root.join("Alpha.md");
+    std::fs::write(&alpha_path, "# Alpha\n\nReal alpha content.\n").unwrap();
+    std::fs::write(root.join("Sub/Nested.md"), "# Nested\n\nBody.\n").unwrap();
+
+    let vault = crate::types::VaultConfig {
+        id: "v-watch-edge".into(),
+        name: "EdgeVault".into(),
+        root_path: root.display().to_string(),
+        attachment_folder: "attachments".into(),
+        daily_folder: "Daily".into(),
+        daily_format: "YYYY-MM-DD".into(),
+        is_default: true,
+        is_obsidian: true,
+        available: true,
+        created_at: 0,
+    };
+
+    let mut idx = VaultIndex::scan(&vault).unwrap();
+    let coord = VaultWatchCoordinator::new(200, 30_000);
+    let t0 = 1_900_000_000_000i64;
+    coord.seed_vault(&vault, t0);
+
+    // 1. Churn inside hidden/ignored directories (.git, .obsidian, .yi-notes, node_modules)
+    // must NOT alter `probe_dir_mtimes` or trigger scans.
+    let fp_before_churn = probe_dir_mtimes(&vault);
+    for ignored in [".git", ".obsidian", ".yi-notes", "node_modules"] {
+        let f = root.join(ignored).join("churn.tmp");
+        std::fs::write(&f, "internal churn").unwrap();
+        std::fs::write(&f, "more churn").unwrap();
+        std::fs::remove_file(&f).unwrap();
+    }
+    assert_eq!(probe_dir_mtimes(&vault), fp_before_churn);
+    let (churn_outcome, churn_fresh) = coord.poll_vault(&vault, Some(&idx), t0 + 2_000).unwrap();
+    assert_eq!(
+        churn_outcome,
+        VaultPollOutcome::Unchanged {
+            decision: VaultWatchDecision::Unchanged,
+            did_full_scan: false,
+        }
+    );
+    assert!(churn_fresh.is_none());
+
+    // 2. Mixed burst (specific `rel_path` + `vault_wide: None`) still preserves `rel_paths`
+    // in `force_refs`, so a poisoned/same-mtime entry for `Alpha.md` is force-reparsed!
+    idx.notes.get_mut("Alpha.md").unwrap().meta.excerpt = "__MIXED_BURST_STALE__".into();
+    idx.notes.get_mut("Alpha.md").unwrap().meta.etag = "0:stale".into();
+    coord.notify_change_at(&vault.id, Some("Alpha.md".into()), t0 + 3_000);
+    coord.notify_change_at(&vault.id, None, t0 + 3_050);
+    let (mixed_outcome, mixed_fresh) = coord.poll_vault(&vault, Some(&idx), t0 + 3_300).unwrap();
+    assert_eq!(
+        mixed_outcome,
+        VaultPollOutcome::Changed {
+            decision: VaultWatchDecision::DeltaRefresh {
+                rel_paths: vec!["Alpha.md".into()],
+                vault_wide: true,
+                coalesced_count: 2,
+            },
+            did_full_scan: true,
+        }
+    );
+    idx = mixed_fresh.expect("mixed vault-wide burst should force-reparse notified rel_paths");
+    assert_ne!(idx.notes["Alpha.md"].meta.excerpt, "__MIXED_BURST_STALE__");
+    assert_eq!(coord.last_full_reconcile_ms(&vault.id), Some(t0 + 3_300));
+
+    // 3. Backward wall-clock skew (`now_ms < last_full_reconcile_ms` and `now_ms < first_event_ms`)
+    // must immediately trigger reconciliation / readiness instead of stalling.
+    let (skew_outcome, _) = coord.poll_vault(&vault, Some(&idx), t0 + 1_000).unwrap();
+    assert_eq!(
+        skew_outcome,
+        VaultPollOutcome::Unchanged {
+            decision: VaultWatchDecision::FallbackFullReconcile,
+            did_full_scan: true,
+        }
+    );
+    assert_eq!(coord.last_full_reconcile_ms(&vault.id), Some(t0 + 1_000));
+
+    coord.notify_change_at(&vault.id, Some("Alpha.md".into()), t0 + 5_000);
+    let ready_on_skew = coord.take_ready_changes(t0 + 4_000);
+    assert_eq!(ready_on_skew.len(), 1);
+    assert_eq!(ready_on_skew[0].vault_id, vault.id);
+
+    // 4. Symlinked `.trash`, outside symlinks, and cyclic directory symlinks must never escape or loop.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let outside = TempDir::new().unwrap();
+        std::fs::write(outside.path().join("Secret.md"), "# Secret\n").unwrap();
+        symlink(outside.path(), root.join(".trash")).unwrap();
+        symlink(outside.path(), root.join("EscapeDir")).unwrap();
+        symlink(root, root.join("Sub/LoopRoot")).unwrap();
+
+        let fp = probe_dir_mtimes(&vault);
+        assert!(
+            !fp.dirs.contains_key(".trash"),
+            "symlinked .trash must not be traversed by probe_dir_mtimes"
+        );
+        assert!(
+            !fp.dirs.contains_key("EscapeDir"),
+            "outside symlink directory must not be traversed"
+        );
+        assert!(
+            !fp.dirs.contains_key("Sub/LoopRoot"),
+            "cyclic symlink directory must not be traversed"
+        );
+    }
+}
+
+#[tokio::test]
+async fn vault_watch_engine_sustained_notify_burst_does_not_starve_periodic_probe() {
+    use crate::vault::VaultWatchCoordinator;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // 1. Continuous burst hitting `max_deadline` in `coalesce_burst` flushes promptly and drains channel
+    let coord = Arc::new(VaultWatchCoordinator::new(25, 30_000));
+    let stop_spam = Arc::new(AtomicBool::new(false));
+    let spam_coord = coord.clone();
+    let spam_stop = stop_spam.clone();
+    let spammer = tokio::spawn(async move {
+        while !spam_stop.load(Ordering::Relaxed) {
+            spam_coord.notify_change("v-drain", Some("Spam.md".into()));
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    });
+
+    let first = coord.recv_notification().await;
+    assert!(first.is_some());
+    tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        coord.coalesce_burst(),
+    )
+    .await
+    .expect("coalesce_burst must finish at max_deadline even under sustained notify burst");
+    let drained = coord.take_all_pending_changes();
+    stop_spam.store(true, Ordering::Relaxed);
+    spammer.await.unwrap();
+    assert_eq!(drained.len(), 1);
+    assert_eq!(drained[0].vault_id, "v-drain");
+    assert!(drained[0].coalesced_count >= 1);
+
+    // 2. Sustained `notify_vault_change` spam on vault A must NOT starve periodic `poll_external_changes`
+    // from detecting a passive external note added to vault B!
+    let tmp = TempDir::new().unwrap();
+    let passive_dir = tmp.path().join("passive-vault");
+    std::fs::create_dir_all(&passive_dir).unwrap();
+    let hub = ClientHub::new(tmp.path().join("client"), None, false, Arc::new(|_| {}));
+    let notes = crate::start(&hub, &tmp.path().join("app"), "TestPC").unwrap();
+
+    let passive_vault = notes
+        .engine
+        .command(
+            "notes.vaults.add",
+            json!({ "name": "Passive", "rootPath": passive_dir.to_string_lossy() }),
+        )
+        .await
+        .unwrap();
+    let passive_vid = passive_vault["id"].as_str().unwrap().to_string();
+
+    // Create a passive note in vault B (never passed to `notify_vault_change`)
+    std::fs::write(
+        passive_dir.join("PassiveExternal.md"),
+        "# Passive\n\nDiscovered despite notify storm on default vault.\n",
+    )
+    .unwrap();
+
+    // Continuously fire `notify_vault_change` on `"default"` every 50ms
+    let stop_engine_spam = Arc::new(AtomicBool::new(false));
+    let spam_eng = notes.engine.clone();
+    let spam_flag = stop_engine_spam.clone();
+    let engine_spammer = tokio::spawn(async move {
+        while !spam_flag.load(Ordering::Relaxed) {
+            spam_eng.notify_vault_change("default", Some("Welcome.md".into()));
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    });
+
+    let mut discovered = false;
+    for _ in 0..90 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let listed = notes
+            .engine
+            .command("notes.list", json!({ "vaultId": passive_vid }))
+            .await
+            .unwrap();
+        if listed["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["path"] == "PassiveExternal.md")
+        {
+            discovered = true;
+            break;
+        }
+    }
+    stop_engine_spam.store(true, Ordering::Relaxed);
+    engine_spammer.await.unwrap();
+
+    assert!(
+        discovered,
+        "sustained notify_vault_change burst on one vault must not starve periodic poll_external_changes on other vaults"
+    );
+    let passive_stats = notes.engine.watch_coordinator().stats(&passive_vid);
+    assert!(
+        passive_stats.dir_probes >= 1 || passive_stats.dir_change_scans >= 1,
+        "periodic probe must execute for passive vault under sustained notify load: {passive_stats:?}"
+    );
+}

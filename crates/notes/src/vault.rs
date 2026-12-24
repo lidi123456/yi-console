@@ -12,11 +12,15 @@ use anyhow::{bail, Result};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use yi_proto::{error_codes, AppError};
 
 pub const MAX_NOTE_BYTES: usize = 2 * 1024 * 1024; // 2 MiB safety cap for markdown files
 pub const MAX_ASSET_BYTES: usize = 15 * 1024 * 1024; // 15 MiB cap for pasted/uploaded images
+pub const DEFAULT_WATCH_DEBOUNCE_MS: i64 = 200;
+pub const DEFAULT_WATCH_FALLBACK_INTERVAL_MS: i64 = 30_000;
+pub const DEFAULT_WATCH_PROBE_INTERVAL_MS: u64 = 2_000;
 const IGNORED_DIRS: &[&str] = &[".git", ".obsidian", ".trash", ".yi-notes", "node_modules"];
 
 /// Normalize a vault-relative path using `/` separators and reject absolute or escaping paths.
@@ -1501,6 +1505,828 @@ pub fn meta_mtime_ns(md: &std::fs::Metadata) -> i128 {
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_nanos() as i128)
         .unwrap_or(0)
+}
+
+fn current_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn fnv1a_64_mix(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// Per-directory metadata stamp collected without calling `stat()` on individual note files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirMtimeStamp {
+    pub mtime_ns: i128,
+    pub entry_count: usize,
+    pub entries_hash: u64,
+}
+
+/// Snapshot of directory-only metadata across a vault root and its `.trash` subtree.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DirMtimeFingerprint {
+    pub canon_root: Option<PathBuf>,
+    pub dirs: BTreeMap<String, DirMtimeStamp>,
+}
+
+/// Explicit vault change notification delivered through [`VaultWatchCoordinator::notify_change`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultChangeNotification {
+    pub vault_id: String,
+    pub rel_path: Option<String>,
+    pub at_ms: i64,
+}
+
+/// Debounced, deduplicated batch of change notifications for a single vault.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoalescedVaultChange {
+    pub vault_id: String,
+    pub rel_paths: BTreeSet<String>,
+    pub vault_wide: bool,
+    pub coalesced_count: usize,
+}
+
+/// Decision computed by [`VaultWatchCoordinator::evaluate_vault`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VaultWatchDecision {
+    /// Directory fingerprint is unchanged, no debounced notification is ready, and the
+    /// fallback reconciliation window has not elapsed (0 full scans needed).
+    Unchanged,
+    /// Explicit `notify_change` events settled past the debounce window.
+    DeltaRefresh {
+        rel_paths: Vec<String>,
+        vault_wide: bool,
+        coalesced_count: usize,
+    },
+    /// Lightweight `probe_dir_mtimes` detected a structural directory change
+    /// (file/folder create, delete, or rename).
+    DirFingerprintChanged,
+    /// Fallback full reconciliation interval elapsed (`now_ms >= last_full_reconcile_ms + fallback_interval_ms`),
+    /// catching in-place edits on filesystems that do not bump parent directory mtime.
+    FallbackFullReconcile,
+}
+
+/// Result of running a coordinated vault poll step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VaultPollOutcome {
+    Unchanged {
+        decision: VaultWatchDecision,
+        did_full_scan: bool,
+    },
+    Changed {
+        decision: VaultWatchDecision,
+        did_full_scan: bool,
+    },
+}
+
+/// Per-vault watcher telemetry counters for observability and deterministic testing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VaultWatchStats {
+    pub dir_probes: u64,
+    pub unchanged_skips: u64,
+    pub delta_refreshes: u64,
+    pub dir_change_scans: u64,
+    pub full_reconciles: u64,
+}
+
+/// Probe only directory metadata (`mtime_ns`, tracked entry count, and zero-stat entry-name hash)
+/// across a vault and its `.trash` directory. Never calls `metadata()` / `stat()` on individual files.
+pub fn probe_dir_mtimes(vault: &VaultConfig) -> DirMtimeFingerprint {
+    let root = Path::new(&vault.root_path);
+    let Ok(canon_root) = std::fs::canonicalize(root) else {
+        return DirMtimeFingerprint::default();
+    };
+    if !canon_root.is_dir() {
+        return DirMtimeFingerprint::default();
+    }
+    let mut fp = DirMtimeFingerprint {
+        canon_root: Some(canon_root.clone()),
+        dirs: BTreeMap::new(),
+    };
+    let mut visited: HashSet<PathBuf> = HashSet::new();
+    walk_dir_mtimes(&canon_root, &canon_root, false, &mut visited, &mut fp.dirs);
+    let trash_dir = canon_root.join(".trash");
+    if std::fs::symlink_metadata(&trash_dir).is_ok_and(|m| m.file_type().is_dir()) {
+        walk_dir_mtimes(&canon_root, &trash_dir, true, &mut visited, &mut fp.dirs);
+    }
+    fp
+}
+
+fn walk_dir_mtimes(
+    canon_root: &Path,
+    dir: &Path,
+    in_trash: bool,
+    visited: &mut HashSet<PathBuf>,
+    out: &mut BTreeMap<String, DirMtimeStamp>,
+) {
+    let Ok(canon_dir) = std::fs::canonicalize(dir) else {
+        return;
+    };
+    if !canon_dir.starts_with(canon_root) || !visited.insert(canon_dir) {
+        return;
+    }
+    let Ok(dir_md) = std::fs::metadata(dir) else {
+        return;
+    };
+    let mtime_ns = meta_mtime_ns(&dir_md);
+    let rel_dir = dir
+        .strip_prefix(canon_root)
+        .ok()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+
+    let mut subdirs: Vec<PathBuf> = Vec::new();
+    let mut relevant_names: Vec<(bool, String)> = Vec::new();
+    let mut entry_count: usize = 0;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            let Ok(target) = std::fs::canonicalize(&path) else {
+                continue;
+            };
+            if !target.starts_with(canon_root) {
+                continue;
+            }
+            entry_count += 1;
+            relevant_names.push((false, name));
+            continue;
+        }
+        if ft.is_dir() {
+            if !in_trash && (IGNORED_DIRS.contains(&name.as_str()) || name.starts_with('.')) {
+                continue;
+            }
+            entry_count += 1;
+            relevant_names.push((true, name));
+            subdirs.push(path);
+        } else if ft.is_file() && is_note_file_name(&name) {
+            entry_count += 1;
+            relevant_names.push((false, name));
+        }
+    }
+
+    relevant_names.sort();
+    let mut entries_hash: u64 = 0xcbf29ce484222325;
+    for (is_dir, name) in &relevant_names {
+        entries_hash = fnv1a_64_mix(entries_hash, &[if *is_dir { b'D' } else { b'F' }]);
+        entries_hash = fnv1a_64_mix(entries_hash, name.as_bytes());
+        entries_hash = fnv1a_64_mix(entries_hash, &[0]);
+    }
+
+    out.insert(
+        rel_dir,
+        DirMtimeStamp {
+            mtime_ns,
+            entry_count,
+            entries_hash,
+        },
+    );
+
+    for sub in subdirs {
+        walk_dir_mtimes(canon_root, &sub, in_trash, visited, out);
+    }
+}
+
+#[derive(Debug, Default)]
+struct PendingVaultEvents {
+    rel_paths: BTreeSet<String>,
+    vault_wide: bool,
+    first_event_ms: i64,
+    last_event_ms: i64,
+    count: usize,
+}
+
+impl PendingVaultEvents {
+    fn is_ready(&self, now_ms: i64, debounce_ms: i64) -> bool {
+        if now_ms < self.first_event_ms || now_ms < self.last_event_ms {
+            return true;
+        }
+        let max_wait_ms = debounce_ms.saturating_mul(4).max(debounce_ms);
+        now_ms.saturating_sub(self.last_event_ms) >= debounce_ms
+            || now_ms.saturating_sub(self.first_event_ms) >= max_wait_ms
+    }
+
+    fn into_coalesced(self, vault_id: String) -> CoalescedVaultChange {
+        CoalescedVaultChange {
+            vault_id,
+            rel_paths: self.rel_paths,
+            vault_wide: self.vault_wide,
+            coalesced_count: self.count,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct VaultWatchState {
+    dir_fp: Option<DirMtimeFingerprint>,
+    last_full_reconcile_ms: Option<i64>,
+    stats: VaultWatchStats,
+}
+
+#[derive(Debug, Default)]
+struct WatchCoordinatorInner {
+    vaults: HashMap<String, VaultWatchState>,
+    pending: HashMap<String, PendingVaultEvents>,
+}
+
+/// Hybrid zero-extra-dependency vault watcher combining:
+/// 1. An explicit async notification channel (`notify_change`) with 200ms debounced delta refresh,
+/// 2. A lightweight directory-only metadata fingerprint (`probe_dir_mtimes`) that skips full
+///    file stat/hashing whenever directory mtimes and entry counts/names are unchanged, and
+/// 3. A deterministic 30s full fallback reconciliation interval catching in-place edits on
+///    filesystems that do not bump parent directory mtime.
+pub struct VaultWatchCoordinator {
+    debounce_ms: i64,
+    fallback_interval_ms: i64,
+    inner: Mutex<WatchCoordinatorInner>,
+    event_tx: tokio::sync::mpsc::UnboundedSender<VaultChangeNotification>,
+    event_rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<VaultChangeNotification>>,
+}
+
+impl Default for VaultWatchCoordinator {
+    fn default() -> Self {
+        Self::new(DEFAULT_WATCH_DEBOUNCE_MS, DEFAULT_WATCH_FALLBACK_INTERVAL_MS)
+    }
+}
+
+impl VaultWatchCoordinator {
+    pub fn new(debounce_ms: i64, fallback_interval_ms: i64) -> Self {
+        let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
+        Self {
+            debounce_ms: debounce_ms.max(0),
+            fallback_interval_ms: fallback_interval_ms.max(1),
+            inner: Mutex::new(WatchCoordinatorInner::default()),
+            event_tx,
+            event_rx: tokio::sync::Mutex::new(event_rx),
+        }
+    }
+
+    pub fn debounce_ms(&self) -> i64 {
+        self.debounce_ms
+    }
+
+    pub fn fallback_interval_ms(&self) -> i64 {
+        self.fallback_interval_ms
+    }
+
+    /// Seed initial directory fingerprint and reconciliation timestamp after an initial vault scan.
+    pub fn seed_vault(&self, vault: &VaultConfig, now_ms: i64) {
+        let fp = probe_dir_mtimes(vault);
+        self.record_vault_synced_with_fp(&vault.id, fp, now_ms);
+    }
+
+    /// Record that a vault was just refreshed internally so the watcher does not trigger a redundant scan.
+    pub fn record_vault_synced(&self, vault: &VaultConfig, now_ms: i64) {
+        self.seed_vault(vault, now_ms);
+    }
+
+    /// Commit a pre-scan directory fingerprint and reconciliation timestamp after a scan succeeds.
+    pub fn record_vault_synced_with_fp(
+        &self,
+        vault_id: &str,
+        fp: DirMtimeFingerprint,
+        now_ms: i64,
+    ) {
+        let mut inner = self.inner.lock().unwrap();
+        let st = inner.vaults.entry(vault_id.to_string()).or_default();
+        st.dir_fp = Some(fp);
+        st.last_full_reconcile_ms = Some(now_ms);
+    }
+
+    /// Re-buffer a coalesced change batch after a transient scan failure without re-signaling the
+    /// async event channel (preventing hot retry spin-loops; the next periodic tick will retry).
+    pub fn requeue_coalesced_change(&self, batch: CoalescedVaultChange, now_ms: i64) {
+        let mut inner = self.inner.lock().unwrap();
+        let entry = inner
+            .pending
+            .entry(batch.vault_id)
+            .or_insert_with(|| PendingVaultEvents {
+                rel_paths: BTreeSet::new(),
+                vault_wide: false,
+                first_event_ms: now_ms,
+                last_event_ms: now_ms,
+                count: 0,
+            });
+        entry.first_event_ms = entry.first_event_ms.min(now_ms);
+        entry.last_event_ms = entry.last_event_ms.max(now_ms);
+        entry.count = entry.count.saturating_add(batch.coalesced_count);
+        entry.vault_wide |= batch.vault_wide;
+        entry.rel_paths.extend(batch.rel_paths);
+    }
+
+    /// Drop tracking and buffered notifications for a removed vault.
+    pub fn remove_vault(&self, vault_id: &str) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.vaults.remove(vault_id);
+        inner.pending.remove(vault_id);
+    }
+
+    /// Return the last full reconciliation timestamp recorded for `vault_id`, if any.
+    pub fn last_full_reconcile_ms(&self, vault_id: &str) -> Option<i64> {
+        self.inner
+            .lock()
+            .unwrap()
+            .vaults
+            .get(vault_id)
+            .and_then(|s| s.last_full_reconcile_ms)
+    }
+
+    /// Return a snapshot of watch telemetry counters for `vault_id`.
+    pub fn stats(&self, vault_id: &str) -> VaultWatchStats {
+        self.inner
+            .lock()
+            .unwrap()
+            .vaults
+            .get(vault_id)
+            .map(|s| s.stats.clone())
+            .unwrap_or_default()
+    }
+
+    /// Signal a known or hook-detected change in `vault_id` (optionally scoped to `rel_path`),
+    /// waking the async watcher immediately for a coalesced debounced delta refresh.
+    pub fn notify_change(&self, vault_id: impl Into<String>, rel_path: Option<String>) {
+        self.notify_change_at(vault_id, rel_path, current_epoch_ms());
+    }
+
+    /// Deterministic timestamped variant of [`Self::notify_change`] for controlled scheduling and tests.
+    pub fn notify_change_at(
+        &self,
+        vault_id: impl Into<String>,
+        rel_path: Option<String>,
+        now_ms: i64,
+    ) {
+        let vault_id = vault_id.into();
+        let normalized_path = rel_path.and_then(|p| {
+            let clean = p.trim().replace('\\', "/");
+            let clean = clean.trim_matches('/').to_string();
+            if clean.is_empty() {
+                None
+            } else {
+                Some(clean)
+            }
+        });
+        {
+            let mut inner = self.inner.lock().unwrap();
+            let entry = inner
+                .pending
+                .entry(vault_id.clone())
+                .or_insert_with(|| PendingVaultEvents {
+                    rel_paths: BTreeSet::new(),
+                    vault_wide: false,
+                    first_event_ms: now_ms,
+                    last_event_ms: now_ms,
+                    count: 0,
+                });
+            entry.last_event_ms = entry.last_event_ms.max(now_ms);
+            entry.count += 1;
+            match &normalized_path {
+                Some(p) => {
+                    entry.rel_paths.insert(p.clone());
+                }
+                None => {
+                    entry.vault_wide = true;
+                }
+            }
+        }
+        let _ = self.event_tx.send(VaultChangeNotification {
+            vault_id,
+            rel_path: normalized_path,
+            at_ms: now_ms,
+        });
+    }
+
+    /// Drain all buffered notifications whose debounce window has settled by `now_ms`.
+    pub fn take_ready_changes(&self, now_ms: i64) -> Vec<CoalescedVaultChange> {
+        let mut inner = self.inner.lock().unwrap();
+        let ready_ids: Vec<String> = inner
+            .pending
+            .iter()
+            .filter(|(_, p)| p.is_ready(now_ms, self.debounce_ms))
+            .map(|(vid, _)| vid.clone())
+            .collect();
+        let mut out = Vec::with_capacity(ready_ids.len());
+        for vid in ready_ids {
+            if let Some(p) = inner.pending.remove(&vid) {
+                out.push(p.into_coalesced(vid));
+            }
+        }
+        out.sort_by(|a, b| a.vault_id.cmp(&b.vault_id));
+        out
+    }
+
+    /// Drain all currently buffered notifications regardless of timestamp (used after `coalesce_burst`).
+    pub fn take_all_pending_changes(&self) -> Vec<CoalescedVaultChange> {
+        let mut inner = self.inner.lock().unwrap();
+        let drained: Vec<(String, PendingVaultEvents)> = inner.pending.drain().collect();
+        let mut out: Vec<CoalescedVaultChange> = drained
+            .into_iter()
+            .map(|(vid, p)| p.into_coalesced(vid))
+            .collect();
+        out.sort_by(|a, b| a.vault_id.cmp(&b.vault_id));
+        out
+    }
+
+    /// Cancel-safe async wait for the next explicit change notification.
+    pub async fn recv_notification(&self) -> Option<VaultChangeNotification> {
+        let mut rx = self.event_rx.lock().await;
+        rx.recv().await
+    }
+
+    /// Coalesce a burst of arriving notifications on the async channel until `debounce_ms`
+    /// of quiet elapses (bounded by `4 * debounce_ms` max wait so continuous bursts still flush).
+    pub async fn coalesce_burst(&self) {
+        let debounce = Duration::from_millis(self.debounce_ms.max(0) as u64);
+        if debounce.is_zero() {
+            let mut rx = self.event_rx.lock().await;
+            while rx.try_recv().is_ok() {}
+            return;
+        }
+        let max_deadline = tokio::time::Instant::now() + debounce.saturating_mul(4);
+        let mut quiet_deadline = (tokio::time::Instant::now() + debounce).min(max_deadline);
+        let mut rx = self.event_rx.lock().await;
+        loop {
+            tokio::select! {
+                biased;
+                msg = rx.recv() => {
+                    match msg {
+                        Some(_) => {
+                            let now = tokio::time::Instant::now();
+                            if now >= max_deadline {
+                                while rx.try_recv().is_ok() {}
+                                break;
+                            }
+                            quiet_deadline = (now + debounce).min(max_deadline);
+                        }
+                        None => break,
+                    }
+                }
+                _ = tokio::time::sleep_until(quiet_deadline) => {
+                    while rx.try_recv().is_ok() {}
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Decide whether `vault` can be skipped (`Unchanged`), requires a debounced `DeltaRefresh`,
+    /// had a `DirFingerprintChanged`, or reached `FallbackFullReconcile` at `now_ms`.
+    pub fn evaluate_vault(&self, vault: &VaultConfig, now_ms: i64) -> VaultWatchDecision {
+        enum Phase {
+            ReadyDelta(PendingVaultEvents),
+            DeferDebouncing,
+            Fallback,
+            ProbeDir,
+        }
+
+        let phase = {
+            let mut inner = self.inner.lock().unwrap();
+            let fallback_due = inner
+                .vaults
+                .get(&vault.id)
+                .and_then(|s| s.last_full_reconcile_ms)
+                .map_or(true, |last| {
+                    now_ms < last || now_ms >= last.saturating_add(self.fallback_interval_ms)
+                });
+            if let Some(p) = inner.pending.get(&vault.id) {
+                if p.is_ready(now_ms, self.debounce_ms) {
+                    let taken = inner.pending.remove(&vault.id).unwrap();
+                    Phase::ReadyDelta(taken)
+                } else if fallback_due {
+                    Phase::Fallback
+                } else {
+                    let st = inner.vaults.entry(vault.id.clone()).or_default();
+                    st.stats.unchanged_skips += 1;
+                    Phase::DeferDebouncing
+                }
+            } else if fallback_due {
+                Phase::Fallback
+            } else {
+                Phase::ProbeDir
+            }
+        };
+
+        match phase {
+            Phase::DeferDebouncing => VaultWatchDecision::Unchanged,
+            Phase::ReadyDelta(p) => {
+                let probed = probe_dir_mtimes(vault);
+                let mut inner = self.inner.lock().unwrap();
+                let st = inner.vaults.entry(vault.id.clone()).or_default();
+                st.dir_fp = Some(probed);
+                if p.vault_wide || st.last_full_reconcile_ms.is_none() {
+                    st.last_full_reconcile_ms = Some(now_ms);
+                }
+                st.stats.delta_refreshes += 1;
+                VaultWatchDecision::DeltaRefresh {
+                    rel_paths: p.rel_paths.into_iter().collect(),
+                    vault_wide: p.vault_wide,
+                    coalesced_count: p.count,
+                }
+            }
+            Phase::Fallback => {
+                let probed = probe_dir_mtimes(vault);
+                let mut inner = self.inner.lock().unwrap();
+                let st = inner.vaults.entry(vault.id.clone()).or_default();
+                st.dir_fp = Some(probed);
+                st.last_full_reconcile_ms = Some(now_ms);
+                st.stats.full_reconciles += 1;
+                VaultWatchDecision::FallbackFullReconcile
+            }
+            Phase::ProbeDir => {
+                let probed = probe_dir_mtimes(vault);
+                let mut inner = self.inner.lock().unwrap();
+                let st = inner.vaults.entry(vault.id.clone()).or_default();
+                st.stats.dir_probes += 1;
+                if st.dir_fp.as_ref() == Some(&probed) {
+                    st.stats.unchanged_skips += 1;
+                    VaultWatchDecision::Unchanged
+                } else {
+                    st.dir_fp = Some(probed);
+                    st.stats.dir_change_scans += 1;
+                    VaultWatchDecision::DirFingerprintChanged
+                }
+            }
+        }
+    }
+
+    fn execute_delta_refresh(
+        vault: &VaultConfig,
+        prev: Option<&VaultIndex>,
+        rel_paths: &[String],
+        vault_wide: bool,
+        coalesced_count: usize,
+    ) -> Result<(VaultPollOutcome, Option<VaultIndex>)> {
+        // Always force-reparse explicitly notified paths, even when combined with a vault-wide notice.
+        let force_refs: Vec<&str> = rel_paths.iter().map(String::as_str).collect();
+        let fresh = VaultIndex::scan_incremental(vault, prev, &force_refs)?;
+        fn note_etag<'a>(idx: &'a VaultIndex, rp: &str) -> Option<&'a str> {
+            let key = idx.canonical_note_key(rp).unwrap_or(rp);
+            idx.notes.get(key).map(|n| n.meta.etag.as_str())
+        }
+        let changed = match prev {
+            None => true,
+            Some(p) => {
+                p.canon_root != fresh.canon_root
+                    || p.fingerprint != fresh.fingerprint
+                    || rel_paths
+                        .iter()
+                        .any(|rp| note_etag(p, rp) != note_etag(&fresh, rp))
+            }
+        };
+        let decision = VaultWatchDecision::DeltaRefresh {
+            rel_paths: rel_paths.to_vec(),
+            vault_wide,
+            coalesced_count,
+        };
+        if changed {
+            Ok((
+                VaultPollOutcome::Changed {
+                    decision,
+                    did_full_scan: true,
+                },
+                Some(fresh),
+            ))
+        } else {
+            Ok((
+                VaultPollOutcome::Unchanged {
+                    decision,
+                    did_full_scan: true,
+                },
+                None,
+            ))
+        }
+    }
+
+    /// Execute a coalesced change batch (typically drained after [`Self::coalesce_burst`])
+    /// and commit the pre-scan directory fingerprint & telemetry counters only after scan succeeds.
+    pub fn apply_coalesced_change(
+        &self,
+        vault: &VaultConfig,
+        prev: Option<&VaultIndex>,
+        batch: &CoalescedVaultChange,
+        now_ms: i64,
+    ) -> Result<(VaultPollOutcome, Option<VaultIndex>)> {
+        let pre_fp = probe_dir_mtimes(vault);
+        let rel_paths: Vec<String> = batch.rel_paths.iter().cloned().collect();
+        let res = Self::execute_delta_refresh(
+            vault,
+            prev,
+            &rel_paths,
+            batch.vault_wide,
+            batch.coalesced_count,
+        )?;
+        let mut inner = self.inner.lock().unwrap();
+        let st = inner.vaults.entry(vault.id.clone()).or_default();
+        st.dir_fp = Some(pre_fp);
+        if batch.vault_wide || st.last_full_reconcile_ms.is_none() {
+            st.last_full_reconcile_ms = Some(now_ms);
+        }
+        st.stats.delta_refreshes += 1;
+        Ok(res)
+    }
+
+    /// Run one coordinated poll cycle for `vault` at `now_ms`.
+    ///
+    /// - Captures `pre_fp = probe_dir_mtimes(vault)` before scanning and commits `dir_fp`,
+    ///   `last_full_reconcile_ms`, and popped pending notifications only after scan returns `Ok`.
+    /// - Returns `(VaultPollOutcome::Unchanged { did_full_scan: false, .. }, None)` without
+    ///   stat'ing any individual file when directory fingerprints are unchanged and fallback
+    ///   reconciliation is not due.
+    /// - Performs a delta/incremental scan when a debounced notification, directory fingerprint
+    ///   change, or fallback reconciliation interval triggers.
+    pub fn poll_vault(
+        &self,
+        vault: &VaultConfig,
+        prev: Option<&VaultIndex>,
+        now_ms: i64,
+    ) -> Result<(VaultPollOutcome, Option<VaultIndex>)> {
+        enum PollPlan {
+            DeferDebouncing,
+            ReadyDelta {
+                rel_paths: Vec<String>,
+                vault_wide: bool,
+                coalesced_count: usize,
+            },
+            Fallback,
+            ProbeDir,
+        }
+
+        let plan = {
+            let mut inner = self.inner.lock().unwrap();
+            let fallback_due = inner
+                .vaults
+                .get(&vault.id)
+                .and_then(|s| s.last_full_reconcile_ms)
+                .map_or(true, |last| {
+                    now_ms < last || now_ms >= last.saturating_add(self.fallback_interval_ms)
+                });
+            if let Some(p) = inner.pending.get(&vault.id) {
+                if p.is_ready(now_ms, self.debounce_ms) {
+                    PollPlan::ReadyDelta {
+                        rel_paths: p.rel_paths.iter().cloned().collect(),
+                        vault_wide: p.vault_wide,
+                        coalesced_count: p.count,
+                    }
+                } else if fallback_due {
+                    PollPlan::Fallback
+                } else {
+                    let st = inner.vaults.entry(vault.id.clone()).or_default();
+                    st.stats.unchanged_skips += 1;
+                    PollPlan::DeferDebouncing
+                }
+            } else if fallback_due {
+                PollPlan::Fallback
+            } else {
+                PollPlan::ProbeDir
+            }
+        };
+
+        match plan {
+            PollPlan::DeferDebouncing => Ok((
+                VaultPollOutcome::Unchanged {
+                    decision: VaultWatchDecision::Unchanged,
+                    did_full_scan: false,
+                },
+                None,
+            )),
+            PollPlan::ReadyDelta {
+                rel_paths,
+                vault_wide,
+                coalesced_count,
+            } => {
+                let pre_fp = probe_dir_mtimes(vault);
+                let res = Self::execute_delta_refresh(
+                    vault,
+                    prev,
+                    &rel_paths,
+                    vault_wide,
+                    coalesced_count,
+                )?;
+                let mut inner = self.inner.lock().unwrap();
+                if inner
+                    .pending
+                    .get(&vault.id)
+                    .is_some_and(|p| p.count == coalesced_count)
+                {
+                    inner.pending.remove(&vault.id);
+                }
+                let st = inner.vaults.entry(vault.id.clone()).or_default();
+                st.dir_fp = Some(pre_fp);
+                if vault_wide || st.last_full_reconcile_ms.is_none() {
+                    st.last_full_reconcile_ms = Some(now_ms);
+                }
+                st.stats.delta_refreshes += 1;
+                Ok(res)
+            }
+            PollPlan::ProbeDir => {
+                let pre_fp = probe_dir_mtimes(vault);
+                let dir_unchanged = {
+                    let mut inner = self.inner.lock().unwrap();
+                    let st = inner.vaults.entry(vault.id.clone()).or_default();
+                    st.stats.dir_probes += 1;
+                    if st.dir_fp.as_ref() == Some(&pre_fp) {
+                        st.stats.unchanged_skips += 1;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if dir_unchanged {
+                    return Ok((
+                        VaultPollOutcome::Unchanged {
+                            decision: VaultWatchDecision::Unchanged,
+                            did_full_scan: false,
+                        },
+                        None,
+                    ));
+                }
+                let disk_fp = VaultIndex::disk_fingerprint(vault);
+                let canon_root = std::fs::canonicalize(Path::new(&vault.root_path)).ok();
+                let same = prev.is_some_and(|idx| {
+                    idx.canon_root.as_deref() == canon_root.as_deref() && idx.fingerprint == disk_fp
+                });
+                if same {
+                    let mut inner = self.inner.lock().unwrap();
+                    let st = inner.vaults.entry(vault.id.clone()).or_default();
+                    st.dir_fp = Some(pre_fp);
+                    st.stats.dir_change_scans += 1;
+                    Ok((
+                        VaultPollOutcome::Unchanged {
+                            decision: VaultWatchDecision::DirFingerprintChanged,
+                            did_full_scan: false,
+                        },
+                        None,
+                    ))
+                } else {
+                    let fresh = VaultIndex::scan_incremental(vault, prev, &[])?;
+                    let mut inner = self.inner.lock().unwrap();
+                    let st = inner.vaults.entry(vault.id.clone()).or_default();
+                    st.dir_fp = Some(pre_fp);
+                    st.stats.dir_change_scans += 1;
+                    Ok((
+                        VaultPollOutcome::Changed {
+                            decision: VaultWatchDecision::DirFingerprintChanged,
+                            did_full_scan: true,
+                        },
+                        Some(fresh),
+                    ))
+                }
+            }
+            PollPlan::Fallback => {
+                let pre_fp = probe_dir_mtimes(vault);
+                let disk_fp = VaultIndex::disk_fingerprint(vault);
+                let canon_root = std::fs::canonicalize(Path::new(&vault.root_path)).ok();
+                let same = prev.is_some_and(|idx| {
+                    idx.canon_root.as_deref() == canon_root.as_deref() && idx.fingerprint == disk_fp
+                });
+                if same {
+                    let mut inner = self.inner.lock().unwrap();
+                    let st = inner.vaults.entry(vault.id.clone()).or_default();
+                    st.dir_fp = Some(pre_fp);
+                    st.last_full_reconcile_ms = Some(now_ms);
+                    st.stats.full_reconciles += 1;
+                    Ok((
+                        VaultPollOutcome::Unchanged {
+                            decision: VaultWatchDecision::FallbackFullReconcile,
+                            did_full_scan: true,
+                        },
+                        None,
+                    ))
+                } else {
+                    let fresh = VaultIndex::scan_incremental(vault, prev, &[])?;
+                    let mut inner = self.inner.lock().unwrap();
+                    let st = inner.vaults.entry(vault.id.clone()).or_default();
+                    st.dir_fp = Some(pre_fp);
+                    st.last_full_reconcile_ms = Some(now_ms);
+                    st.stats.full_reconciles += 1;
+                    Ok((
+                        VaultPollOutcome::Changed {
+                            decision: VaultWatchDecision::FallbackFullReconcile,
+                            did_full_scan: true,
+                        },
+                        Some(fresh),
+                    ))
+                }
+            }
+        }
+    }
 }
 
 /// Detect image MIME type from magic header bytes (strict header validation).

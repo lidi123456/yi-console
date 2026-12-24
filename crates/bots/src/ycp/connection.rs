@@ -329,7 +329,11 @@ async fn run_session_with_limit(
                 }
                 continue;
             }
-            let conn_row = match engine.store.find_connector_by_token(&parsed.token) {
+            let conn_row = match engine
+                .async_store
+                .find_connector_by_token(parsed.token.clone())
+                .await
+            {
                 Ok(Some(row)) => row,
                 _ => {
                     let _ = out_tx.try_send(rpc_err(req_id, -32008, "Invalid connector token"));
@@ -358,7 +362,11 @@ async fn run_session_with_limit(
             let now = crate::engine::now_ms();
             let session_id = format!("ycp_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
             let bindings = engine.ycp_bindings_view(&conn_row.id);
-            let pending_outbox = engine.store.outbox_pending_count(&conn_row.id).unwrap_or(0);
+            let pending_outbox = engine
+                .async_store
+                .outbox_pending_count(conn_row.id.clone())
+                .await
+                .unwrap_or(0);
             let allow_stdio = (transport == "stdio" && conn_row.mode == "managed")
                 || conn_row.config.get("allowStdioMcp").and_then(Value::as_bool).unwrap_or(false);
             let mut valid_mcp = Vec::new();
@@ -391,8 +399,9 @@ async fn run_session_with_limit(
             });
             // Verify connector is still enabled and token unchanged before queuing initialize response.
             let still_valid_before = engine
-                .store
-                .external_connector(&conn_row.id)
+                .async_store
+                .external_connector(conn_row.id.clone())
+                .await
                 .map(|fresh| {
                     fresh.enabled
                         && fresh.token_hash == conn_row.token_hash
@@ -434,8 +443,9 @@ async fn run_session_with_limit(
             // Re-verify against SQLite after registration to close the TOCTOU window where the
             // connector was deleted, disabled, or had its token rotated concurrently with initialize.
             let still_valid = engine
-                .store
-                .external_connector(&conn_row.id)
+                .async_store
+                .external_connector(conn_row.id.clone())
+                .await
                 .map(|fresh| {
                     fresh.enabled
                         && fresh.token_hash == conn_row.token_hash
@@ -475,8 +485,9 @@ async fn run_session_with_limit(
                     match serde_json::from_value::<Vec<McpServerRef>>(params["mcpServers"].clone()) {
                         Ok(servers) => {
                             let allow_stdio = engine
-                                .store
-                                .external_connector(&conn.connector_id)
+                                .async_store
+                                .external_connector(conn.connector_id.clone())
+                                .await
                                 .map(|r| {
                                     (conn.transport == "stdio" && r.mode == "managed")
                                         || r.config.get("allowStdioMcp").and_then(Value::as_bool).unwrap_or(false)

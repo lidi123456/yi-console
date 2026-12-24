@@ -14,6 +14,13 @@ pub mod store;
 pub mod types;
 pub mod vault;
 
+pub use vault::{
+    probe_dir_mtimes, CoalescedVaultChange, DirMtimeFingerprint, DirMtimeStamp,
+    VaultChangeNotification, VaultPollOutcome, VaultWatchCoordinator, VaultWatchDecision,
+    VaultWatchStats, DEFAULT_WATCH_DEBOUNCE_MS, DEFAULT_WATCH_FALLBACK_INTERVAL_MS,
+    DEFAULT_WATCH_PROBE_INTERVAL_MS,
+};
+
 #[cfg(test)]
 mod tests;
 

@@ -2,8 +2,11 @@ use super::helpers::{attr, event_card, in_active_hours, now_ms, truncate};
 use super::{Engine, Inbox, TurnTrust, OUTBOX_ATTEMPTS, RUN_HOURS};
 use crate::config::BotConfig;
 use crate::rules::{evaluate_rules, RuleAction, RuleInput};
-use crate::store::{EventDisposition, TaskState};
+use crate::store::{EventDisposition, RetentionPolicy, TaskState};
 use serde_json::json;
+use std::sync::atomic::Ordering;
+
+const TELEMETRY_PRUNE_INTERVAL_MS: i64 = 3_600_000;
 
 impl Engine {
     pub(super) async fn tick(&self) {
@@ -92,7 +95,7 @@ impl Engine {
         }
 
         // 4. Routines, active hours release, queued tasks, inbox delivery, overnight Memory Tidy-Up, Look Around
-        let _ = self.store.prune_expired_suggestions(now);
+        let _ = self.async_store.prune_expired_suggestions(now).await;
         for b in self.store.bots().unwrap_or_default() {
             if b.config.enabled {
                 self.schedule_routines(&b.config);
@@ -110,9 +113,27 @@ impl Engine {
             self.flush_connector_outbox(&cid).await;
         }
 
-        // 6. Prune expired interactive auth sessions and tidy ended tasks
+        // 6. Prune expired interactive auth sessions, tidy ended tasks, and sweep expired telemetry off-thread
         self.auth_sessions.prune_expired();
         self.tidy_tasks().await;
+        let last_prune = self.last_telemetry_prune_ms.load(Ordering::Relaxed);
+        if last_prune == 0
+            || now < last_prune
+            || now.saturating_sub(last_prune) >= TELEMETRY_PRUNE_INTERVAL_MS
+        {
+            match self
+                .async_store
+                .prune_telemetry(now, &RetentionPolicy::default())
+                .await
+            {
+                Ok(_) => {
+                    self.last_telemetry_prune_ms.store(now, Ordering::Relaxed);
+                }
+                Err(e) => {
+                    eprintln!("[bots tick] telemetry retention prune failed: {e}");
+                }
+            }
+        }
     }
 
     pub(super) async fn tidy_tasks(&self) {

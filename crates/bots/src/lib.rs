@@ -1,6 +1,7 @@
 //! Yi Console Bots: daemon-hosted autonomous AI teammate engine, L1 ingress rules,
 //! unified human-in-the-loop interactions, built-in connectors, and YCP v1.0 gateway.
 
+pub mod async_store;
 pub mod backend;
 pub mod builtin;
 pub mod config;
@@ -14,9 +15,10 @@ pub mod store;
 pub mod tools;
 pub mod ycp;
 
+pub use async_store::{AsyncBotStore, DEFAULT_ASYNC_STORE_CONCURRENCY};
 pub use backend::{BoxFuture, DaemonBackend, HostInfo};
 pub use engine::Engine;
-pub use store::Store;
+pub use store::{PruneReport, RetentionPolicy, Store};
 
 use anyhow::Result;
 use std::sync::Arc;
