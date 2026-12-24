@@ -20,6 +20,26 @@ pub fn base_dir() -> PathBuf {
     home().join(".yi-console")
 }
 
+/// Initialize a single process-wide isolated `YI_CONSOLE_HOME` for unit/chaos tests so parallel
+/// test threads never race or overwrite `YI_CONSOLE_HOME` mid-flight.
+#[cfg(test)]
+pub fn ensure_test_home() -> PathBuf {
+    static TEST_HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    TEST_HOME
+        .get_or_init(|| {
+            if let Some(existing) = std::env::var_os("YI_CONSOLE_HOME").filter(|v| !v.is_empty()) {
+                let p = PathBuf::from(existing);
+                let _ = std::fs::create_dir_all(&p);
+                return p;
+            }
+            let p = std::env::temp_dir().join(format!("yi-agentd-test-{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&p);
+            std::env::set_var("YI_CONSOLE_HOME", &p);
+            p
+        })
+        .clone()
+}
+
 pub fn ensure_base() -> std::io::Result<PathBuf> {
     let d = base_dir();
     std::fs::create_dir_all(&d)?;

@@ -854,9 +854,7 @@ fn gateway_permissions_are_recognized_only_in_exact_forms() {
 
 #[test]
 fn gateway_permission_auto_allow_and_spoof_protection_in_acp_adapter() {
-    if std::env::var_os("YI_CONSOLE_HOME").is_none() {
-        std::env::set_var("YI_CONSOLE_HOME", std::env::temp_dir().join(format!("yi-acp-gw-test-{}", std::process::id())));
-    }
+    let _ = crate::paths::ensure_test_home();
     let (hub, em, _rx) = crate::hub::test_emitter();
     hub.review_mcp.ensure_session("s").unwrap();
     hub.memories.ensure_session("s", std::path::Path::new("."), false).unwrap();
@@ -937,7 +935,7 @@ fn browser_permission_is_answered_only_while_the_browser_is_on() {
     std::fs::write(&exe, b"").unwrap();
     let mut settings = yi_proto::DaemonSettings::default();
     settings.browser.executable_path = Some(exe.to_string_lossy().into_owned());
-    std::env::set_var("YI_CONSOLE_HOME", std::env::temp_dir().join(format!("yi-acp-test-{}", std::process::id())));
+    let _ = crate::paths::ensure_test_home();
     hub.browsers.configure("s", &settings).unwrap();
     let mut st = State { perm: "default".into(), ..Default::default() };
     let out = handle(&mut st, &model_config_tests::agy_test_spec(), &req, &em).unwrap();

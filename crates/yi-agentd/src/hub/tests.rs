@@ -4483,8 +4483,8 @@ fn concurrent_emit_and_side_context_digest_no_deadlock() {
 mod attach_tests {
     #[test]
     fn attach_names() {
-        let home = std::env::temp_dir().join(format!("ah-attach-{}", std::process::id()));
-        std::env::set_var("YI_CONSOLE_HOME", &home);
+        let home = crate::paths::ensure_test_home();
+        let _ = std::fs::remove_dir_all(home.join("uploads").join("s1"));
         let a = crate::hub::attach_file("s1", "../my notes.txt", "aGk=").unwrap();
         let b = crate::hub::attach_file("s1", "my notes.txt", "aGk=").unwrap();
         let (a, b) = (a["path"].as_str().unwrap().to_string(), b["path"].as_str().unwrap().to_string());
@@ -8671,12 +8671,7 @@ async fn generic_acp_history_import_rejected_and_console_session_actions_consist
 #[tokio::test]
 async fn delete_browser_session_preserves_profile_when_referenced_by_ai_or_panel_view() {
     let tmp = tempfile::tempdir().unwrap();
-    if std::env::var_os("YI_CONSOLE_HOME").is_none() {
-        std::env::set_var(
-            "YI_CONSOLE_HOME",
-            std::env::temp_dir().join(format!("yi-browser-test-{}", std::process::id())),
-        );
-    }
+    let _ = crate::paths::ensure_test_home();
     let mut settings = DaemonSettings::default();
     let fake_exe = tmp.path().join(if cfg!(windows) { "chrome.exe" } else { "chrome" });
     std::fs::write(&fake_exe, b"").unwrap();
@@ -8769,12 +8764,7 @@ async fn delete_browser_session_preserves_profile_when_referenced_by_ai_or_panel
 #[tokio::test]
 async fn browser_session_copilot_syncs_profile_id_without_double_counting_consumers() {
     let dir = tempfile::tempdir().unwrap();
-    if std::env::var_os("YI_CONSOLE_HOME").is_none() {
-        std::env::set_var(
-            "YI_CONSOLE_HOME",
-            std::env::temp_dir().join(format!("yi-browser-test-{}", std::process::id())),
-        );
-    }
+    let _ = crate::paths::ensure_test_home();
     let fake_chrome = dir.path().join(if cfg!(windows) { "chrome.exe" } else { "chrome" });
     std::fs::write(&fake_chrome, b"").unwrap();
     let fake_claude = dir.path().join("claude");

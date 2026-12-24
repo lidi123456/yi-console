@@ -34,15 +34,7 @@ impl SplitMix64 {
 }
 
 fn ensure_isolated_home() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        if std::env::var_os("YI_CONSOLE_HOME").is_none() {
-            std::env::set_var(
-                "YI_CONSOLE_HOME",
-                std::env::temp_dir().join(format!("yi-browser-test-{}", std::process::id())),
-            );
-        }
-    });
+    let _ = crate::paths::ensure_test_home();
 }
 
 fn stub_browser_settings(dir: &Path) -> DaemonSettings {

@@ -19,7 +19,7 @@ mod chaos_tests;
 pub use emit::Emitter;
 pub use worktree::{EnterWorktreeOutcome, RenameSessionMetaOpts, RenameWorktreeOpts};
 pub(crate) use deliver::{leading_slash_token, strip_handoff_prefix};
-pub(crate) use terminal::{match_runs_by_pid_lock, match_runs_by_start_window, RunRef};
+pub(crate) use terminal::RunRef;
 
 use crate::adapters::{self, AdapterCmd, Prompt, PromptImage, StartSpec};
 use crate::store::Store;

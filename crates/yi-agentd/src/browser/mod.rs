@@ -3559,7 +3559,7 @@ mod tests {
 
     /// Tickets and profiles go under the data directory: keep tests out of the real one
     fn isolate() {
-        std::env::set_var("YI_CONSOLE_HOME", std::env::temp_dir().join(format!("yi-browser-test-{}", std::process::id())));
+        let _ = crate::paths::ensure_test_home();
     }
 
     fn settings_with_browser(dir: &std::path::Path) -> DaemonSettings {
