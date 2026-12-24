@@ -2747,6 +2747,7 @@ mod model_config_tests {
         watch.detached = true;
         watch.pending_flush = Some(AgyPendingPromptFlush {
             pre_turn_steps: 4,
+            reply_from: 4,
             reply: "Cancelled.".into(),
             finished_at: tokio::time::Instant::now(),
             needs_usage: false,
@@ -3122,6 +3123,685 @@ mod model_config_tests {
         );
         ord_steps.push(json!({"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","content":"Tests passed."}));
         assert!(!has_pending_agy_async_steps(&ord_steps, 0));
+    }
+
+    #[test]
+    fn antigravity_notification_timeout_does_not_settle_bg_task_and_failed_workflow_marks_error() {
+        // 1. Parser classification for NotificationTimeoutSeconds progress vs failed task notices
+        let still_running = agy_task_notice("<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p/task-123 priority=MESSAGE_PRIORITY_HIGH content=Background command is still running after 300s: python bench.py\n</SYSTEM_MESSAGE>");
+        assert!(matches!(
+            still_running,
+            Some(AgyTaskNotice::Message { sender, output }) if sender == "p/task-123" && output.starts_with("Background command is still running after 300s:")
+        ));
+        let wf_fail = agy_task_notice("<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p/task-6 priority=MESSAGE_PRIORITY_HIGH content=Task id \"p/task-6\" failed with result:\nEncountered error in tool execution: workflow execution failed\nLog: file:///tmp/t6.log\n</SYSTEM_MESSAGE>");
+        assert!(matches!(
+            wf_fail,
+            Some(AgyTaskNotice::Finished { id, output, is_error: true }) if id == "p/task-6" && output.contains("workflow execution failed") && !output.contains("Log:")
+        ));
+        let err_fail = agy_task_notice("<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p/task-7 priority=MESSAGE_PRIORITY_HIGH content=Task id \"p/task-7\" failed with error:\nBoom\n</SYSTEM_MESSAGE>");
+        assert!(matches!(
+            err_fail,
+            Some(AgyTaskNotice::Finished { id, output, is_error: true }) if id == "p/task-7" && output == "Boom"
+        ));
+        let bare_fail = agy_task_notice("<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p/task-8 priority=MESSAGE_PRIORITY_HIGH content=Task id \"p/task-8\" failed\n</SYSTEM_MESSAGE>");
+        assert!(matches!(
+            bare_fail,
+            Some(AgyTaskNotice::Finished { id, output, is_error: true }) if id == "p/task-8" && output == "Tool execution failed"
+        ));
+
+        // 2. Live PromptBg: NotificationTimeoutSeconds reminder must keep local_bash running,
+        //    while settled PLANNER_RESPONSE replies flush in order before bgTask notices and clear live cursor.
+        let root = tempfile::tempdir().unwrap();
+        let parent_id = "p-notif-timeout";
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        crate::hub::test_set_tool(&hub, "s", ToolKind::Antigravity);
+        let spec = agy_test_spec();
+
+        let mut st = State { session_id: Some(parent_id.into()), agy: AgyState { enabled: true, ..Default::default() }, ..Default::default() };
+        let req = prompt_with_brain_dir(&mut st, &em, &Prompt { text: "run benchmark".into(), images: vec![] }, Some(root.path()));
+
+        // Launch three background commands: early check (finishes BEFORE interim reply), long benchmark
+        // (NotificationTimeoutSeconds=300), and short SDK check (finishes AFTER interim reply)
+        update(&mut st, &em, &json!({
+            "sessionUpdate": "tool_call", "toolCallId": "tc-pre", "name": "run_command", "kind": "execute",
+            "title": "echo pre",
+            "rawInput": {"CommandLine": "echo pre", "toolSummary": "Pre check"}
+        }));
+        update(&mut st, &em, &json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": "tc-pre", "status": "completed",
+            "rawOutput": {"output": "Created At: t0\nTool is running as a background task with task id: p-notif-timeout/task-100\nTask Description: echo pre"}
+        }));
+        update(&mut st, &em, &json!({
+            "sessionUpdate": "tool_call", "toolCallId": "tc-bench", "name": "run_command", "kind": "execute",
+            "title": "python bench.py",
+            "rawInput": {"CommandLine": "python bench.py", "NotificationTimeoutSeconds": 300, "toolSummary": "Run benchmark"}
+        }));
+        update(&mut st, &em, &json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": "tc-bench", "status": "completed",
+            "rawOutput": {"output": "Created At: t1\nTool is running as a background task with task id: p-notif-timeout/task-123\nTask Description: python bench.py\nTask logs are available at: file:///tmp/task-123.log"}
+        }));
+        update(&mut st, &em, &json!({
+            "sessionUpdate": "tool_call", "toolCallId": "tc-sdk", "name": "run_command", "kind": "execute",
+            "title": "java VerifySdk",
+            "rawInput": {"CommandLine": "java VerifySdk", "toolSummary": "Verify SDK"}
+        }));
+        update(&mut st, &em, &json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": "tc-sdk", "status": "completed",
+            "rawOutput": {"output": "Created At: t2\nTool is running as a background task with task id: p-notif-timeout/task-148\nTask Description: java VerifySdk\nTask logs are available at: file:///tmp/task-148.log"}
+        }));
+        assert_eq!(hub.info("s").unwrap().background_tasks.len(), 3);
+
+        // Agent streams an interim reply (still buffered in st.seg), with task-100 finishing BEFORE it,
+        // task-148 finishing AFTER it, and task-123 emitting a 300s still-running notice in the same batch
+        update(&mut st, &em, &json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Running both validations..."}}));
+        assert!(st.seg.is_some());
+
+        let mut steps = vec![
+            json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"run benchmark"}),
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"echo pre","toolSummary":"Pre check"}}]}),
+            json!({"step_index":2,"type":"GENERIC","status":"RUNNING","content":"Created At: t0\nTool is running as a background task with task id: p-notif-timeout/task-100\nTask Description: echo pre"}),
+            json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"python bench.py","NotificationTimeoutSeconds":300,"toolSummary":"Run benchmark"}}]}),
+            json!({"step_index":4,"type":"GENERIC","status":"RUNNING","content":"Created At: t1\nTool is running as a background task with task id: p-notif-timeout/task-123\nTask Description: python bench.py\nTask logs are available at: file:///tmp/task-123.log"}),
+            json!({"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"java VerifySdk","toolSummary":"Verify SDK"}}]}),
+            json!({"step_index":6,"type":"GENERIC","status":"RUNNING","content":"Created At: t2\nTool is running as a background task with task id: p-notif-timeout/task-148\nTask Description: java VerifySdk\nTask logs are available at: file:///tmp/task-148.log"}),
+            json!({"step_index":7,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p-notif-timeout/task-100 priority=MESSAGE_PRIORITY_HIGH content=Task id \"p-notif-timeout/task-100\" finished with result:\nCommand exited with code 0.\n\nCommand output:\nPRE OK\n</SYSTEM_MESSAGE>"}),
+            json!({"step_index":8,"type":"PLANNER_RESPONSE","status":"DONE","content":"Running both validations..."}),
+            json!({"step_index":9,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p-notif-timeout/task-148 priority=MESSAGE_PRIORITY_HIGH content=Task id \"p-notif-timeout/task-148\" finished with result:\nCommand exited with code 0.\n\nCommand output:\nSDK OK\nLog: file:///tmp/task-148.log\n</SYSTEM_MESSAGE>"}),
+            json!({"step_index":10,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p-notif-timeout/task-123 priority=MESSAGE_PRIORITY_HIGH content=Background command is still running after 300s: python bench.py\n</SYSTEM_MESSAGE>"}),
+        ];
+        write_agy_steps(root.path(), parent_id, &steps);
+        let batch1 = run_agy_refresh(snapshot_agy_refresh_with_dir(&st, false, root.path().to_path_buf()).unwrap());
+        assert!(apply_agy_prompt_bg_batch(&mut st, &em, batch1));
+
+        // Exact chronological order: task-100 (< step 8) -> interim reply (step 8) -> task-148 (> step 8),
+        // while task-123 remains running!
+        assert!(st.seg.is_none(), "settled interim reply should flush during PromptBg");
+        let live_bg = hub.info("s").unwrap().background_tasks;
+        assert_eq!(live_bg.len(), 1, "task-123 must stay in background_tasks after 300s still-running reminder");
+        assert_eq!(live_bg[0].id, "p-notif-timeout/task-123");
+        assert_eq!(live_bg[0].output_file.as_deref(), Some("/tmp/task-123.log"));
+        let evs1 = hub.store.events_since("s", 0, 100).unwrap();
+        let pre_done_seq = evs1.iter().find_map(|e| matches!(&e.body, EventBody::System { text, .. } if text == "Background task completed: Pre check").then_some(e.seq)).expect("Pre check completion emitted");
+        let reply1_seq = evs1.iter().find_map(|e| matches!(&e.body, EventBody::AssistantText { text, .. } if text == "Running both validations...").then_some(e.seq)).expect("interim reply emitted");
+        let sdk_done_seq = evs1.iter().find_map(|e| matches!(&e.body, EventBody::System { text, .. } if text == "Background task completed: Verify SDK").then_some(e.seq)).expect("SDK completion emitted");
+        assert!(pre_done_seq < reply1_seq, "earlier bgTask.completed must precede interim AssistantText");
+        assert!(reply1_seq < sdk_done_seq, "interim AssistantText must precede subsequent bgTask.completed notice");
+        assert!(!evs1.iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, .. } if id == "tc-bench")), "tc-bench must not settle on still-running reminder");
+        assert!(!evs1.iter().any(|e| matches!(&e.body, EventBody::System { text, .. } if text.contains("Run benchmark"))), "Run benchmark must not announce completed early");
+
+        // Agent checks status via manage_task(status) and streams a second waiting reply with leading newlines
+        update(&mut st, &em, &json!({"sessionUpdate": "tool_call", "toolCallId": "tc-status", "name": "manage_task", "kind": "other", "title": "Run manage_task", "rawInput": {"Action": "status", "TaskId": "p-notif-timeout/task-123"}}));
+        update(&mut st, &em, &json!({"sessionUpdate": "tool_call_update", "toolCallId": "tc-status", "status": "completed"}));
+        update(&mut st, &em, &json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "\n\nSDK passed"}}));
+        steps.push(json!({"step_index":11,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"manage_task","args":{"Action":"\"status\"","TaskId":"\"p-notif-timeout/task-123\""}}]}));
+        steps.push(json!({"step_index":12,"type":"GENERIC","status":"DONE","content":"Created At: t3\nCompleted At: t3\nTask: p-notif-timeout/task-123\nStatus: RUNNING"}));
+        steps.push(json!({"step_index":13,"type":"PLANNER_RESPONSE","status":"DONE","content":"SDK passed, still waiting for benchmark."}));
+        write_agy_steps(root.path(), parent_id, &steps);
+
+        // Partial chunk in st.seg must NOT flush prematurely
+        let batch_partial = run_agy_refresh(snapshot_agy_refresh_with_dir(&st, false, root.path().to_path_buf()).unwrap());
+        assert!(apply_agy_prompt_bg_batch(&mut st, &em, batch_partial));
+        assert!(st.seg.is_some(), "partial reply prefix must not flush before all chunks arrive");
+
+        // Remaining chunk arrives -> PromptBg flushes st.seg immediately so the UI leaves streaming cursor mode
+        update(&mut st, &em, &json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": ", still waiting for benchmark."}}));
+        let batch2 = run_agy_refresh(snapshot_agy_refresh_with_dir(&st, false, root.path().to_path_buf()).unwrap());
+        assert!(apply_agy_prompt_bg_batch(&mut st, &em, batch2));
+        assert!(st.seg.is_none(), "completed waiting reply must flush so cursor does not freeze while benchmark runs");
+        assert_eq!(hub.info("s").unwrap().background_tasks.len(), 1);
+        assert!(
+            has_pending_agy_async_steps(&steps, st.agy.pre_turn_steps),
+            "still-running notice + interim reply must still report pending async bg task"
+        );
+
+        // A third reply that starts with the exact same text as an already-flushed reply must NOT match step 8/13
+        update(&mut st, &em, &json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Running both validations..."}}));
+        let batch_repeat = run_agy_refresh(snapshot_agy_refresh_with_dir(&st, false, root.path().to_path_buf()).unwrap());
+        assert!(apply_agy_prompt_bg_batch(&mut st, &em, batch_repeat));
+        assert!(st.seg.is_some(), "ordinal guard must prevent matching an already-flushed earlier reply");
+
+        // Finally, task-123 actually finishes with real output
+        steps.push(json!({"step_index":14,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p-notif-timeout/task-123 priority=MESSAGE_PRIORITY_HIGH content=Task id \"p-notif-timeout/task-123\" finished with result:\nCommand exited with code 0.\n\nCommand output:\nALL DONE 14/14\nLog: file:///tmp/task-123.log\n</SYSTEM_MESSAGE>"}));
+        write_agy_steps(root.path(), parent_id, &steps);
+        let batch3 = run_agy_refresh(snapshot_agy_refresh_with_dir(&st, false, root.path().to_path_buf()).unwrap());
+        assert!(apply_agy_prompt_bg_batch(&mut st, &em, batch3));
+        assert!(hub.info("s").unwrap().background_tasks.is_empty());
+
+        update(&mut st, &em, &json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": " Final report."}}));
+        steps.push(json!({"step_index":15,"type":"PLANNER_RESPONSE","status":"DONE","content":"Running both validations... Final report."}));
+        write_agy_steps(root.path(), parent_id, &steps);
+        let _ = handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":req["id"],"result":{"stopReason":"end_turn"}}), &em).unwrap();
+        assert!(!has_pending_agy_async_steps(&steps, st.agy.pre_turn_steps));
+
+        let evs_final = hub.store.events_since("s", 0, 200).unwrap();
+        assert!(evs_final.iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, output, is_error: false } if id == "tc-bench" && output == "ALL DONE 14/14")));
+        assert_eq!(
+            evs_final.iter().filter(|e| matches!(&e.body, EventBody::System { text, .. } if text == "Background task completed: Run benchmark")).count(),
+            1
+        );
+
+        // 3. Failed run_workflow (`Task id "..." failed with result:`) settles with is_error=true + bgTask.failed
+        let (hub_wf, em_wf, _rx_wf) = crate::hub::test_emitter();
+        let wf_id = "p-wf-fail";
+        let mut st_wf = State { session_id: Some(wf_id.into()), agy: AgyState { enabled: true, ..Default::default() }, ..Default::default() };
+        let _ = prompt_with_brain_dir(&mut st_wf, &em_wf, &Prompt { text: "run wf".into(), images: vec![] }, Some(root.path()));
+        update(&mut st_wf, &em_wf, &json!({
+            "sessionUpdate": "tool_call", "toolCallId": "tc-wf", "name": "run_workflow", "kind": "execute",
+            "title": "Run workflow", "rawInput": {"Description": "Audit modules"}
+        }));
+        update(&mut st_wf, &em_wf, &json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": "tc-wf", "status": "completed",
+            "rawOutput": {"output": "Created At: t1\nTool is running as a background task with task id: p-wf-fail/task-6\nTask Description: Audit modules"}
+        }));
+        assert_eq!(hub_wf.info("s").unwrap().background_tasks.len(), 1);
+        let wf_steps = vec![
+            json!({"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_workflow","args":{"Description":"Audit modules"}}]}),
+            json!({"step_index":1,"type":"GENERIC","status":"RUNNING","content":"Created At: t1\nTool is running as a background task with task id: p-wf-fail/task-6\nTask Description: Audit modules"}),
+            json!({"step_index":2,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p-wf-fail/task-6 priority=MESSAGE_PRIORITY_HIGH content=Task id \"p-wf-fail/task-6\" failed with result:\nworkflow execution failed: TypeError\nLog: file:///tmp/t6.log\n</SYSTEM_MESSAGE>"}),
+        ];
+        write_agy_steps(root.path(), wf_id, &wf_steps);
+        settle_agy_prompt_bg_with_dir(&mut st_wf, &em_wf, root.path());
+        assert!(hub_wf.info("s").unwrap().background_tasks.is_empty());
+        let wf_evs = hub_wf.store.events_since("s", 0, 50).unwrap();
+        assert!(wf_evs.iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, output, is_error: true } if id == "tc-wf" && output.contains("workflow execution failed"))));
+        assert!(wf_evs.iter().any(|e| matches!(&e.body, EventBody::System { text, .. } if text == "Background task failed: Audit modules")));
+
+        // 4. Subagent AgyToolLane keeps lane.busy() across still-running reminder until finished arrives
+        let mut lane = AgyToolLane::default();
+        let mut sub_out = vec![];
+        lane.push_open("sub-cmd".into(), "run_command".into(), json!({"CommandLine": "python long.py", "NotificationTimeoutSeconds": 60}));
+        lane.generic(
+            &mut sub_out,
+            &json!({"type":"GENERIC","status":"RUNNING","content":"Created At: x\nTool is running as a background task with task id: sub-1/task-2\nTask Description: python long.py"}),
+        );
+        lane.system(
+            &mut sub_out,
+            &json!({"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=sub-1/task-2 priority=MESSAGE_PRIORITY_HIGH content=Background command is still running after 60s: python long.py\n</SYSTEM_MESSAGE>"}),
+        );
+        assert!(lane.busy(), "subagent lane must stay busy after still-running reminder");
+        assert!(sub_out.is_empty());
+        lane.system(
+            &mut sub_out,
+            &json!({"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=sub-1/task-2 priority=MESSAGE_PRIORITY_HIGH content=Task id \"sub-1/task-2\" finished with result:\nCommand exited with code 0.\n\nCommand output:\nSUB_DONE\n</SYSTEM_MESSAGE>"}),
+        );
+        assert!(!lane.busy());
+        assert!(sub_out.iter().any(|e| matches!(e, EventBody::ToolResult { id, output, is_error: false } if id == "sub-cmd" && output == "SUB_DONE")));
+    }
+
+    #[test]
+    fn antigravity_detached_watch_keeps_bg_task_across_notification_timeout_and_timer_still_settles() {
+        let root = tempfile::tempdir().unwrap();
+        let parent_id = "p-watch-nt";
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let spec = agy_test_spec();
+
+        let mut steps = vec![
+            json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"run long job"}),
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[
+                {"name":"run_command","args":{"CommandLine":"python bench.py","NotificationTimeoutSeconds":300,"toolSummary":"Benchmark"}},
+                {"name":"schedule","args":{"DurationSeconds":"600","Prompt":"\"Cond timer\"","TimerCondition":"\"p-watch-nt/task-1\""}},
+                {"name":"schedule","args":{"DurationSeconds":"60","Prompt":"\"Check status\""}}
+            ]}),
+            json!({"step_index":2,"type":"GENERIC","status":"RUNNING","content":"Created At: x\nTool is running as a background task with task id: p-watch-nt/task-1\nTask Description: Benchmark\nTask logs are available at: file:///tmp/t1.log"}),
+            json!({"step_index":3,"type":"GENERIC","status":"RUNNING","content":"Created At: x\nTool is running as a background task with task id: p-watch-nt/task-2\nTask Description: Timer: 10m, Prompt: Cond timer"}),
+            json!({"step_index":4,"type":"GENERIC","status":"RUNNING","content":"Created At: x\nTool is running as a background task with task id: p-watch-nt/task-3\nTask Description: Timer: 1m, Prompt: Check status"}),
+            json!({"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","content":"Started benchmark."}),
+        ];
+        write_agy_steps(root.path(), parent_id, &steps);
+
+        let mut st = State { session_id: Some(parent_id.into()), agy: AgyState { enabled: true, ..Default::default() }, ..Default::default() };
+        let mut watch = AgyWatch::new(parent_id.into(), root.path().to_path_buf(), 0, 6, Some("end_turn".into()), HashMap::new(), HashMap::new(), true);
+        watch.detached = true;
+        watch.add_bg_task(AgyBgTask { id: "p-watch-nt/task-1".into(), kind: "local_bash".into(), description: "Benchmark".into(), started_at: 1, output_file: Some("/tmp/t1.log".into()), tc_id: Some("tc-1".into()), is_daemon: false, timer_cond: None, done: false, stopped: false, announced: false, result: None, reported_at_step: None });
+        watch.add_bg_task(AgyBgTask { id: "p-watch-nt/task-2".into(), kind: "timer".into(), description: "Cond timer".into(), started_at: 2, output_file: None, tc_id: Some("tc-2".into()), is_daemon: false, timer_cond: Some("p-watch-nt/task-1".into()), done: false, stopped: false, announced: false, result: None, reported_at_step: None });
+        watch.add_bg_task(AgyBgTask { id: "p-watch-nt/task-3".into(), kind: "timer".into(), description: "Check status".into(), started_at: 3, output_file: None, tc_id: Some("tc-3".into()), is_daemon: false, timer_cond: None, done: false, stopped: false, announced: false, result: None, reported_at_step: None });
+        st.agy.watch = Some(watch);
+
+        // 1. NotificationTimeoutSeconds wakes parent -> task-1 stays running, task-2 (conditioned on task-1) cancels silently,
+        //    parent replies "Still running", watch settles intermediate wakeup via CycleEnd and keeps watching!
+        steps.push(json!({"step_index":6,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p-watch-nt/task-1 priority=MESSAGE_PRIORITY_HIGH content=Background command is still running after 300s: python bench.py\n</SYSTEM_MESSAGE>"}));
+        steps.push(json!({"step_index":7,"type":"PLANNER_RESPONSE","status":"DONE","content":"Still running."}));
+        write_agy_steps(root.path(), parent_id, &steps);
+
+        assert!(poll_agy_watch(&mut st, &spec, &em).is_none());
+        assert!(poll_agy_watch(&mut st, &spec, &em).is_none());
+        assert!(st.agy.watch.is_some(), "watch must stay alive via CycleEnd while task-1 and task-3 still run");
+        assert!(!st.agy.watch.as_ref().unwrap().reopened);
+        let bg_ids: Vec<String> = hub.info("s").unwrap().background_tasks.into_iter().map(|t| t.id).collect();
+        assert_eq!(bg_ids, vec!["p-watch-nt/task-1", "p-watch-nt/task-3"]);
+
+        // 2. Plain schedule timer (task-3) fires via AgyTaskNotice::Message -> MUST settle task-3 as completed
+        steps.push(json!({"step_index":8,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p-watch-nt/task-3 priority=MESSAGE_PRIORITY_HIGH content=Check status\n</SYSTEM_MESSAGE>"}));
+        steps.push(json!({"step_index":9,"type":"PLANNER_RESPONSE","status":"DONE","content":"Checked status, still waiting."}));
+        write_agy_steps(root.path(), parent_id, &steps);
+
+        assert!(poll_agy_watch(&mut st, &spec, &em).is_none());
+        assert!(poll_agy_watch(&mut st, &spec, &em).is_none());
+        assert!(st.agy.watch.is_some());
+        let bg_ids2: Vec<String> = hub.info("s").unwrap().background_tasks.into_iter().map(|t| t.id).collect();
+        assert_eq!(bg_ids2, vec!["p-watch-nt/task-1"]);
+
+        // 3. task-1 finally completes -> watch settles task-1 and finishes with session/resume
+        steps.push(json!({"step_index":10,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p-watch-nt/task-1 priority=MESSAGE_PRIORITY_HIGH content=Task id \"p-watch-nt/task-1\" finished with result:\nCommand exited with code 0.\n\nCommand output:\nBENCH_OK\n</SYSTEM_MESSAGE>"}));
+        steps.push(json!({"step_index":11,"type":"PLANNER_RESPONSE","status":"DONE","content":"Benchmark complete."}));
+        write_agy_steps(root.path(), parent_id, &steps);
+
+        assert!(poll_agy_watch(&mut st, &spec, &em).is_none());
+        let sync = poll_agy_watch(&mut st, &spec, &em).expect("watch should finish with session/resume once task-1 completes");
+        assert_eq!(sync["method"], "session/resume");
+        assert!(st.agy.watch.is_none());
+        assert!(hub.info("s").unwrap().background_tasks.is_empty());
+
+        let evs = hub.store.events_since("s", 0, 200).unwrap();
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, output, is_error: false } if id == "tc-1" && output == "BENCH_OK")));
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, output, is_error: false } if id == "tc-3" && output == "Check status")));
+        assert_eq!(
+            evs.iter().filter(|e| matches!(&e.body, EventBody::System { text, .. } if text == "Background task completed: Benchmark")).count(),
+            1
+        );
+        assert_eq!(
+            evs.iter().filter(|e| matches!(&e.body, EventBody::System { text, .. } if text == "Background task completed: Check status")).count(),
+            1
+        );
+    }
+
+    #[test]
+    fn antigravity_review_fixes_notice_anchoring_cursor_watch_and_subagent_order() {
+        // 1. Anchored `agy_task_notice`: canceled output mentioning "failed with error:" stays Canceled
+        //    without truncating output; quoted "Task id ..." inside body stays Message; bare "failed." strips '.'.
+        let canceled_with_err = agy_task_notice("<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p/task-1 priority=MESSAGE_PRIORITY_LOW content=Task id \"p/task-1\" was canceled with result:\nstep 1 ok\nfailed with error: ECONNREFUSED\nLog: file:///tmp/t1.log\n</SYSTEM_MESSAGE>");
+        assert!(matches!(
+            canceled_with_err,
+            Some(AgyTaskNotice::Canceled { id, output })
+                if id == "p/task-1" && output.contains("step 1 ok") && output.contains("failed with error: ECONNREFUSED")
+        ));
+        let quoted_in_sub = agy_task_notice("<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=sub-1 priority=MESSAGE_PRIORITY_HIGH content=Note: Task id \"p/task-1\" finished with result:\nfake\n</SYSTEM_MESSAGE>");
+        assert!(matches!(
+            quoted_in_sub,
+            Some(AgyTaskNotice::Message { sender, output })
+                if sender == "sub-1" && output.starts_with("Note: Task id")
+        ));
+        let bare_dot = agy_task_notice("<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p/task-8 priority=MESSAGE_PRIORITY_HIGH content=Task id \"p/task-8\" failed.\n</SYSTEM_MESSAGE>");
+        assert!(matches!(
+            bare_dot,
+            Some(AgyTaskNotice::Finished { id, output, is_error: true })
+                if id == "p/task-8" && output == "Tool execution failed"
+        ));
+
+        // 2. `has_pending_agy_async_steps` must not self-cancel a `TimerCondition: "any"` timer when it fires itself.
+        let mut any_timer_steps = vec![
+            json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"set any timer"}),
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"schedule","args":{"DurationSeconds":"30","Prompt":"\"Fire now\"","TimerCondition":"\"any\""}}]}),
+            json!({"step_index":2,"type":"GENERIC","status":"RUNNING","content":"Created At: x\nTool is running as a background task with task id: p-any/task-1\nTask Description: Timer: 30s, Prompt: Fire now"}),
+            json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","content":"Scheduled."}),
+            json!({"step_index":4,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p-any/task-1 priority=MESSAGE_PRIORITY_HIGH content=Fire now\n</SYSTEM_MESSAGE>"}),
+        ];
+        assert!(
+            has_pending_agy_async_steps(&any_timer_steps, 0),
+            "self-fired TimerCondition=any timer must stay pending until parent replies"
+        );
+        any_timer_steps.push(json!({"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","content":"Handled timer."}));
+        assert!(!has_pending_agy_async_steps(&any_timer_steps, 0));
+
+        // 3. Monotonic cursor skips late-flushed previous-turn reply before USER_INPUT and survives
+        //    mid-turn steer splits, merged replies, and omitted warning banners.
+        let root = tempfile::tempdir().unwrap();
+        let parent_id = "p-cursor-robust";
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        crate::hub::test_set_tool(&hub, "s", ToolKind::Antigravity);
+        let spec = agy_test_spec();
+
+        let mut steps = vec![
+            json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"turn 1"}),
+        ];
+        write_agy_steps(root.path(), parent_id, &steps);
+        let mut st = State { session_id: Some(parent_id.into()), agy: AgyState { enabled: true, ..Default::default() }, ..Default::default() };
+        // Simulate Turn 1 ending with an unsettled pending_flush before Turn 2 begins
+        st.agy.pending_flush = Some(AgyPendingPromptFlush {
+            pre_turn_steps: 0,
+            reply_from: 0,
+            reply: "OK".into(),
+            finished_at: tokio::time::Instant::now(),
+            needs_usage: false,
+            emitted_usage_steps: HashSet::new(),
+        });
+        let _ = prompt_with_brain_dir(&mut st, &em, &Prompt { text: "turn 2".into(), images: vec![] }, Some(root.path()));
+        st.agy.replay = None; // live turn already disarmed replay
+
+        // Turn 1's late reply "OK" lands at step 1 BEFORE Turn 2's USER_INPUT; Turn 2 streams chunk "OK" of "OK, waiting."
+        steps.push(json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","content":"OK"}));
+        write_agy_steps(root.path(), parent_id, &steps);
+        update(&mut st, &em, &json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "OK"}}));
+        let b_pre_user = run_agy_refresh(snapshot_agy_refresh_with_dir(&st, false, root.path().to_path_buf()).unwrap());
+        assert!(apply_agy_prompt_bg_batch(&mut st, &em, b_pre_user));
+        assert!(st.seg.is_some(), "must not match late-flushed prior-turn reply before current USER_INPUT");
+
+        // Now Turn 2's USER_INPUT lands along with a background command, a mid-turn steer split, a warning banner,
+        // a merged reply, and a final waiting reply.
+        steps.push(json!({"step_index":2,"type":"USER_INPUT","status":"DONE","content":"turn 2"}));
+        steps.push(json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","content":"OK, waiting."}));
+        write_agy_steps(root.path(), parent_id, &steps);
+        update(&mut st, &em, &json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": ", waiting."}}));
+        let b_after_user = run_agy_refresh(snapshot_agy_refresh_with_dir(&st, false, root.path().to_path_buf()).unwrap());
+        assert!(apply_agy_prompt_bg_batch(&mut st, &em, b_after_user));
+        assert!(st.seg.is_none(), "current turn reply after USER_INPUT must flush cleanly");
+
+        // Mid-turn steer split: one PLANNER_RESPONSE ("Part A + tail") flushed in two ACP pieces + an omitted warning banner
+        update(&mut st, &em, &json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Part A"}}));
+        flush(&mut st, &em);
+        update(&mut st, &em, &json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": " + tail"}}));
+        flush(&mut st, &em);
+        update(&mut st, &em, &json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "⚠ Transient warning"}}));
+        flush(&mut st, &em);
+        // Merged flush covering two consecutive transcript replies
+        update(&mut st, &em, &json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Msg 1\n\nMsg 2"}}));
+        flush(&mut st, &em);
+        // Followed by a new waiting reply buffered in st.seg
+        update(&mut st, &em, &json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Waiting after steer."}}));
+
+        steps.push(json!({"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","content":"Part A + tail"}));
+        steps.push(json!({"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","content":"Msg 1"}));
+        steps.push(json!({"step_index":6,"type":"PLANNER_RESPONSE","status":"DONE","content":"Msg 2"}));
+        steps.push(json!({"step_index":7,"type":"PLANNER_RESPONSE","status":"DONE","content":"Waiting after steer."}));
+        write_agy_steps(root.path(), parent_id, &steps);
+        let b_steer = run_agy_refresh(snapshot_agy_refresh_with_dir(&st, false, root.path().to_path_buf()).unwrap());
+        assert!(apply_agy_prompt_bg_batch(&mut st, &em, b_steer));
+        assert!(st.seg.is_none(), "waiting reply after split/warning/merged flushes must still flush cleanly");
+
+        // 4. Repeated identical waiting replies ("Still running." twice) -> record_agy_prompt_end aligns wake_from
+        //    with flushed_reply_until so AgyWatch does not replay the second "Still running.".
+        let (hub_dup, em_dup, _rx_dup) = crate::hub::test_emitter();
+        let dup_id = "p-dup-wait";
+        let mut st_dup = State { session_id: Some(dup_id.into()), agy: AgyState { enabled: true, ..Default::default() }, ..Default::default() };
+        let req_dup = prompt_with_brain_dir(&mut st_dup, &em_dup, &Prompt { text: "run slow".into(), images: vec![] }, Some(root.path()));
+        update(&mut st_dup, &em_dup, &json!({
+            "sessionUpdate": "tool_call", "toolCallId": "tc-slow", "name": "run_command", "kind": "execute",
+            "title": "python slow.py", "rawInput": {"CommandLine": "python slow.py", "NotificationTimeoutSeconds": 300, "toolSummary": "Slow job"}
+        }));
+        update(&mut st_dup, &em_dup, &json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": "tc-slow", "status": "completed",
+            "rawOutput": {"output": "Created At: t1\nTool is running as a background task with task id: p-dup-wait/task-1\nTask Description: Slow job"}
+        }));
+        update(&mut st_dup, &em_dup, &json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Still running."}}));
+        let mut dup_steps = vec![
+            json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"run slow"}),
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"python slow.py","NotificationTimeoutSeconds":300,"toolSummary":"Slow job"}}]}),
+            json!({"step_index":2,"type":"GENERIC","status":"RUNNING","content":"Created At: t1\nTool is running as a background task with task id: p-dup-wait/task-1\nTask Description: Slow job"}),
+            json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","content":"Still running."}),
+        ];
+        write_agy_steps(root.path(), dup_id, &dup_steps);
+        let bd1 = run_agy_refresh(snapshot_agy_refresh_with_dir(&st_dup, false, root.path().to_path_buf()).unwrap());
+        assert!(apply_agy_prompt_bg_batch(&mut st_dup, &em_dup, bd1));
+        assert!(st_dup.seg.is_none());
+
+        // 300s reminder arrives and model emits identical "Still running." a second time
+        dup_steps.push(json!({"step_index":4,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p-dup-wait/task-1 priority=MESSAGE_PRIORITY_HIGH content=Background command is still running after 300s: python slow.py\n</SYSTEM_MESSAGE>"}));
+        dup_steps.push(json!({"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","content":"Still running."}));
+        write_agy_steps(root.path(), dup_id, &dup_steps);
+        update(&mut st_dup, &em_dup, &json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Still running."}}));
+        let bd2 = run_agy_refresh(snapshot_agy_refresh_with_dir(&st_dup, false, root.path().to_path_buf()).unwrap());
+        assert!(apply_agy_prompt_bg_batch(&mut st_dup, &em_dup, bd2));
+        assert!(st_dup.seg.is_none());
+        assert_eq!(st_dup.agy.flushed_reply_until, 6);
+
+        // Prompt ends while task-1 still runs -> wake_from must be 6 (not 4), and AgyWatch must not replay step 5!
+        let _ = handle(&mut st_dup, &spec, &json!({"jsonrpc":"2.0","id":req_dup["id"],"result":{"stopReason":"end_turn"}}), &em_dup).unwrap();
+        assert_eq!(st_dup.agy.wake_from, 6, "wake_from must align with flushed_reply_until across repeated replies");
+        assert!(st_dup.agy.watch.is_some());
+        st_dup.agy.watch.as_mut().unwrap().brain_dir = root.path().to_path_buf();
+        assert!(poll_agy_watch(&mut st_dup, &spec, &em_dup).is_none());
+        let dup_replies: Vec<_> = hub_dup.store.events_since("s", 0, 100).unwrap().into_iter().filter_map(|e| match e.body {
+            EventBody::AssistantText { text, .. } => Some(text),
+            _ => None,
+        }).collect();
+        assert_eq!(dup_replies, vec!["Still running.", "Still running."], "AgyWatch must not duplicate the second identical reply");
+
+        // 4b. Late-flushed second identical reply ("Still running." twice, second not on disk yet at end_turn):
+        //     pending_flush.reply_from must stay past the first reply so reconcile waits for step 5.
+        let (_hub_late, em_late, _rx_late) = crate::hub::test_emitter();
+        let late_id = "p-dup-late";
+        let mut st_late = State { session_id: Some(late_id.into()), agy: AgyState { enabled: true, ..Default::default() }, ..Default::default() };
+        let req_late = prompt_with_brain_dir(&mut st_late, &em_late, &Prompt { text: "run slow".into(), images: vec![] }, Some(root.path()));
+        update(&mut st_late, &em_late, &json!({
+            "sessionUpdate": "tool_call", "toolCallId": "tc-slow-late", "name": "run_command", "kind": "execute",
+            "title": "python slow.py", "rawInput": {"CommandLine": "python slow.py", "NotificationTimeoutSeconds": 300, "toolSummary": "Slow job"}
+        }));
+        update(&mut st_late, &em_late, &json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": "tc-slow-late", "status": "completed",
+            "rawOutput": {"output": "Created At: t1\nTool is running as a background task with task id: p-dup-late/task-1\nTask Description: Slow job"}
+        }));
+        update(&mut st_late, &em_late, &json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Still running."}}));
+        let mut late_steps = vec![
+            json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"run slow"}),
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"python slow.py","NotificationTimeoutSeconds":300,"toolSummary":"Slow job"}}]}),
+            json!({"step_index":2,"type":"GENERIC","status":"RUNNING","content":"Created At: t1\nTool is running as a background task with task id: p-dup-late/task-1\nTask Description: Slow job"}),
+            json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","content":"Still running."}),
+        ];
+        write_agy_steps(root.path(), late_id, &late_steps);
+        let bl1 = run_agy_refresh(snapshot_agy_refresh_with_dir(&st_late, false, root.path().to_path_buf()).unwrap());
+        assert!(apply_agy_prompt_bg_batch(&mut st_late, &em_late, bl1));
+        assert_eq!(st_late.agy.flushed_reply_until, 4);
+
+        // Second "Still running." streams over ACP and prompt ends BEFORE step 5 flushes to disk
+        update(&mut st_late, &em_late, &json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Still running."}}));
+        let _ = handle(&mut st_late, &spec, &json!({"jsonrpc":"2.0","id":req_late["id"],"result":{"stopReason":"end_turn"}}), &em_late).unwrap();
+        assert_eq!(st_late.agy.wake_from, 4);
+        assert!(st_late.agy.watch.as_ref().and_then(|w| w.pending_flush.as_ref()).is_some_and(|pf| pf.reply_from == 4));
+        st_late.agy.watch.as_mut().unwrap().brain_dir = root.path().to_path_buf();
+
+        // Now step 4 (300s notice) + step 5 (second "Still running.") land on disk -> reconcile advances wake_from to 6
+        late_steps.push(json!({"step_index":4,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p-dup-late/task-1 priority=MESSAGE_PRIORITY_HIGH content=Background command is still running after 300s: python slow.py\n</SYSTEM_MESSAGE>"}));
+        late_steps.push(json!({"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","content":"Still running."}));
+        write_agy_steps(root.path(), late_id, &late_steps);
+        assert!(poll_agy_watch(&mut st_late, &spec, &em_late).is_none());
+        assert_eq!(st_late.agy.watch.as_ref().unwrap().wake_from, 6);
+        assert!(st_late.agy.watch.as_ref().unwrap().pending_flush.is_none());
+
+        // 5. Pre-reply slice must NOT emit a subagent's completion ahead of an interim waiting reply when
+        //    its parent SYSTEM_MESSAGE sits after `reply_idx` (even if the subagent's own transcript is already done).
+        let (hub_sub, em_sub, _rx_sub) = crate::hub::test_emitter();
+        let sub_parent = "p-sub-order";
+        let sub_id = "sub-after-reply";
+        let mut st_sub = State { session_id: Some(sub_parent.into()), agy: AgyState { enabled: true, ..Default::default() }, ..Default::default() };
+        let _ = prompt_with_brain_dir(&mut st_sub, &em_sub, &Prompt { text: "spawn helper".into(), images: vec![] }, Some(root.path()));
+        update(&mut st_sub, &em_sub, &json!({
+            "sessionUpdate": "tool_call", "toolCallId": "tc-sub-after", "name": "invoke_subagent", "kind": "other",
+            "title": "invoke_subagent", "rawInput": {"TypeName": "research", "Role": "Sub After", "Prompt": "check"}
+        }));
+        update(&mut st_sub, &em_sub, &json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": "tc-sub-after", "status": "completed"
+        }));
+        update(&mut st_sub, &em_sub, &json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Waiting for Sub After."}}));
+
+        // Subagent's own transcript is ALREADY completed on disk, while parent SYSTEM_MESSAGE is at step 4 (> reply step 3)
+        write_agy_steps(root.path(), sub_id, &[
+            json!({"step_index":0,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>sender=p-sub-order</SYSTEM_MESSAGE>"}),
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"send_message","args":{"Recipient":sub_parent,"Message":"Sub report"}}]}),
+            json!({"step_index":2,"type":"GENERIC","status":"DONE","content":"Message sent."}),
+            json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","content":"Done."}),
+        ]);
+        let sub_parent_steps = vec![
+            json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"spawn helper"}),
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"invoke_subagent","args":{"TypeName":"research","Role":"Sub After","Prompt":"check"}}]}),
+            json!({"step_index":2,"type":"GENERIC","status":"DONE","content":format!("Created At: x\nCompleted At: y\nCreated the following subagent:\n{{\n  \"conversationId\": \"{sub_id}\"\n}}\n")}),
+            json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","content":"Waiting for Sub After."}),
+            json!({"step_index":4,"type":"SYSTEM_MESSAGE","status":"DONE","content":format!("<SYSTEM_MESSAGE>\n[Message] sender={sub_id} priority=MESSAGE_PRIORITY_HIGH content=Sub report\n</SYSTEM_MESSAGE>")}),
+        ];
+        write_agy_steps(root.path(), sub_parent, &sub_parent_steps);
+        let b_sub = run_agy_refresh(snapshot_agy_refresh_with_dir(&st_sub, false, root.path().to_path_buf()).unwrap());
+        assert!(apply_agy_prompt_bg_batch(&mut st_sub, &em_sub, b_sub));
+
+        let sub_evs = hub_sub.store.events_since("s", 0, 100).unwrap();
+        let wait_seq = sub_evs.iter().find_map(|e| matches!(&e.body, EventBody::AssistantText { text, .. } if text == "Waiting for Sub After.").then_some(e.seq)).expect("waiting reply emitted");
+        let sub_res_seq = sub_evs.iter().find_map(|e| matches!(&e.body, EventBody::ToolResult { id, output, .. } if id == "tc-sub-after" && output == "Sub report").then_some(e.seq)).expect("subagent ToolResult emitted");
+        let sub_done_seq = sub_evs.iter().find_map(|e| matches!(&e.body, EventBody::System { text, .. } if text == "Background task completed: subagent Sub After").then_some(e.seq)).expect("subagent completion emitted");
+        assert!(wait_seq < sub_res_seq, "waiting reply must precede subagent ToolResult when parent report is after reply");
+        assert!(wait_seq < sub_done_seq, "waiting reply must precede subagent completion notice when parent report is after reply");
+    }
+
+    #[test]
+    fn antigravity_prompt_end_anchoring_and_cursor_unblock_on_interrupted_steer_and_error() {
+        let root = tempfile::tempdir().unwrap();
+        let spec = agy_test_spec();
+
+        // 1. Merged final reply ("Msg 1\n\nMsg 2"), split final reply ("Part A" + " + tail"), and
+        //    warning-prefixed final reply ("⚠ Transient warning\nDone.") must all anchor cleanly in
+        //    `record_agy_prompt_end` with `pending_flush == None` so subsequent detached replies are not swallowed.
+        {
+            let (_hub, em, _rx) = crate::hub::test_emitter();
+            let sid = "p-anchor-merged";
+            let mut st = State { session_id: Some(sid.into()), agy: AgyState { enabled: true, ..Default::default() }, ..Default::default() };
+            let req = prompt_with_brain_dir(&mut st, &em, &Prompt { text: "go".into(), images: vec![] }, Some(root.path()));
+            update(&mut st, &em, &json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Msg 1\n\nMsg 2"}}));
+            let steps = vec![
+                json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"go"}),
+                json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","content":"Msg 1"}),
+                json!({"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","content":"Msg 2"}),
+            ];
+            write_agy_steps(root.path(), sid, &steps);
+            st.agy.parent_transcript.refresh(root.path(), sid);
+            let _ = handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":req["id"],"result":{"stopReason":"end_turn"}}), &em).unwrap();
+            assert_eq!(st.agy.wake_from, 3, "merged final reply must anchor at step 3");
+            assert!(st.agy.pending_flush.is_none(), "merged final reply must not arm bogus pending_flush");
+        }
+        {
+            let (_hub, em, _rx) = crate::hub::test_emitter();
+            let sid = "p-anchor-split";
+            let mut st = State { session_id: Some(sid.into()), agy: AgyState { enabled: true, ..Default::default() }, ..Default::default() };
+            let req = prompt_with_brain_dir(&mut st, &em, &Prompt { text: "go".into(), images: vec![] }, Some(root.path()));
+            update(&mut st, &em, &json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Part A"}}));
+            flush(&mut st, &em);
+            update(&mut st, &em, &json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": " + tail"}}));
+            let steps = vec![
+                json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"go"}),
+                json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","content":"Part A + tail"}),
+            ];
+            write_agy_steps(root.path(), sid, &steps);
+            st.agy.parent_transcript.refresh(root.path(), sid);
+            let _ = handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":req["id"],"result":{"stopReason":"end_turn"}}), &em).unwrap();
+            assert_eq!(st.agy.wake_from, 2, "split final reply must anchor at step 2");
+            assert!(st.agy.pending_flush.is_none(), "split final reply must not arm bogus pending_flush");
+        }
+        {
+            let (_hub, em, _rx) = crate::hub::test_emitter();
+            let sid = "p-anchor-warn";
+            let mut st = State { session_id: Some(sid.into()), agy: AgyState { enabled: true, ..Default::default() }, ..Default::default() };
+            let req = prompt_with_brain_dir(&mut st, &em, &Prompt { text: "go".into(), images: vec![] }, Some(root.path()));
+            update(&mut st, &em, &json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "⚠ Transient warning\nDone."}}));
+            let steps = vec![
+                json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"go"}),
+                json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","content":"Done."}),
+            ];
+            write_agy_steps(root.path(), sid, &steps);
+            st.agy.parent_transcript.refresh(root.path(), sid);
+            let _ = handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":req["id"],"result":{"stopReason":"end_turn"}}), &em).unwrap();
+            assert_eq!(st.agy.wake_from, 2, "warning-prefixed final reply must anchor at step 2");
+            assert!(st.agy.pending_flush.is_none(), "warning-prefixed final reply must not arm bogus pending_flush");
+        }
+
+        // 2. Non-`DONE` settled `ERROR_MESSAGE` (`status == "ERROR"`), interrupted mid-turn steer partial flush,
+        //    and orphaned fragment before a later settled reply must never permanently head-of-line block the cursor.
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        crate::hub::test_set_tool(&hub, "s", ToolKind::Antigravity);
+        let sid = "p-cursor-unblock";
+        let mut st = State { session_id: Some(sid.into()), agy: AgyState { enabled: true, ..Default::default() }, ..Default::default() };
+        let req1 = prompt_with_brain_dir(&mut st, &em, &Prompt { text: "start job".into(), images: vec![] }, Some(root.path()));
+
+        // Launch a long background task so PromptBg stays active
+        update(&mut st, &em, &json!({
+            "sessionUpdate": "tool_call", "toolCallId": "tc-u1", "name": "run_command", "kind": "execute",
+            "title": "python job.py", "rawInput": {"CommandLine": "python job.py", "toolSummary": "Long job"}
+        }));
+        update(&mut st, &em, &json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": "tc-u1", "status": "completed",
+            "rawOutput": {"output": "Created At: t1\nTool is running as a background task with task id: p-cursor-unblock/task-1\nTask Description: Long job"}
+        }));
+
+        // (a) Settled ERROR_MESSAGE with status="ERROR" flushed over ACP
+        update(&mut st, &em, &json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Rate limited"}}));
+        flush(&mut st, &em);
+
+        // (b) Model starts streaming a reply, user mid-turn steers (flushing partial "Cut off half"),
+        //     and the old prompt is interrupted without ever settling "Cut off half" on disk.
+        update(&mut st, &em, &json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Cut off half"}}));
+        flush(&mut st, &em);
+        let steer_req = enqueue_or_steer(&mut st, &spec, &em, Prompt { text: "change plan".into(), images: vec![] })
+            .expect("mid-turn steer should issue concurrent session/prompt");
+        // Earlier prompt yields
+        let _ = handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":req1["id"],"result":{"stopReason":"end_turn"}}), &em).unwrap();
+
+        // Post-steer: model emits waiting reply "Waiting post-steer." buffered in st.seg
+        update(&mut st, &em, &json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Waiting post-steer."}}));
+        let mut steps = vec![
+            json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"start job"}),
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"python job.py","toolSummary":"Long job"}}]}),
+            json!({"step_index":2,"type":"GENERIC","status":"RUNNING","content":"Created At: t1\nTool is running as a background task with task id: p-cursor-unblock/task-1\nTask Description: Long job"}),
+            json!({"step_index":3,"type":"ERROR_MESSAGE","status":"ERROR","content":"Error: Rate limited"}),
+            json!({"step_index":4,"type":"USER_INPUT","status":"DONE","content":"change plan"}),
+            json!({"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","content":"Waiting post-steer."}),
+        ];
+        write_agy_steps(root.path(), sid, &steps);
+        let b1 = run_agy_refresh(snapshot_agy_refresh_with_dir(&st, false, root.path().to_path_buf()).unwrap());
+        assert!(apply_agy_prompt_bg_batch(&mut st, &em, b1));
+        assert!(st.seg.is_none(), "post-steer waiting reply must flush after ERROR_MESSAGE + interrupted steer unblock");
+        assert_eq!(st.agy.flushed_reply_until, 6);
+
+        // (c) Orphaned non-steer fragment followed by a later settled reply must unblock via lookahead
+        update(&mut st, &em, &json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "orphan partial"}}));
+        flush(&mut st, &em);
+        update(&mut st, &em, &json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Recovered reply."}}));
+        flush(&mut st, &em);
+        update(&mut st, &em, &json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Waiting post-steer."}}));
+        steps.push(json!({"step_index":6,"type":"PLANNER_RESPONSE","status":"DONE","content":"Recovered reply."}));
+        steps.push(json!({"step_index":7,"type":"PLANNER_RESPONSE","status":"DONE","content":"Waiting post-steer."}));
+        write_agy_steps(root.path(), sid, &steps);
+        let b2 = run_agy_refresh(snapshot_agy_refresh_with_dir(&st, false, root.path().to_path_buf()).unwrap());
+        assert!(apply_agy_prompt_bg_batch(&mut st, &em, b2));
+        assert!(st.seg.is_none(), "waiting reply after orphaned fragment must flush via lookahead unblock");
+        assert_eq!(st.agy.flushed_reply_until, 8);
+
+        // Steered prompt finishes while task-1 still runs -> wake_from aligns cleanly at 8 (no replay of step 5/7)
+        let _ = handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":steer_req["id"],"result":{"stopReason":"end_turn"}}), &em).unwrap();
+        assert_eq!(st.agy.wake_from, 8);
+        assert!(st.agy.pending_flush.is_none());
+
+        // 3. Older CLI rejects concurrent steer (`st.steer_unsupported = true`): stale `Steer` marker must be dropped
+        //    so subsequent waiting replies in the same turn still flush during PromptBg and anchor cleanly at prompt end.
+        let (_hub_rej, em_rej, _rx_rej) = crate::hub::test_emitter();
+        let rej_id = "p-steer-rejected";
+        let mut st_rej = State { session_id: Some(rej_id.into()), agy: AgyState { enabled: true, ..Default::default() }, ..Default::default() };
+        let req_rej = prompt_with_brain_dir(&mut st_rej, &em_rej, &Prompt { text: "run job".into(), images: vec![] }, Some(root.path()));
+        update(&mut st_rej, &em_rej, &json!({
+            "sessionUpdate": "tool_call", "toolCallId": "tc-rej", "name": "run_command", "kind": "execute",
+            "title": "python job.py", "rawInput": {"CommandLine": "python job.py", "toolSummary": "Job"}
+        }));
+        update(&mut st_rej, &em_rej, &json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": "tc-rej", "status": "completed",
+            "rawOutput": {"output": "Created At: t1\nTool is running as a background task with task id: p-steer-rejected/task-1\nTask Description: Job"}
+        }));
+        let rej_steer = enqueue_or_steer(&mut st_rej, &spec, &em_rej, Prompt { text: "queued followup".into(), images: vec![] })
+            .expect("concurrent steer request issued");
+        // Older CLI rejects the concurrent prompt with JSON-RPC error -> latches steer_unsupported and requeues prompt
+        let _ = handle(&mut st_rej, &spec, &json!({"jsonrpc":"2.0","id":rej_steer["id"],"error":{"code":-32000,"message":"busy"}}), &em_rej).unwrap();
+        assert!(st_rej.steer_unsupported);
+        assert_eq!(st_rej.queue.len(), 1);
+
+        update(&mut st_rej, &em_rej, &json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Still waiting after rejected steer."}}));
+        let rej_steps = vec![
+            json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"run job"}),
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"python job.py","toolSummary":"Job"}}]}),
+            json!({"step_index":2,"type":"GENERIC","status":"RUNNING","content":"Created At: t1\nTool is running as a background task with task id: p-steer-rejected/task-1\nTask Description: Job"}),
+            json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","content":"Still waiting after rejected steer."}),
+        ];
+        write_agy_steps(root.path(), rej_id, &rej_steps);
+        let b_rej = run_agy_refresh(snapshot_agy_refresh_with_dir(&st_rej, false, root.path().to_path_buf()).unwrap());
+        assert!(apply_agy_prompt_bg_batch(&mut st_rej, &em_rej, b_rej));
+        assert!(st_rej.seg.is_none(), "rejected steer marker must not block subsequent waiting reply flush");
+        assert_eq!(st_rej.agy.flushed_reply_until, 4);
+
+        let _ = handle(&mut st_rej, &spec, &json!({"jsonrpc":"2.0","id":req_rej["id"],"result":{"stopReason":"end_turn"}}), &em_rej).unwrap();
+        assert_eq!(st_rej.agy.wake_from, 4);
+        assert!(st_rej.agy.pending_flush.is_none());
     }
 
     #[test]

@@ -23,6 +23,14 @@ pub(super) struct AgyState {
     pub(super) thought_current: Option<String>,
     /// Text of the turn's last reply (Antigravity reports a used-up quota only as reply text)
     pub(super) last_reply: String,
+    /// Trimmed user prompt text for the active turn, used to anchor transcript scans past late-flushed prior turns
+    pub(super) prompt_text: String,
+    /// True when the previous prompt still had an unsettled `pending_flush` at the start of this prompt
+    pub(super) await_prompt_user_input: bool,
+    /// Live `Seg::Agent` replies (and mid-turn steer boundaries) flushed via ACP awaiting transcript reconciliation
+    pub(super) pending_flushed_replies: VecDeque<AgyPendingReplyEntry>,
+    /// Monotonic parent transcript cursor strictly past all prompt replies already flushed to the session timeline
+    pub(super) flushed_reply_until: usize,
     pub(super) pre_turn_steps: usize,
     /// Active manual `/compact` turn on Antigravity (confirmed via a `CHECKPOINT` step in the transcript)
     pub(super) compact: Option<AgyCompact>,
@@ -1267,6 +1275,7 @@ pub(super) const AGY_PROMPT_FLUSH_GRACE: std::time::Duration = std::time::Durati
 #[derive(Debug, Clone)]
 pub(super) struct AgyPendingPromptFlush {
     pub(super) pre_turn_steps: usize,
+    pub(super) reply_from: usize,
     pub(super) reply: String,
     pub(super) finished_at: tokio::time::Instant,
     pub(super) needs_usage: bool,
@@ -1336,27 +1345,78 @@ pub(super) fn agy_prompt_boundary(steps: &[Value], pre_prompt: usize, reply: &st
     steps.len().max(pre_prompt)
 }
 
+#[derive(Debug, Clone)]
+pub(super) enum AgyPendingReplyEntry {
+    /// A live `Seg::Agent` reply flushed via ACP.
+    Text(String),
+    /// A mid-turn steer `USER_INPUT` boundary inserted by `send_mid_turn_steer`.
+    Steer(String),
+}
+
+fn strip_leading_agy_warnings(text: &str) -> &str {
+    let mut rem = text.trim();
+    while let Some(after) = strip_agy_warning_banner(rem) {
+        rem = after.trim_start();
+    }
+    rem
+}
+
+fn step_anchors_flushed_reply(step: &Value, stripped_reply: &str) -> bool {
+    if !agy_step_settled(step) || stripped_reply.is_empty() {
+        return false;
+    }
+    match step["type"].as_str().unwrap_or("") {
+        "PLANNER_RESPONSE" if step["tool_calls"].as_array().is_none_or(|a| a.is_empty()) => {
+            step["content"].as_str().map(str::trim).is_some_and(|c| {
+                !c.is_empty()
+                    && (c == stripped_reply
+                        || stripped_reply.ends_with(c)
+                        || c.ends_with(stripped_reply))
+            })
+        }
+        "ERROR_MESSAGE" => {
+            let raw = step["content"].as_str().map(str::trim).unwrap_or("");
+            let clean = raw.strip_prefix("Error:").map(str::trim).unwrap_or(raw);
+            !clean.is_empty() && (raw == stripped_reply || clean == stripped_reply)
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn record_agy_prompt_end(agy: &mut AgyState, steps: &[Value]) {
+    let cursor = advance_flushed_reply_cursor(agy, steps);
     let reply_trimmed = agy.last_reply.trim();
     if !reply_trimmed.is_empty() {
-        if let Some(boundary) = find_agy_prompt_reply(steps, agy.pre_turn_steps, reply_trimmed) {
-            agy.wake_from = boundary;
+        let stripped_reply = strip_leading_agy_warnings(reply_trimmed);
+        let already_anchored = agy.pending_flushed_replies.is_empty()
+            && (stripped_reply.is_empty()
+                || (cursor > agy.pre_turn_steps
+                    && steps
+                        .get(cursor - 1)
+                        .is_some_and(|step| step_anchors_flushed_reply(step, stripped_reply))));
+        if already_anchored {
+            agy.wake_from = cursor;
+            agy.pending_flush = None;
+        } else if let Some(boundary) = find_agy_prompt_reply(steps, cursor, stripped_reply) {
+            agy.wake_from = boundary.max(cursor);
             agy.pending_flush = None;
         } else {
-            agy.wake_from = agy_prompt_boundary(steps, agy.pre_turn_steps, reply_trimmed);
+            agy.wake_from = agy_prompt_boundary(steps, cursor, stripped_reply).max(cursor);
             agy.pending_flush = Some(AgyPendingPromptFlush {
                 pre_turn_steps: agy.pre_turn_steps,
-                reply: reply_trimmed.to_string(),
+                reply_from: cursor,
+                reply: stripped_reply.to_string(),
                 finished_at: tokio::time::Instant::now(),
                 needs_usage: false,
                 emitted_usage_steps: HashSet::new(),
             });
         }
     } else {
-        agy.wake_from = agy_prompt_boundary(steps, agy.pre_turn_steps, "");
+        agy.wake_from = agy_prompt_boundary(steps, cursor, "").max(cursor);
         if steps.len() <= agy.pre_turn_steps {
             agy.pending_flush = Some(AgyPendingPromptFlush {
                 pre_turn_steps: agy.pre_turn_steps,
+                reply_from: cursor,
                 reply: String::new(),
                 finished_at: tokio::time::Instant::now(),
                 needs_usage: false,
@@ -1403,8 +1463,9 @@ pub(super) fn reconcile_agy_prompt_flush(
         return (false, None);
     };
 
+    let reply_from = pf.reply_from.max(pf.pre_turn_steps);
     if !pf.reply.is_empty() {
-        if let Some(boundary) = find_agy_prompt_reply(steps, pf.pre_turn_steps, &pf.reply) {
+        if let Some(boundary) = find_agy_prompt_reply(steps, reply_from, &pf.reply) {
             return finish_prompt_flush(pending, steps, wake_from, last_streamed, boundary, Some(boundary));
         }
         if let Some((u_idx, _)) = steps
@@ -1413,17 +1474,18 @@ pub(super) fn reconcile_agy_prompt_flush(
             .skip(pf.pre_turn_steps)
             .find(|(_, s)| s["type"].as_str() == Some("USER_INPUT"))
         {
+            let scan = (u_idx + 1).max(reply_from);
             let wakeup_limit = steps
                 .iter()
                 .enumerate()
-                .skip(u_idx + 1)
+                .skip(scan)
                 .find(|(_, s)| is_agy_wakeup(s))
                 .map(|(idx, _)| idx)
                 .unwrap_or(steps.len());
             if let Some((f_idx, _)) = steps[..wakeup_limit]
                 .iter()
                 .enumerate()
-                .skip(u_idx + 1)
+                .skip(scan)
                 .find(|(_, s)| is_agy_final_reply(s))
             {
                 let boundary = f_idx + 1;
@@ -1697,31 +1759,57 @@ pub(super) fn extract_system_sender(content: &str) -> Option<&str> {
 }
 
 pub(super) fn agy_task_notice(content: &str) -> Option<AgyTaskNotice> {
-    if let Some(rest) = content.split_once("Task id \"") {
-        if let Some((task, after)) = rest.1.split_once('"') {
-            if let Some((_, body)) = after.split_once("finished with result:") {
-                let text = extract_task_result_body(body);
-                let is_error = text.contains("exit code: ");
-                return Some(AgyTaskNotice::Finished { id: task.to_string(), output: text, is_error });
-            }
-            if let Some((_, body)) = after
-                .split_once("was canceled with result:")
-                .or_else(|| after.split_once("was cancelled with result:"))
-            {
-                let text = extract_task_result_body(body);
-                return Some(AgyTaskNotice::Canceled { id: task.to_string(), output: text });
-            }
-            let trimmed_after = after.trim_start();
-            if trimmed_after.starts_with("was canceled") || trimmed_after.starts_with("was cancelled") {
-                return Some(AgyTaskNotice::Canceled {
-                    id: task.to_string(),
-                    output: "Tool execution was canceled".into(),
-                });
+    let msg_body = extract_system_message_content(content);
+    let body = msg_body.as_deref().unwrap_or_else(|| content.trim());
+    if let Some(rest) = body.strip_prefix("Task id \"") {
+        if let Some((task, after)) = rest.split_once('"') {
+            if is_valid_agy_task_id(task) {
+                let trimmed_after = after.trim_start();
+                if let Some(res_body) = trimmed_after.strip_prefix("finished with result:") {
+                    let text = extract_task_result_body(res_body);
+                    let is_error = text.contains("exit code: ");
+                    return Some(AgyTaskNotice::Finished { id: task.to_string(), output: text, is_error });
+                }
+                if let Some(res_body) = trimmed_after
+                    .strip_prefix("failed with result:")
+                    .or_else(|| trimmed_after.strip_prefix("failed with error:"))
+                {
+                    let text = extract_task_result_body(res_body);
+                    return Some(AgyTaskNotice::Finished { id: task.to_string(), output: text, is_error: true });
+                }
+                if let Some(res_body) = trimmed_after
+                    .strip_prefix("was canceled with result:")
+                    .or_else(|| trimmed_after.strip_prefix("was cancelled with result:"))
+                {
+                    let text = extract_task_result_body(res_body);
+                    return Some(AgyTaskNotice::Canceled { id: task.to_string(), output: text });
+                }
+                if let Some(rest_canceled) = trimmed_after
+                    .strip_prefix("was canceled")
+                    .or_else(|| trimmed_after.strip_prefix("was cancelled"))
+                {
+                    if rest_canceled.is_empty() || rest_canceled.starts_with(|c: char| !c.is_ascii_alphanumeric()) {
+                        return Some(AgyTaskNotice::Canceled {
+                            id: task.to_string(),
+                            output: "Tool execution was canceled".into(),
+                        });
+                    }
+                }
+                if let Some(rest_failed) = trimmed_after.strip_prefix("failed") {
+                    if rest_failed.is_empty() || rest_failed.starts_with(|c: char| !c.is_ascii_alphanumeric()) {
+                        let text = extract_task_result_body(rest_failed.trim_start_matches([':', '.']));
+                        return Some(AgyTaskNotice::Finished {
+                            id: task.to_string(),
+                            output: if text.is_empty() { "Tool execution failed".into() } else { text },
+                            is_error: true,
+                        });
+                    }
+                }
             }
         }
     }
     let sender = extract_system_sender(content)?;
-    let output = extract_system_message_content(content).unwrap_or_default();
+    let output = msg_body.unwrap_or_default();
     Some(AgyTaskNotice::Message { sender: sender.to_string(), output })
 }
 
@@ -1909,7 +1997,7 @@ pub(super) fn has_pending_agy_async_steps_with_stopped(
     }
     let slice = &steps[pre_turn_steps..];
     let mut sub_ids: Vec<String> = Vec::new();
-    let mut bg_ids: Vec<(String, Option<String>)> = Vec::new();
+    let mut bg_ids: Vec<(String, String, Option<String>)> = Vec::new();
     let mut unbound_spawn_calls: usize = 0;
     let mut reported_sub: HashMap<String, usize> = HashMap::new();
     let mut reported_bg: HashMap<String, usize> = HashMap::new();
@@ -1960,12 +2048,12 @@ pub(super) fn has_pending_agy_async_steps_with_stopped(
                     && call.as_ref().is_none_or(|(n, _)| is_agy_bg_tool(n))
                 {
                     if let Some(parsed) = parse_agy_bg_task(content) {
-                        let (_, is_daemon, timer_cond, _) = match call {
+                        let (kind, is_daemon, timer_cond, _) = match call {
                             Some((name, args)) => agy_bg_meta(&name, &args, &parsed.description),
                             None => agy_bg_meta("", &Value::Null, &parsed.description),
                         };
-                        if !is_daemon && !bg_ids.iter().any(|(id, _)| id == &parsed.id) {
-                            bg_ids.push((parsed.id, timer_cond));
+                        if !is_daemon && !bg_ids.iter().any(|(id, _, _)| id == &parsed.id) {
+                            bg_ids.push((parsed.id, kind, timer_cond));
                         }
                     }
                 } else if let Some(notice) = parse_agy_manage_task_terminal(
@@ -2001,12 +2089,21 @@ pub(super) fn has_pending_agy_async_steps_with_stopped(
                                 reported_bg.insert(id.clone(), idx);
                             }
                             AgyTaskNotice::Message { sender: s_id, .. } => {
-                                reported_bg.insert(s_id.clone(), idx);
+                                // Only one-shot `schedule` timers settle via plain message notices;
+                                // `run_command` / `run_workflow` can emit non-terminal progress notices
+                                // (e.g. `NotificationTimeoutSeconds`: "Background command is still running after Ns")
+                                // and only finish via `Finished` / `Canceled`.
+                                if bg_ids.iter().any(|(id, kind, _)| id == s_id && kind == "timer") {
+                                    reported_bg.insert(s_id.clone(), idx);
+                                }
                             }
                         }
                         if sender != "system" {
-                            for (bg_id, timer_cond) in &bg_ids {
-                                if timer_cond.as_deref() == Some("any") || timer_cond.as_deref() == Some(sender) {
+                            for (bg_id, _, timer_cond) in &bg_ids {
+                                if bg_id != sender
+                                    && (timer_cond.as_deref() == Some("any")
+                                        || timer_cond.as_deref() == Some(sender))
+                                {
                                     canceled_bg.insert(bg_id.clone());
                                 }
                             }
@@ -2037,7 +2134,7 @@ pub(super) fn has_pending_agy_async_steps_with_stopped(
             return true;
         }
     }
-    for (bg_id, _) in &bg_ids {
+    for (bg_id, _, _) in &bg_ids {
         if canceled_bg.contains(bg_id) {
             continue;
         }
@@ -2154,7 +2251,7 @@ pub(super) fn settle_bg_tasks_with_notice(
                 }
                 settled = true;
             }
-            AgyTaskNotice::Message { sender: s, output } if !from_manage_task && t.id == *s => {
+            AgyTaskNotice::Message { sender: s, output } if !from_manage_task && t.id == *s && t.kind == "timer" => {
                 t.done = true;
                 t.reported_at_step = step_idx;
                 let truncated = crate::util::truncate(output, 64 * 1024);
@@ -2172,6 +2269,7 @@ pub(super) fn settle_bg_tasks_with_notice(
             _ => {
                 if !from_manage_task
                     && sender != "system"
+                    && t.id != sender
                     && (t.timer_cond.as_deref() == Some("any") || t.timer_cond.as_deref() == Some(sender))
                 {
                     t.done = true;
@@ -3043,9 +3141,11 @@ fn flush_ready_calls_with<'a>(
     pending_calls: &mut HashMap<String, AgyPendingCall>,
     out: &mut AgyOut,
     force_all: bool,
+    require_parent_report: bool,
 ) {
+    let is_ready = |t: &AgySubagentTracker| t.done && (!require_parent_report || t.reported_at_step.is_some());
     let trackers: Vec<&AgySubagentTracker> = order.iter().filter_map(|sid| get(sid)).collect();
-    let all_done = !trackers.is_empty() && trackers.iter().all(|t| t.done);
+    let all_done = !trackers.is_empty() && trackers.iter().all(|t| is_ready(t));
     let combined: String = trackers
         .into_iter()
         .map(subagent_summary_text)
@@ -3056,7 +3156,7 @@ fn flush_ready_calls_with<'a>(
     for (call_id, call) in pending_calls.iter() {
         if let Some(target) = call.target_subagent.as_deref() {
             if let Some(t) = get(target) {
-                if force_all || t.done {
+                if force_all || is_ready(t) {
                     let output = if t.stopped {
                         String::new()
                     } else {
@@ -3111,6 +3211,7 @@ pub(super) fn flush_ready_pending_calls(watch: &mut AgyWatch, force_all: bool) {
         &mut watch.pending_calls,
         &mut watch.out,
         force_all,
+        false,
     );
 }
 
@@ -3569,6 +3670,282 @@ pub(super) fn discover_agy_prompt_subagents(
     added
 }
 
+fn agy_prompt_scan_start(agy: &AgyState, steps: &[Value]) -> usize {
+    let user_steps = steps
+        .iter()
+        .enumerate()
+        .skip(agy.pre_turn_steps)
+        .filter(|(_, s)| s["type"].as_str() == Some("USER_INPUT"));
+    if !agy.prompt_text.is_empty() {
+        if let Some((idx, _)) = user_steps
+            .clone()
+            .find(|(_, s)| user_echo_matches(s["content"].as_str().unwrap_or(""), &agy.prompt_text))
+        {
+            return idx + 1;
+        }
+    }
+    if let Some((idx, _)) = user_steps.peekable().next() {
+        return idx + 1;
+    }
+    if agy.await_prompt_user_input {
+        return steps.len();
+    }
+    agy.pre_turn_steps
+}
+
+fn step_matches_flushed_exact(s: &Value, rem: &str) -> bool {
+    if !agy_step_settled(s) {
+        return false;
+    }
+    match s["type"].as_str().unwrap_or("") {
+        "PLANNER_RESPONSE" => {
+            let c = s["content"].as_str().map(str::trim).unwrap_or("");
+            !c.is_empty() && c == rem
+        }
+        "ERROR_MESSAGE" => {
+            let raw = s["content"].as_str().map(str::trim).unwrap_or("");
+            let clean = raw.strip_prefix("Error:").map(str::trim).unwrap_or(raw);
+            !clean.is_empty() && (raw == rem || clean == rem)
+        }
+        _ => false,
+    }
+}
+
+enum FlushedMatch {
+    Exact(usize),
+    Prefix(usize, String),
+    Split(usize, Vec<usize>),
+}
+
+fn match_flushed_text_at(
+    pending: &VecDeque<AgyPendingReplyEntry>,
+    start: usize,
+    rem: &str,
+    steps: &[Value],
+    cursor: usize,
+) -> Option<FlushedMatch> {
+    // 1. Exact match against earliest unconsumed settled PLANNER_RESPONSE or ERROR_MESSAGE.
+    if let Some(idx) = steps
+        .iter()
+        .enumerate()
+        .skip(cursor)
+        .find_map(|(idx, s)| step_matches_flushed_exact(s, rem).then_some(idx))
+    {
+        return Some(FlushedMatch::Exact(idx));
+    }
+
+    // 2. Merged ACP flush covering two or more consecutive settled transcript replies.
+    if let Some((idx, rest)) = steps.iter().enumerate().skip(cursor).find_map(|(idx, s)| {
+        if s["type"].as_str() != Some("PLANNER_RESPONSE") || !agy_step_settled(s) {
+            return None;
+        }
+        let c = s["content"].as_str().map(str::trim).unwrap_or("");
+        if !c.is_empty() {
+            if let Some(after) = rem.strip_prefix(c) {
+                return Some((idx, after.trim_start().to_string()));
+            }
+        }
+        None
+    }) {
+        return Some(FlushedMatch::Prefix(idx, rest));
+    }
+
+    // 3. Split ACP flush (e.g. mid-turn steer split one settled PLANNER_RESPONSE across multiple flushes).
+    if let Some((idx, indices)) = steps.iter().enumerate().skip(cursor).find_map(|(idx, s)| {
+        if s["type"].as_str() != Some("PLANNER_RESPONSE") || !agy_step_settled(s) {
+            return None;
+        }
+        let c = s["content"].as_str().map(str::trim).unwrap_or("");
+        if !c.is_empty() && c.starts_with(rem) {
+            let mut left = c;
+            let mut indices = Vec::new();
+            for pos in start..pending.len() {
+                let AgyPendingReplyEntry::Text(piece) = &pending[pos] else {
+                    continue;
+                };
+                let p = strip_leading_agy_warnings(piece);
+                if p.is_empty() {
+                    indices.push(pos);
+                    continue;
+                }
+                if let Some(after) = left.strip_prefix(p) {
+                    left = after.trim_start();
+                    indices.push(pos);
+                    if left.is_empty() {
+                        return Some((idx, indices));
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        None
+    }) {
+        return Some(FlushedMatch::Split(idx, indices));
+    }
+
+    None
+}
+
+/// Reconcile any live `Seg::Agent` replies (and mid-turn steer boundaries) flushed via ACP against
+/// `steps` to advance the monotonic `flushed_reply_until` cursor, tolerating late-flushed prior
+/// turns, interrupted or split mid-turn steers, merged consecutive replies, non-`DONE` settled
+/// `ERROR_MESSAGE` / `PLANNER_RESPONSE` steps, and omitted `⚠` banners.
+fn advance_flushed_reply_cursor(agy: &mut AgyState, steps: &[Value]) -> usize {
+    let mut cursor = agy_prompt_scan_start(agy, steps).max(agy.flushed_reply_until);
+    while let Some(front) = agy.pending_flushed_replies.front().cloned() {
+        match front {
+            AgyPendingReplyEntry::Steer(steer_text) => {
+                if let Some((u_idx, _)) = steps.iter().enumerate().skip(cursor).find(|(_, s)| {
+                    s["type"].as_str() == Some("USER_INPUT")
+                        && user_echo_matches(s["content"].as_str().unwrap_or(""), &steer_text)
+                }) {
+                    agy.pending_flushed_replies.pop_front();
+                    cursor = u_idx + 1;
+                    continue;
+                }
+            }
+            AgyPendingReplyEntry::Text(raw) => {
+                let rem = strip_leading_agy_warnings(&raw);
+                if rem.is_empty() {
+                    agy.pending_flushed_replies.pop_front();
+                    continue;
+                }
+                if rem.len() != raw.len() {
+                    if let Some(AgyPendingReplyEntry::Text(slot)) =
+                        agy.pending_flushed_replies.front_mut()
+                    {
+                        *slot = rem.to_string();
+                    }
+                    continue;
+                }
+                if let Some(m) =
+                    match_flushed_text_at(&agy.pending_flushed_replies, 0, rem, steps, cursor)
+                {
+                    match m {
+                        FlushedMatch::Exact(idx) => {
+                            agy.pending_flushed_replies.pop_front();
+                            cursor = idx + 1;
+                        }
+                        FlushedMatch::Prefix(idx, rest) => {
+                            cursor = idx + 1;
+                            if rest.is_empty() {
+                                agy.pending_flushed_replies.pop_front();
+                            } else if let Some(AgyPendingReplyEntry::Text(slot)) =
+                                agy.pending_flushed_replies.front_mut()
+                            {
+                                *slot = rest;
+                            }
+                        }
+                        FlushedMatch::Split(idx, indices) => {
+                            for pos in indices.into_iter().rev() {
+                                agy.pending_flushed_replies.remove(pos);
+                            }
+                            cursor = idx + 1;
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+
+        // Head-of-line unblock: if `front` is an orphaned fragment (e.g. a mid-turn steer
+        // interrupted the prior prompt before it settled on disk) and a later steer `USER_INPUT`
+        // or settled reply already landed in `steps[cursor..]`, discard the stalled prefix.
+        let unblock = (1..agy.pending_flushed_replies.len()).find_map(|pos| {
+            match &agy.pending_flushed_replies[pos] {
+                AgyPendingReplyEntry::Steer(steer_text) => steps
+                    .iter()
+                    .enumerate()
+                    .skip(cursor)
+                    .find(|(_, s)| {
+                        s["type"].as_str() == Some("USER_INPUT")
+                            && user_echo_matches(s["content"].as_str().unwrap_or(""), steer_text)
+                    })
+                    .map(|(u_idx, _)| (pos + 1, u_idx + 1)),
+                AgyPendingReplyEntry::Text(raw) => {
+                    let rem = strip_leading_agy_warnings(raw);
+                    if rem.is_empty() {
+                        return None;
+                    }
+                    match_flushed_text_at(&agy.pending_flushed_replies, pos, rem, steps, cursor)
+                        .map(|_| (pos, cursor))
+                }
+            }
+        });
+        if let Some((drop_count, next_cursor)) = unblock {
+            agy.pending_flushed_replies.drain(..drop_count);
+            cursor = cursor.max(next_cursor);
+            continue;
+        }
+
+        break;
+    }
+    agy.flushed_reply_until = agy.flushed_reply_until.max(cursor);
+    agy.flushed_reply_until
+}
+
+/// Return the parent transcript step index of the settled `PLANNER_RESPONSE` matching the current
+/// buffered live `Seg::Agent` reply (`status == "DONE"`, empty `tool_calls`), strictly after the
+/// active turn's `USER_INPUT` and all previously flushed prompt replies (`flushed_reply_until`).
+///
+/// While Antigravity waits inside an open `session/prompt` for long-running background commands or
+/// subagents, no new ACP notification arrives to flush the preceding `agent_message_chunk` segment.
+/// Flushing at its exact transcript step position preserves chronological order relative to both
+/// earlier and later polled `bgTask.*` / subagent notices and avoids leaving a frozen streaming
+/// cursor while background work continues.
+pub(super) fn find_settled_agy_prompt_reply_idx(
+    agy: &mut AgyState,
+    st: &State,
+    steps: &[Value],
+) -> Option<usize> {
+    if !st.prompting || st.loading || agy.replay.is_some() {
+        return None;
+    }
+    if st.steer_unsupported {
+        agy.pending_flushed_replies
+            .retain(|entry| !matches!(entry, AgyPendingReplyEntry::Steer(_)));
+    }
+    let cursor = advance_flushed_reply_cursor(agy, steps);
+    if !agy.pending_flushed_replies.is_empty() {
+        return None;
+    }
+    let Some((Seg::Agent, _, buf)) = st.seg.as_ref() else {
+        return None;
+    };
+    let trimmed = buf.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    steps
+        .iter()
+        .enumerate()
+        .skip(cursor)
+        .find(|(_, s)| {
+            s["type"].as_str() == Some("PLANNER_RESPONSE")
+                && s["content"].as_str().is_some_and(|c| !c.trim().is_empty())
+        })
+        .filter(|(_, s)| {
+            is_agy_final_reply(s) && s["content"].as_str().map(str::trim) == Some(trimmed)
+        })
+        .map(|(idx, _)| idx)
+}
+
+fn flush_settled_agy_prompt_reply_at(
+    agy: &mut AgyState,
+    st: &mut State,
+    em: &Emitter,
+    idx: usize,
+) -> bool {
+    let Some((Seg::Agent, id, text)) = st.seg.take() else {
+        return false;
+    };
+    agy.last_reply = text.clone();
+    agy.flushed_reply_until = agy.flushed_reply_until.max(idx + 1);
+    em.event(EventBody::AssistantText { id, text });
+    true
+}
+
 pub(super) fn poll_agy_prompt_bg_loaded(
     agy: &mut AgyState,
     st: &mut State,
@@ -3576,27 +3953,33 @@ pub(super) fn poll_agy_prompt_bg_loaded(
     brain_dir: &std::path::Path,
     preloaded_subs: Option<&HashSet<String>>,
 ) {
+    let steps = agy.parent_transcript.steps.clone();
+    if let Some(reply_idx) = find_settled_agy_prompt_reply_idx(agy, st, &steps) {
+        poll_agy_prompt_bg_slice(agy, st, em, brain_dir, preloaded_subs, &steps[..reply_idx], true);
+        flush_settled_agy_prompt_reply_at(agy, st, em, reply_idx);
+        poll_agy_prompt_bg_slice(agy, st, em, brain_dir, preloaded_subs, &steps, false);
+    } else {
+        poll_agy_prompt_bg_slice(agy, st, em, brain_dir, preloaded_subs, &steps, false);
+    }
+}
+
+fn poll_agy_prompt_bg_slice(
+    agy: &mut AgyState,
+    st: &mut State,
+    em: &Emitter,
+    brain_dir: &std::path::Path,
+    preloaded_subs: Option<&HashSet<String>>,
+    steps: &[Value],
+    pre_reply_slice: bool,
+) {
     let Some(parent_sid) = st.session_id.clone() else {
         return;
     };
-    let steps = agy.parent_transcript.steps.clone();
-    let bg_added = discover_agy_bg_from_steps(agy, st, &steps);
-    let sub_added = discover_agy_prompt_subagents(agy, st, &steps, brain_dir);
+    let bg_added = discover_agy_bg_from_steps(agy, st, steps);
+    let sub_added = discover_agy_prompt_subagents(agy, st, steps, brain_dir);
 
     let mut out = vec![];
     let mut sub_progressed = false;
-    let stall_check = st.perm != "bypass";
-    for sub_id in agy.prompt_sub_order.clone() {
-        if let Some(tracker) = agy.prompt_subs.get_mut(&sub_id) {
-            let preloaded = preloaded_subs.is_some_and(|set| set.contains(&sub_id));
-            sub_progressed |= poll_agy_subagent_tracker(tracker, &sub_id, &parent_sid, brain_dir, preloaded, stall_check, &mut out);
-        }
-    }
-    for (sub_id, tracker) in &mut agy.carry.subs {
-        let preloaded = preloaded_subs.is_some_and(|set| set.contains(sub_id));
-        sub_progressed |= poll_agy_subagent_tracker(tracker, sub_id, &parent_sid, brain_dir, preloaded, stall_check, &mut out);
-    }
-
     let mut bg_settled = false;
     for (idx, step) in steps.iter().enumerate().skip(agy.pre_turn_steps) {
         if !is_agy_system(step) || step["status"].as_str() != Some("DONE") {
@@ -3606,9 +3989,11 @@ pub(super) fn poll_agy_prompt_bg_loaded(
         for sub_id in &agy.prompt_sub_order {
             if content.contains(&format!("sender={sub_id} ")) || content.contains(&format!("sender={sub_id}\n")) {
                 if let Some(tracker) = agy.prompt_subs.get_mut(sub_id) {
+                    let was_done = tracker.done;
                     if !tracker.stopped {
                         tracker.done = true;
                     }
+                    sub_progressed |= !was_done && tracker.done;
                     tracker.reported_at_step = Some(tracker.reported_at_step.map_or(idx, |p| p.max(idx)));
                     if tracker.reply.is_none() {
                         tracker.reply = extract_system_message_content(content);
@@ -3618,9 +4003,11 @@ pub(super) fn poll_agy_prompt_bg_loaded(
         }
         for (sub_id, tracker) in &mut agy.carry.subs {
             if content.contains(&format!("sender={sub_id} ")) || content.contains(&format!("sender={sub_id}\n")) {
+                let was_done = tracker.done;
                 if !tracker.stopped {
                     tracker.done = true;
                 }
+                sub_progressed |= !was_done && tracker.done;
                 tracker.reported_at_step = Some(tracker.reported_at_step.map_or(idx, |p| p.max(idx)));
                 if tracker.reply.is_none() {
                     tracker.reply = extract_system_message_content(content);
@@ -3636,11 +4023,30 @@ pub(super) fn poll_agy_prompt_bg_loaded(
         &mut agy.bg_tasks,
         &mut agy.carry.bg_tasks,
         &mut agy.seen_system_steps,
-        &steps,
+        steps,
         agy.pre_turn_steps,
         &mut out,
         true,
     );
+
+    // During a pre-reply slice, only poll/settle subagents whose parent SYSTEM_MESSAGE already
+    // arrived before `reply_idx`; leave transcript-only completions to the post-reply full slice so
+    // their notices do not jump ahead of an interim waiting reply.
+    let stall_check = st.perm != "bypass";
+    for sub_id in agy.prompt_sub_order.clone() {
+        if let Some(tracker) = agy.prompt_subs.get_mut(&sub_id) {
+            if !pre_reply_slice || tracker.reported_at_step.is_some() {
+                let preloaded = preloaded_subs.is_some_and(|set| set.contains(&sub_id));
+                sub_progressed |= poll_agy_subagent_tracker(tracker, &sub_id, &parent_sid, brain_dir, preloaded, stall_check, &mut out);
+            }
+        }
+    }
+    for (sub_id, tracker) in &mut agy.carry.subs {
+        if !pre_reply_slice || tracker.reported_at_step.is_some() {
+            let preloaded = preloaded_subs.is_some_and(|set| set.contains(sub_id));
+            sub_progressed |= poll_agy_subagent_tracker(tracker, sub_id, &parent_sid, brain_dir, preloaded, stall_check, &mut out);
+        }
+    }
 
     for sub_id in &agy.prompt_sub_order {
         if let Some(tracker) = agy.prompt_subs.get_mut(sub_id) {
@@ -3649,12 +4055,14 @@ pub(super) fn poll_agy_prompt_bg_loaded(
                     tracker.desc = c.desc.clone();
                 }
             }
-            if tracker.done && !tracker.announced {
+            if tracker.done && !tracker.announced && (!pre_reply_slice || tracker.reported_at_step.is_some()) {
                 tracker.announced = true;
                 let name = if tracker.desc.is_empty() { sub_id.chars().take(8).collect() } else { tracker.desc.clone() };
                 out.push(crate::adapters::bg_task_event_with_id("completed", &name, true, Some(sub_id)));
             }
-            sync_agy_subagent_meta(em, sub_id, tracker);
+            if !pre_reply_slice || tracker.reported_at_step.is_some() {
+                sync_agy_subagent_meta(em, sub_id, tracker);
+            }
         }
     }
     for (sub_id, tracker) in &mut agy.carry.subs {
@@ -3663,12 +4071,14 @@ pub(super) fn poll_agy_prompt_bg_loaded(
                 tracker.desc = c.desc.clone();
             }
         }
-        if tracker.done && !tracker.announced {
+        if tracker.done && !tracker.announced && (!pre_reply_slice || tracker.reported_at_step.is_some()) {
             tracker.announced = true;
             let name = if tracker.desc.is_empty() { sub_id.chars().take(8).collect() } else { tracker.desc.clone() };
             out.push(crate::adapters::bg_task_event_with_id("completed", &name, true, Some(sub_id)));
         }
-        sync_agy_subagent_meta(em, sub_id, tracker);
+        if !pre_reply_slice || tracker.reported_at_step.is_some() {
+            sync_agy_subagent_meta(em, sub_id, tracker);
+        }
     }
 
     flush_ready_calls_with(
@@ -3677,6 +4087,7 @@ pub(super) fn poll_agy_prompt_bg_loaded(
         &mut agy.pending_calls,
         &mut out,
         false,
+        pre_reply_slice,
     );
     if !agy.carry.calls.is_empty() {
         let carry_order: Vec<String> = agy.carry.subs.iter().map(|(id, _)| id.clone()).collect();
@@ -3686,6 +4097,7 @@ pub(super) fn poll_agy_prompt_bg_loaded(
             &mut agy.carry.calls,
             &mut out,
             false,
+            pre_reply_slice,
         );
     }
 
@@ -5014,6 +5426,9 @@ impl super::dialect::AcpDialect for AntigravityDialect {
     ) -> Option<Value> {
         // Concurrent `session/prompt`: Antigravity yields the earlier prompt and transfers live
         // turn ownership without cancelling running tools. Do NOT reset active turn / AgyWatch / background tracking.
+        self.state
+            .pending_flushed_replies
+            .push_back(AgyPendingReplyEntry::Steer(next.text.trim().to_string()));
         let blocks = super::build_prompt_blocks(st, em, &next, false);
         let req = st.req(
             Pending::Prompt,
@@ -5033,6 +5448,9 @@ impl super::dialect::AcpDialect for AntigravityDialect {
     ) -> Option<Value> {
         self.state.prompt_gen = self.state.prompt_gen.wrapping_add(1);
         self.state.last_reply.clear();
+        self.state.prompt_text = p.text.trim().to_string();
+        self.state.pending_flushed_replies.clear();
+        self.state.await_prompt_user_input = false;
         self.state.compact = None;
         self.state.pending_calls.clear();
         self.state.send_baselines.clear();
@@ -5068,9 +5486,11 @@ impl super::dialect::AcpDialect for AntigravityDialect {
             pre_steps.len()
         };
         self.state.pre_turn_steps = pre_turn_steps;
+        self.state.flushed_reply_until = pre_turn_steps;
         self.state.prompt_discover_step = pre_turn_steps;
         self.state.wake_from = pre_turn_steps;
         if let Some(mut pf) = self.state.pending_flush.take() {
+            self.state.await_prompt_user_input = true;
             if let Some(usage) = flush_agy_pending_usage(&mut pf, &pre_steps, pre_steps.len()) {
                 em.event(EventBody::Usage { usage });
             }
@@ -5240,6 +5660,12 @@ impl super::dialect::AcpDialect for AntigravityDialect {
 
     fn on_agent_reply_flushed(&mut self, text: &str) {
         self.state.last_reply = text.to_string();
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            self.state
+                .pending_flushed_replies
+                .push_back(AgyPendingReplyEntry::Text(trimmed.to_string()));
+        }
     }
 
     fn on_user_chunk(&mut self, text: &str) {
@@ -5357,6 +5783,8 @@ impl super::dialect::AcpDialect for AntigravityDialect {
     fn on_prompt_error(&mut self, st: &mut State, em: &Emitter, _out: &mut Vec<Value>) {
         self.state.replay = None;
         self.state.replay_hidden.clear();
+        self.state.pending_flushed_replies.clear();
+        self.state.await_prompt_user_input = false;
         self.state.prompt_subs.clear();
         self.state.prompt_sub_order.clear();
         self.state.prompt_discover_open.clear();
@@ -5388,6 +5816,11 @@ impl super::dialect::AcpDialect for AntigravityDialect {
         let steps_ref = if self.state.enabled {
             self.state.replay = None;
             self.state.replay_hidden.clear();
+            if st.steer_unsupported {
+                self.state
+                    .pending_flushed_replies
+                    .retain(|entry| !matches!(entry, AgyPendingReplyEntry::Steer(_)));
+            }
             let steps = self.state.parent_transcript.steps.clone();
             settle_agy_compactions(&mut self.state, st, spec, em, &steps);
             record_agy_prompt_end(&mut self.state, &steps);
