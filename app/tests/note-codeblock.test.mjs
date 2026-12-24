@@ -5,8 +5,17 @@ import { describe, test } from 'node:test';
 
 const appDir = path.resolve(import.meta.dirname, '..');
 const notesCss = fs.readFileSync(path.join(appDir, 'src', 'styles', 'notes.css'), 'utf8');
-const richEditor = fs.readFileSync(path.join(appDir, 'src', 'components', 'notes', 'RichNoteEditor.tsx'), 'utf8');
-const noteEditor = fs.readFileSync(path.join(appDir, 'src', 'components', 'notes', 'NoteEditor.tsx'), 'utf8');
+const notesDir = path.join(appDir, 'src', 'components', 'notes');
+const richDir = path.join(notesDir, 'rich');
+const richEditor = [
+  fs.readFileSync(path.join(notesDir, 'RichNoteEditor.tsx'), 'utf8'),
+  ...fs
+    .readdirSync(richDir)
+    .filter((f) => /\.(ts|tsx)$/.test(f))
+    .sort()
+    .map((f) => fs.readFileSync(path.join(richDir, f), 'utf8')),
+].join('\n');
+const noteEditor = fs.readFileSync(path.join(notesDir, 'NoteEditor.tsx'), 'utf8');
 
 describe('Notes code block no-wrap and horizontal scroll guardrails', () => {
   test('RichNoteEditor CodeBlockNodeView overrides NodeViewContent default pre-wrap inline style', () => {

@@ -553,7 +553,11 @@ describe('full-stack protocol & type-contract invariants', () => {
     const { body: modBody, byName, byVal } = parseProtoMethods();
     assert.ok(byName.size >= 300, `expected >= 300 proto::methods constants, got ${byName.size}`);
 
-    const server = stripCfgTestItems(read('crates/yi-agentd/src/server.rs'));
+    const serverFiles = fs.existsSync(path.join(REPO_ROOT, 'crates/yi-agentd/src/server.rs'))
+      ? ['crates/yi-agentd/src/server.rs']
+      : walkFiles('crates/yi-agentd/src/server', (r) => r.endsWith('.rs') && !isTestOnlyRust(r));
+    assert.ok(serverFiles.length > 0, 'crates/yi-agentd/src/server must contain production Rust files');
+    const server = serverFiles.map((f) => stripCfgTestItems(read(f))).join('\n');
     const botsCmd = stripCfgTestItems(read('crates/bots/src/engine/commands.rs'));
     const compat = stripCfgTestItems(read('crates/client/src/compat.rs'));
 

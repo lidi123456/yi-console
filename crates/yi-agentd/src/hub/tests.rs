@@ -11087,31 +11087,58 @@ fn hub_contains_zero_concrete_ai_agent_branches() {
         "codex_owners",
         "kiro_owned",
     ];
-    let files = [
+    let mut files: Vec<String> = std::fs::read_dir(&hub_dir)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", hub_dir.display()))
+        .filter_map(|entry| {
+            let path = entry.ok()?.path();
+            if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                return None;
+            }
+            let name = path.file_name()?.to_str()?.to_string();
+            if name == "tests.rs" || name == "chaos_tests.rs" {
+                return None;
+            }
+            Some(name)
+        })
+        .collect();
+    files.sort();
+    for expected in [
         "mod.rs",
+        "browser_sessions.rs",
         "deliver.rs",
         "emit.rs",
         "failover.rs",
         "models.rs",
+        "restore.rs",
         "rewind.rs",
+        "search_stats.rs",
+        "session_ops.rs",
         "terminal.rs",
         "worktree.rs",
-    ];
-    for name in files {
+    ] {
+        assert!(
+            files.iter().any(|f| f.as_str() == expected),
+            "expected production hub module hub/{expected} to exist and be scanned (found {files:?})"
+        );
+    }
+    let mut total_non_empty_lines: usize = 0;
+    for name in &files {
+        let name = name.as_str();
         let content = std::fs::read_to_string(hub_dir.join(name))
             .unwrap_or_else(|e| panic!("failed to read hub/{name}: {e}"));
         let non_test = strip_cfg_test_items(&content);
+        let non_empty_lines = non_test.lines().filter(|l| !l.trim().is_empty()).count();
+        total_non_empty_lines += non_empty_lines;
         if name == "mod.rs" {
-            let non_empty_lines = non_test.lines().filter(|l| !l.trim().is_empty()).count();
             assert!(
-                non_empty_lines > 3000,
+                non_empty_lines > 1000,
                 "hub/mod.rs guard must scan full production code, only scanned {non_empty_lines} lines"
             );
         }
         let allowed: &[&str] = if name == "models.rs" {
             // Frozen bilingual i18n keys in app/src/locales/{en,zh}/errors.json kept for UI compatibility.
             &["\"model.cursorQueryTimeout\"", "\"model.cursorIncompleteList\""]
-        } else if name == "mod.rs" {
+        } else if name == "mod.rs" || name == "browser_sessions.rs" {
             // Non-agent browser side-chat feature identifiers ("Ask AI Copilot").
             &["ensure_copilot_browser", "is_browser_copilot", "needs_copilot_sync"]
         } else if name == "deliver.rs" {
@@ -11127,6 +11154,10 @@ fn hub_contains_zero_concrete_ai_agent_branches() {
             allowed,
         );
     }
+    assert!(
+        total_non_empty_lines > 7000,
+        "hub/*.rs guard must scan full production code across all hub modules, only scanned {total_non_empty_lines} lines"
+    );
 }
 
 #[test]

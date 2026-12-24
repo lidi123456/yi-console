@@ -376,7 +376,15 @@ describe('sidebarRail pure helpers', () => {
 
   test('rail drawer-collapse toggle is removed while Notes auto-rail and legacy storage cleanup remain intact', () => {
     const appDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-    const sidebarSrc = fs.readFileSync(path.join(appDir, 'src/components/Sidebar.tsx'), 'utf8');
+    const sidebarDir = path.join(appDir, 'src/components/sidebar');
+    const sidebarSrc = [
+      fs.readFileSync(path.join(appDir, 'src/components/Sidebar.tsx'), 'utf8'),
+      ...fs
+        .readdirSync(sidebarDir)
+        .filter((f) => /\.(ts|tsx)$/.test(f))
+        .sort()
+        .map((f) => fs.readFileSync(path.join(sidebarDir, f), 'utf8')),
+    ].join('\n');
     const sidebarCss = fs.readFileSync(path.join(appDir, 'src/styles/sidebar.css'), 'utf8');
     const enSidebar = JSON.parse(fs.readFileSync(path.join(appDir, 'src/locales/en/sidebar.json'), 'utf8'));
     const zhSidebar = JSON.parse(fs.readFileSync(path.join(appDir, 'src/locales/zh/sidebar.json'), 'utf8'));
