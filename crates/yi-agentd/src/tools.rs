@@ -189,17 +189,40 @@ fn collect_rc_stamps(home: &Path, system_paths: &[&Path]) -> Vec<ShellRcStamp> {
 }
 
 #[cfg(any(unix, test))]
+const MAX_CACHED_PATH_LEN: usize = 64 * 1024;
+#[cfg(any(unix, test))]
+const MAX_SHELL_PATH_CACHE_FILE_BYTES: u64 = 128 * 1024;
+
+#[cfg(any(unix, test))]
+fn is_safe_cached_path(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= MAX_CACHED_PATH_LEN
+        && !s.bytes().any(|b| matches!(b, b'\0' | b'\n' | b'\r'))
+}
+
+#[cfg(any(unix, test))]
 fn read_shell_path_cache(
     cache_file: &Path,
     shell: &str,
     stamps: &[ShellRcStamp],
 ) -> Option<String> {
+    let meta = std::fs::symlink_metadata(cache_file).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_SHELL_PATH_CACHE_FILE_BYTES {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return None;
+        }
+    }
     let raw = std::fs::read(cache_file).ok()?;
     let entry: ShellPathCache = serde_json::from_slice(&raw).ok()?;
     if entry.version == SHELL_PATH_CACHE_VERSION
         && entry.shell == shell
         && entry.stamps == stamps
-        && !entry.path.is_empty()
+        && is_safe_cached_path(&entry.path)
     {
         Some(entry.path)
     } else {
@@ -214,6 +237,9 @@ fn write_shell_path_cache(
     stamps: &[ShellRcStamp],
     path: &str,
 ) {
+    if !is_safe_cached_path(path) {
+        return;
+    }
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let Some(parent) = cache_file.parent() else {
         return;
@@ -347,6 +373,9 @@ fn build_merged_path(#[allow(unused_variables)] login_path: Option<&str>) -> Opt
 }
 
 fn apply_resolved_path(joined: OsString) {
+    if joined.as_encoded_bytes().contains(&0) {
+        return;
+    }
     if let Ok(mut slot) = resolved_path_slot().write() {
         *slot = Some(joined.clone());
     }
@@ -388,7 +417,7 @@ fn apply_refreshed_unix_login_path(
     stamps: &[ShellRcStamp],
     login_path: Option<&str>,
 ) {
-    if let Some(p) = login_path {
+    if let Some(p) = login_path.filter(|p| is_safe_cached_path(p)) {
         write_shell_path_cache(cache_file, shell, stamps, p);
         if let Some(joined) = build_merged_path(Some(p)) {
             apply_resolved_path(joined);
@@ -578,6 +607,14 @@ pub fn effective_env_defaults() -> Vec<(OsString, OsString)> {
 /// Apply resolved `PATH` and (on Unix) hydrated login-shell defaults to `cmd` without mutating
 /// process `std::env`. Call before applying caller-specific `env_remove` / `env` overrides.
 pub fn apply_effective_env(cmd: &mut std::process::Command) {
+    for (k, v) in effective_env_defaults() {
+        cmd.env(k, v);
+    }
+}
+
+/// Apply resolved `PATH` and (on Unix) hydrated login-shell defaults to a `tokio::process::Command`
+/// without mutating process `std::env`. Call before applying caller-specific `env_remove` / `env` overrides.
+pub fn apply_effective_env_tokio(cmd: &mut tokio::process::Command) {
     for (k, v) in effective_env_defaults() {
         cmd.env(k, v);
     }
@@ -1515,6 +1552,70 @@ mod path_tests {
             assert!(
                 updated_dirs.contains(&fresh_bin),
                 "successful refresh must update resolved_path_slot with fresh login PATH: {updated_dirs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_path_cache_rejects_nul_newline_oversized_symlink_and_permissive_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_file = tmp.path().join("shell-path.cache");
+        let stamps = vec![];
+
+        // 1. write_shell_path_cache refuses NUL, LF, CR, empty, and >64 KiB paths.
+        for bad in [
+            "",
+            "/usr/bin\0/evil",
+            "/usr/bin\n/evil",
+            "/usr/bin\r/evil",
+        ] {
+            write_shell_path_cache(&cache_file, "/bin/zsh", &stamps, bad);
+            assert!(!cache_file.exists(), "unsafe PATH {bad:?} must not be cached");
+        }
+        let oversized = "/bin:".repeat(14_000);
+        write_shell_path_cache(&cache_file, "/bin/zsh", &stamps, &oversized);
+        assert!(!cache_file.exists(), "oversized PATH must not be cached");
+
+        // 2. Hand-crafted corrupted cache files containing NUL / newline are rejected on read.
+        for bad_json_path in ["/usr/bin\\u0000/evil", "/usr/bin\\n/evil", "/usr/bin\\r/evil"] {
+            let raw = format!(
+                "{{\"version\":{},\"shell\":\"/bin/zsh\",\"stamps\":[],\"path\":\"{}\"}}",
+                SHELL_PATH_CACHE_VERSION, bad_json_path
+            );
+            std::fs::write(&cache_file, raw.as_bytes()).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&cache_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            assert!(
+                read_shell_path_cache(&cache_file, "/bin/zsh", &stamps).is_none(),
+                "corrupted cache path {bad_json_path} must be rejected"
+            );
+        }
+        let _ = std::fs::remove_file(&cache_file);
+
+        // 3. Valid cache succeeds at 0o600, but symlinked or world/group-accessible cache is rejected on Unix.
+        write_shell_path_cache(&cache_file, "/bin/zsh", &stamps, "/usr/local/bin:/usr/bin");
+        assert_eq!(
+            read_shell_path_cache(&cache_file, "/bin/zsh", &stamps).as_deref(),
+            Some("/usr/local/bin:/usr/bin")
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let sym_cache = tmp.path().join("symlink-shell-path.cache");
+            std::os::unix::fs::symlink(&cache_file, &sym_cache).unwrap();
+            assert!(
+                read_shell_path_cache(&sym_cache, "/bin/zsh", &stamps).is_none(),
+                "symlinked shell-path.cache must be rejected"
+            );
+
+            std::fs::set_permissions(&cache_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(
+                read_shell_path_cache(&cache_file, "/bin/zsh", &stamps).is_none(),
+                "group/world-readable shell-path.cache must be rejected"
             );
         }
     }

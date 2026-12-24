@@ -653,6 +653,7 @@ pub fn run_worktree_hook_with(
         c
     };
 
+    crate::tools::apply_effective_env(&mut cmd);
     cmd.current_dir(&wt_dir)
         .env("YI_ROOT_PATH", &root_str)
         .env("YI_WORKTREE_PATH", &wt_str)

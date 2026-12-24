@@ -3,7 +3,7 @@
 
 use anyhow::Result;
 use serde_json::{json, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use yi_proto::{error_codes, AppError};
 
 const FORGE_TIMEOUT_SECS: u64 = 20;
@@ -83,7 +83,9 @@ fn spawn_bounded_pipe_reader<R: std::io::Read + Send + 'static>(
 }
 
 fn run_cli(cwd: &Path, program: &str, args: &[&str]) -> Result<std::process::Output> {
-    let mut cmd = std::process::Command::new(program);
+    let resolved = crate::tools::which(program).unwrap_or_else(|| PathBuf::from(program));
+    let mut cmd = std::process::Command::new(resolved);
+    crate::tools::apply_effective_env(&mut cmd);
     cmd.args(args)
         .current_dir(cwd)
         .env("GH_PROMPT_DISABLED", "1")

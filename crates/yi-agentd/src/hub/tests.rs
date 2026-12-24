@@ -4484,7 +4484,9 @@ mod attach_tests {
     #[test]
     fn attach_names() {
         let home = crate::paths::ensure_test_home();
-        let _ = std::fs::remove_dir_all(home.join("uploads").join("s1"));
+        let s1_uploads = home.join("uploads").join("s1");
+        let _ = std::fs::remove_dir_all(&s1_uploads);
+        let scratch = tempfile::tempdir().unwrap();
         let a = crate::hub::attach_file("s1", "../my notes.txt", "aGk=").unwrap();
         let b = crate::hub::attach_file("s1", "my notes.txt", "aGk=").unwrap();
         let (a, b) = (a["path"].as_str().unwrap().to_string(), b["path"].as_str().unwrap().to_string());
@@ -4494,7 +4496,7 @@ mod attach_tests {
         // Chunked upload: later chunks append to the end; files outside the directory or nonexistent files are refused
         crate::hub::attach_append("s1", &a, "IHRoZXJl").unwrap();
         assert_eq!(std::fs::read_to_string(&a).unwrap(), "hi there");
-        let outside = home.join("x.txt");
+        let outside = scratch.path().join("x.txt");
         std::fs::write(&outside, "x").unwrap();
         assert!(crate::hub::attach_append("s1", &outside.display().to_string(), "aGk=").is_err());
         assert!(crate::hub::attach_append("s2", &a, "aGk=").is_err());
@@ -4502,7 +4504,7 @@ mod attach_tests {
         assert!(crate::hub::attach_append("s1", &gone, "aGk=").is_err());
         #[cfg(unix)]
         {
-            let target = home.join("secret-target.txt");
+            let target = scratch.path().join("secret-target.txt");
             std::fs::write(&target, "untouched").unwrap();
             let sym = std::path::Path::new(&a).parent().unwrap().join("evil-link.txt");
             std::os::unix::fs::symlink(&target, &sym).unwrap();
@@ -4518,7 +4520,7 @@ mod attach_tests {
             );
             assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched");
         }
-        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&s1_uploads);
     }
 
     #[test]

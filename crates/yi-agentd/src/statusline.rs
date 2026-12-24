@@ -272,18 +272,19 @@ fn payload(info: &SessionInfo, git: Option<&Value>, agent: Option<&dyn crate::ag
 
 /// On Windows, Claude's statusLine command runs in Git Bash as Claude Code does; our own commands use cmd
 fn shell(cmd: &str, bash: bool) -> tokio::process::Command {
-    if cfg!(windows) {
+    let mut out = if cfg!(windows) {
         if let Some(b) = bash.then(git_bash).flatten() {
             let mut c = tokio::process::Command::new(b);
             c.args(["-c", cmd]);
-            return c;
+            c
+        } else {
+            #[allow(unused_mut)]
+            let mut c = tokio::process::Command::new("cmd");
+            // Pass it to cmd as is, without Rust adding backslashes to quotes per C runtime rules (cmd doesn't understand them)
+            #[cfg(windows)]
+            c.raw_arg(format!("/D /S /C \"{cmd}\""));
+            c
         }
-        #[allow(unused_mut)]
-        let mut c = tokio::process::Command::new("cmd");
-        // Pass it to cmd as is, without Rust adding backslashes to quotes per C runtime rules (cmd doesn't understand them)
-        #[cfg(windows)]
-        c.raw_arg(format!("/D /S /C \"{cmd}\""));
-        c
     } else {
         let prog = if bash && Path::new("/bin/bash").is_file() {
             "/bin/bash"
@@ -293,7 +294,9 @@ fn shell(cmd: &str, bash: bool) -> tokio::process::Command {
         let mut c = tokio::process::Command::new(prog);
         c.args(["-c", cmd]);
         c
-    }
+    };
+    crate::tools::apply_effective_env_tokio(&mut out);
+    out
 }
 
 /// The bash that ships with Git for Windows (not the WSL bash in System32)
