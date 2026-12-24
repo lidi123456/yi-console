@@ -1,3 +1,6 @@
 {
-  "menu": "菜单"
+  "menu": "菜单",
+  "viewErrorTitle": "页面加载出错",
+  "viewErrorDesc": "当前视图遇到意外错误，你可以点击重试或切换到其他页面。",
+  "viewErrorRetry": "重试"
 }

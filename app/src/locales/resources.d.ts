@@ -437,7 +437,10 @@ export default interface Resources {
     "unsavedBadge": "Unsaved"
   },
   "app": {
-    "menu": "Menu"
+    "menu": "Menu",
+    "viewErrorTitle": "Something went wrong",
+    "viewErrorDesc": "This view ran into an unexpected error. You can retry or switch to another view.",
+    "viewErrorRetry": "Retry"
   },
   "appUpdate": {
     "allowYiConsoleToInstall": "Allow Yi Console to install apps; installing continues when you come back",

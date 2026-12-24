@@ -43,6 +43,7 @@ import {
   computeNoteReplacement,
   pickNearestMatchIndex,
   type NoteFindQuery,
+  type NoteFindState,
 } from './noteSearch';
 import {
   NoteCalloutNode,
@@ -95,6 +96,8 @@ export type {
 } from './rich/types';
 
 const t = getT('notes');
+
+const isLiveEditor = (ed: TiptapEditor | null): ed is TiptapEditor => Boolean(ed && !ed.isDestroyed);
 
 export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorProps>(function RichNoteEditor(
   {
@@ -272,6 +275,12 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
 
   const initialContent = useMemo(() => markdownToTiptapDoc(body), []); // eslint-disable-line react-hooks/exhaustive-deps
   const lastSyncedMdRef = useRef<string>(tiptapDocToMarkdown(initialContent));
+  // Track the exact raw `body` string already represented by the Tiptap document so initial mount
+  // does not trigger a redundant `setContent` when raw Markdown has non-canonical blank lines.
+  const lastSyncedBodyInputRef = useRef<string>(body);
+  // Queue initial focus / heading-jump calls and find queries that fire while `immediatelyRender: false` initializes the editor.
+  const pendingInitActionRef = useRef<((ed: TiptapEditor) => void) | null>(null);
+  const pendingFindRef = useRef<{ query: NoteFindQuery | null; opts?: { jump?: boolean } } | null>(null);
 
   const runSlashItemRef = useRef<(item: SlashCmdItem) => void>(() => {});
   const runWikiItemRef = useRef<(note: NoteMeta) => void>(() => {});
@@ -359,6 +368,9 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
   );
 
   const editor = useEditor({
+    // Prevent Tiptap v3's 1ms constructor `scheduleDestroy()` from destroying the editor before
+    // React 19 `<Suspense>` / `React.lazy` passive effects flush (which leaves `commandManager === null`).
+    immediatelyRender: false,
     extensions: [
       StarterKit.configure({
         codeBlock: false,
@@ -557,6 +569,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
       if (md === lastSyncedMdRef.current) return;
       lastSyncedMdRef.current = md;
       lastEmittedBodyRef.current = md;
+      lastSyncedBodyInputRef.current = md;
       callbacksRef.current.onChangeBody(md);
     },
     onSelectionUpdate({ editor: ed }) {
@@ -660,7 +673,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
     onBlur({ editor: ed }) {
       cancelSelectionReveal();
       window.setTimeout(() => {
-        if (ed.isFocused) return;
+        if (ed.isDestroyed || ed.isFocused) return;
         if (!document.activeElement?.closest('.nw-slash-pop, .note-selection-bar, .nw-tbl-ctrl, .nw-prosemirror')) {
           setMenu(null);
           dismissSelectionBar();
@@ -672,7 +685,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
   // Execute a Slash menu item
   const runSlashItem = useCallback(
     (item: SlashCmdItem) => {
-      if (!editor || !menu) return;
+      if (!isLiveEditor(editor) || !menu) return;
       const { from, to } = menu;
       setMenu(null);
       executeSlashCommand(editor, from, to, item, callbacksRef.current);
@@ -683,7 +696,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
 
   const runWikiItem = useCallback(
     (note: NoteMeta) => {
-      if (!editor || !menu) return;
+      if (!isLiveEditor(editor) || !menu) return;
       const { from, to } = menu;
       setMenu(null);
       editor
@@ -702,15 +715,23 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
 
   // Sync external updates (PropertiesPanel, Obsidian disk reload, Undo/Restore, AI Diff Accept) into Tiptap
   useEffect(() => {
-    if (!editor) return;
-    if (lastEmittedBodyRef.current !== null && body === lastEmittedBodyRef.current) return;
+    if (!isLiveEditor(editor)) return;
+    if (lastEmittedBodyRef.current !== null && body === lastEmittedBodyRef.current) {
+      lastSyncedBodyInputRef.current = body;
+      return;
+    }
     lastEmittedBodyRef.current = null;
+    if (body === lastSyncedBodyInputRef.current) return;
     const currentMd = tiptapDocToMarkdown(editor.getJSON() as MdNode);
-    if (currentMd.trimEnd() === body.trimEnd()) return;
+    if (currentMd.trimEnd() === body.trimEnd()) {
+      lastSyncedBodyInputRef.current = body;
+      return;
+    }
     externalSyncRef.current = true;
     try {
       const parsed = markdownToTiptapDoc(body);
       lastSyncedMdRef.current = tiptapDocToMarkdown(parsed);
+      lastSyncedBodyInputRef.current = body;
       editor.commands.setContent(parsed, { emitUpdate: false });
       cancelTableLeave();
       setTableHover(null);
@@ -726,7 +747,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
 
   // Sync readOnly <-> editable in place without unmounting ProseMirror (zero layout/scroll jump)
   useEffect(() => {
-    if (!editor || editor.isDestroyed) return;
+    if (!isLiveEditor(editor)) return;
     if (editor.isEditable !== !readOnly) {
       editor.setEditable(!readOnly, false);
     }
@@ -754,9 +775,36 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
     }
   }, [editor, readOnly, dismissSelectionBar, cancelTableLeave, setWikiPreview]);
 
-  // Report initial history state on mount
+  const applyFindQuery = useCallback(
+    (ed: TiptapEditor, query: NoteFindQuery | null, opts?: { jump?: boolean }): NoteFindState => {
+      const tr = ed.state.tr.setMeta(findPluginKey, {
+        type: 'setQuery',
+        query,
+        anchor: ed.state.selection.from,
+      } satisfies FindPluginAction);
+      ed.view.dispatch(tr);
+      const summary = syncFindStateFromEditor(ed);
+      if (opts?.jump !== false && summary.total > 0) {
+        scrollActiveFindIntoView(rootRef.current);
+      }
+      return summary;
+    },
+    [syncFindStateFromEditor],
+  );
+
+  // Report initial history state and flush any queued initial focus/heading jump or find query once the editor mounts
   useEffect(() => {
-    if (!editor) return;
+    if (!isLiveEditor(editor)) return;
+    if (pendingInitActionRef.current) {
+      const action = pendingInitActionRef.current;
+      pendingInitActionRef.current = null;
+      action(editor);
+    }
+    if (pendingFindRef.current) {
+      const pending = pendingFindRef.current;
+      pendingFindRef.current = null;
+      applyFindQuery(editor, pending.query, pending.opts);
+    }
     if (readOnlyRef.current) {
       callbacksRef.current.onHistoryChange?.({ canUndo: false, canRedo: false });
       return;
@@ -765,95 +813,16 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
       canUndo: editor.can().undo(),
       canRedo: editor.can().redo(),
     });
-  }, [editor]);
+  }, [editor, applyFindQuery]);
 
   // Imperative controls for parent NoteEditor / NotesView (Undo/Redo toolbar, Whiteboard insert, Title Enter)
   useImperativeHandle(
     ref,
-    () => ({
-      focusStart() {
-        editor?.commands.focus('start');
-      },
-      focusEditor() {
-        editor?.commands.focus();
-      },
-      undo() {
-        editor?.chain().focus().undo().run();
-      },
-      redo() {
-        editor?.chain().focus().redo().run();
-      },
-      insertWhiteboard(wbSrc: string, alt: string, range?: { from: number; to: number }) {
-        if (!editor) return;
-        const pos = range ? Math.min(range.from, editor.state.doc.content.size) : editor.state.selection.to;
-        editor
-          .chain()
-          .focus()
-          .insertContentAt(pos, [
-            { type: 'noteWhiteboard', attrs: { src: wbSrc, alt, wiki: false } },
-            { type: 'paragraph' },
-          ])
-          .run();
-      },
-      deleteWhiteboardBySrc(wbSrc: string) {
-        if (!editor) return;
-        let found: { from: number; to: number } | null = null;
-        editor.state.doc.descendants((node, pos) => {
-          if (found) return false;
-          if (node.type.name === 'noteWhiteboard' && String(node.attrs.src ?? '') === wbSrc) {
-            found = { from: pos, to: pos + node.nodeSize };
-            return false;
-          }
-        });
-        if (found) {
-          editor.chain().focus().deleteRange(found).run();
-        }
-      },
-      replaceNodeWithWhiteboard(pos: number, wbSrc: string, alt: string, expectedMermaidCode?: string) {
-        if (!editor) return;
-        const { state, view } = editor;
-        const boardType = state.schema.nodes.noteWhiteboard;
-        const paraType = state.schema.nodes.paragraph;
-        if (!boardType) return;
-        const boardNode = boardType.create({ src: wbSrc, alt, wiki: false });
-
-        let targetPos: number | null = null;
-        let targetSize = 0;
-        const direct = pos >= 0 && pos <= state.doc.content.size ? state.doc.nodeAt(pos) : null;
-        if (
-          direct &&
-          direct.type.name === 'noteMermaid' &&
-          (expectedMermaidCode === undefined || String(direct.attrs.code ?? '') === expectedMermaidCode)
-        ) {
-          targetPos = pos;
-          targetSize = direct.nodeSize;
-        } else if (expectedMermaidCode !== undefined) {
-          state.doc.descendants((node, p) => {
-            if (targetPos !== null) return false;
-            if (node.type.name === 'noteMermaid' && String(node.attrs.code ?? '') === expectedMermaidCode) {
-              targetPos = p;
-              targetSize = node.nodeSize;
-              return false;
-            }
-          });
-        }
-
-        if (targetPos !== null) {
-          const tr = state.tr.replaceWith(targetPos, targetPos + targetSize, boardNode);
-          view.dispatch(tr.scrollIntoView());
-          view.focus();
-        } else {
-          const content = paraType ? [boardNode, paraType.create()] : [boardNode];
-          const tr = state.tr.insert(state.selection.to, content);
-          view.dispatch(tr.scrollIntoView());
-          view.focus();
-        }
-      },
-      jumpToHeadingIndex(headingIndex: number) {
-        if (!editor) return;
+    () => {
+      const scrollHeading = (ed: TiptapEditor, headingIndex: number) => {
         let seen = 0;
         let targetPos: number | null = null;
-        editor.state.doc.descendants((node, pos) => {
+        ed.state.doc.descendants((node, pos) => {
           if (targetPos !== null) return false;
           if (node.type.name === 'heading') {
             if (seen === headingIndex) {
@@ -864,135 +833,227 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
           }
         });
         if (targetPos !== null) {
-          editor.chain().focus().setTextSelection(targetPos).scrollIntoView().run();
+          ed.chain().focus().setTextSelection(targetPos).scrollIntoView().run();
         }
-      },
-      replaceRangeWithWikilink(from: number, to: number, target: string) {
-        if (!editor) return;
-        const size = editor.state.doc.content.size;
-        const a = Math.max(0, Math.min(from, size));
-        const b = Math.max(a, Math.min(to, size));
-        editor
-          .chain()
-          .focus()
-          .deleteRange({ from: a, to: b })
-          .insertContent({ type: 'noteWikilink', attrs: { target, alias: null } })
-          .run();
-      },
-      getSelectedFindSeed() {
-        if (editor) {
-          const { from, to, empty } = editor.state.selection;
-          if (!empty && to > from) {
-            const text = editor.state.doc.textBetween(from, to, '\n');
-            if (text && !text.includes('\n') && text.length <= 160) return text;
+      };
+
+      return {
+        focusStart() {
+          if (!isLiveEditor(editor)) {
+            pendingInitActionRef.current = (ed) => ed.commands.focus('start');
+            return;
           }
-        }
-        const domSel = window.getSelection();
-        if (
-          domSel &&
-          !domSel.isCollapsed &&
-          rootRef.current &&
-          domSel.anchorNode &&
-          rootRef.current.contains(domSel.anchorNode)
-        ) {
-          const text = domSel.toString();
-          if (text && !text.includes('\n') && text.length <= 160) return text;
-        }
-        return '';
-      },
-      setFindQuery(query: NoteFindQuery | null, opts?: { jump?: boolean }) {
-        if (!editor) return EMPTY_FIND_STATE;
-        const tr = editor.state.tr.setMeta(findPluginKey, {
-          type: 'setQuery',
-          query,
-          anchor: editor.state.selection.from,
-        } satisfies FindPluginAction);
-        editor.view.dispatch(tr);
-        const summary = syncFindStateFromEditor(editor);
-        if (opts?.jump !== false && summary.total > 0) {
-          scrollActiveFindIntoView(rootRef.current);
-        }
-        return summary;
-      },
-      findStep(delta: 1 | -1) {
-        if (!editor) return EMPTY_FIND_STATE;
-        const cur = findPluginKey.getState(editor.state);
-        if (!cur || !cur.matches.length) return summarizeFindPlugin(cur, readOnlyRef.current);
-        const base = cur.current >= 0 ? cur.current : delta > 0 ? -1 : 0;
-        const nextIdx = ((base + delta) % cur.matches.length + cur.matches.length) % cur.matches.length;
-        const tr = editor.state.tr.setMeta(findPluginKey, { type: 'setIndex', index: nextIdx } satisfies FindPluginAction);
-        editor.view.dispatch(tr);
-        const summary = syncFindStateFromEditor(editor);
-        scrollActiveFindIntoView(rootRef.current);
-        return summary;
-      },
-      replaceCurrent(query: NoteFindQuery) {
-        if (!editor || readOnlyRef.current || !query.search) {
-          return summarizeFindPlugin(editor ? findPluginKey.getState(editor.state) : undefined, readOnlyRef.current);
-        }
-        const st = findPluginKey.getState(editor.state);
-        if (!st || !st.matches.length) return summarizeFindPlugin(st);
-        const curIdx = st.current >= 0 ? st.current : 0;
-        const curMatch = st.matches[curIdx];
-        if (!curMatch) return summarizeFindPlugin(st);
-        if (curMatch.kind !== 'text') {
-          // Active hit is a Mermaid/Math card: advance to the next editable text match instead of altering diagram source
-          const n = st.matches.length;
-          for (let step = 1; step < n; step++) {
-            const idx = (curIdx + step) % n;
-            if (st.matches[idx].kind === 'text') {
-              editor.view.dispatch(editor.state.tr.setMeta(findPluginKey, { type: 'setIndex', index: idx } satisfies FindPluginAction));
-              const summary = syncFindStateFromEditor(editor);
-              scrollActiveFindIntoView(rootRef.current);
-              return summary;
+          editor.commands.focus('start');
+        },
+        focusEditor() {
+          if (!isLiveEditor(editor)) {
+            pendingInitActionRef.current = (ed) => ed.commands.focus();
+            return;
+          }
+          editor.commands.focus();
+        },
+        undo() {
+          if (!isLiveEditor(editor)) return;
+          editor.chain().focus().undo().run();
+        },
+        redo() {
+          if (!isLiveEditor(editor)) return;
+          editor.chain().focus().redo().run();
+        },
+        insertWhiteboard(wbSrc: string, alt: string, range?: { from: number; to: number }) {
+          if (!isLiveEditor(editor)) return;
+          const pos = range ? Math.min(range.from, editor.state.doc.content.size) : editor.state.selection.to;
+          editor
+            .chain()
+            .focus()
+            .insertContentAt(pos, [
+              { type: 'noteWhiteboard', attrs: { src: wbSrc, alt, wiki: false } },
+              { type: 'paragraph' },
+            ])
+            .run();
+        },
+        deleteWhiteboardBySrc(wbSrc: string) {
+          if (!isLiveEditor(editor)) return;
+          let found: { from: number; to: number } | null = null;
+          editor.state.doc.descendants((node, pos) => {
+            if (found) return false;
+            if (node.type.name === 'noteWhiteboard' && String(node.attrs.src ?? '') === wbSrc) {
+              found = { from: pos, to: pos + node.nodeSize };
+              return false;
+            }
+          });
+          if (found) {
+            editor.chain().focus().deleteRange(found).run();
+          }
+        },
+        replaceNodeWithWhiteboard(pos: number, wbSrc: string, alt: string, expectedMermaidCode?: string) {
+          if (!isLiveEditor(editor)) return;
+          const { state, view } = editor;
+          const boardType = state.schema.nodes.noteWhiteboard;
+          const paraType = state.schema.nodes.paragraph;
+          if (!boardType) return;
+          const boardNode = boardType.create({ src: wbSrc, alt, wiki: false });
+
+          let targetPos: number | null = null;
+          let targetSize = 0;
+          const direct = pos >= 0 && pos <= state.doc.content.size ? state.doc.nodeAt(pos) : null;
+          if (
+            direct &&
+            direct.type.name === 'noteMermaid' &&
+            (expectedMermaidCode === undefined || String(direct.attrs.code ?? '') === expectedMermaidCode)
+          ) {
+            targetPos = pos;
+            targetSize = direct.nodeSize;
+          } else if (expectedMermaidCode !== undefined) {
+            state.doc.descendants((node, p) => {
+              if (targetPos !== null) return false;
+              if (node.type.name === 'noteMermaid' && String(node.attrs.code ?? '') === expectedMermaidCode) {
+                targetPos = p;
+                targetSize = node.nodeSize;
+                return false;
+              }
+            });
+          }
+
+          if (targetPos !== null) {
+            const tr = state.tr.replaceWith(targetPos, targetPos + targetSize, boardNode);
+            view.dispatch(tr.scrollIntoView());
+            view.focus();
+          } else {
+            const content = paraType ? [boardNode, paraType.create()] : [boardNode];
+            const tr = state.tr.insert(state.selection.to, content);
+            view.dispatch(tr.scrollIntoView());
+            view.focus();
+          }
+        },
+        jumpToHeadingIndex(headingIndex: number) {
+          if (!isLiveEditor(editor)) {
+            pendingInitActionRef.current = (ed) => scrollHeading(ed, headingIndex);
+            return;
+          }
+          scrollHeading(editor, headingIndex);
+        },
+        replaceRangeWithWikilink(from: number, to: number, target: string) {
+          if (!isLiveEditor(editor)) return;
+          const size = editor.state.doc.content.size;
+          const a = Math.max(0, Math.min(from, size));
+          const b = Math.max(a, Math.min(to, size));
+          editor
+            .chain()
+            .focus()
+            .deleteRange({ from: a, to: b })
+            .insertContent({ type: 'noteWikilink', attrs: { target, alias: null } })
+            .run();
+        },
+        getSelectedFindSeed() {
+          if (isLiveEditor(editor)) {
+            const { from, to, empty } = editor.state.selection;
+            if (!empty && to > from) {
+              const text = editor.state.doc.textBetween(from, to, '\n');
+              if (text && !text.includes('\n') && text.length <= 160) return text;
             }
           }
-          return summarizeFindPlugin(st);
-        }
-        const matchedText = editor.state.doc.textBetween(curMatch.from, curMatch.to, '\n');
-        const replacement = computeNoteReplacement(matchedText, query, curMatch.matchContext);
-        const tr = editor.state.tr.insertText(replacement, curMatch.from, curMatch.to);
-        editor.view.dispatch(tr);
-        // Position active match on the next hit at or after the replacement end
-        const afterPos = curMatch.from + replacement.length;
-        const refreshed = findPluginKey.getState(editor.state);
-        if (refreshed && refreshed.matches.length > 0) {
-          const nextIdx = pickNearestMatchIndex(refreshed.matches, afterPos);
-          if (nextIdx !== refreshed.current) {
-            editor.view.dispatch(editor.state.tr.setMeta(findPluginKey, { type: 'setIndex', index: nextIdx } satisfies FindPluginAction));
+          const domSel = window.getSelection();
+          if (
+            domSel &&
+            !domSel.isCollapsed &&
+            rootRef.current &&
+            domSel.anchorNode &&
+            rootRef.current.contains(domSel.anchorNode)
+          ) {
+            const text = domSel.toString();
+            if (text && !text.includes('\n') && text.length <= 160) return text;
           }
-        }
-        const summary = syncFindStateFromEditor(editor);
-        if (summary.total > 0) scrollActiveFindIntoView(rootRef.current);
-        return summary;
-      },
-      replaceAll(query: NoteFindQuery) {
-        if (!editor || readOnlyRef.current || !query.search) {
-          return summarizeFindPlugin(editor ? findPluginKey.getState(editor.state) : undefined, readOnlyRef.current);
-        }
-        const st = findPluginKey.getState(editor.state);
-        if (!st || !st.matches.length) return summarizeFindPlugin(st);
-        const textMatches = st.matches.filter((m) => m.kind === 'text');
-        if (!textMatches.length) return summarizeFindPlugin(st);
-        let tr = editor.state.tr;
-        for (let i = textMatches.length - 1; i >= 0; i--) {
-          const m = textMatches[i];
-          const matchedText = editor.state.doc.textBetween(m.from, m.to, '\n');
-          const replacement = computeNoteReplacement(matchedText, query, m.matchContext);
-          tr = tr.insertText(replacement, m.from, m.to);
-        }
-        editor.view.dispatch(tr);
-        const summary = syncFindStateFromEditor(editor);
-        if (summary.total > 0) scrollActiveFindIntoView(rootRef.current);
-        return summary;
-      },
-    }),
-    [editor, syncFindStateFromEditor],
+          return '';
+        },
+        setFindQuery(query: NoteFindQuery | null, opts?: { jump?: boolean }) {
+          if (!isLiveEditor(editor)) {
+            pendingFindRef.current = { query, opts };
+            return EMPTY_FIND_STATE;
+          }
+          pendingFindRef.current = null;
+          return applyFindQuery(editor, query, opts);
+        },
+        findStep(delta: 1 | -1) {
+          if (!isLiveEditor(editor)) return EMPTY_FIND_STATE;
+          const cur = findPluginKey.getState(editor.state);
+          if (!cur || !cur.matches.length) return summarizeFindPlugin(cur, readOnlyRef.current);
+          const base = cur.current >= 0 ? cur.current : delta > 0 ? -1 : 0;
+          const nextIdx = ((base + delta) % cur.matches.length + cur.matches.length) % cur.matches.length;
+          const tr = editor.state.tr.setMeta(findPluginKey, { type: 'setIndex', index: nextIdx } satisfies FindPluginAction);
+          editor.view.dispatch(tr);
+          const summary = syncFindStateFromEditor(editor);
+          scrollActiveFindIntoView(rootRef.current);
+          return summary;
+        },
+        replaceCurrent(query: NoteFindQuery) {
+          if (!isLiveEditor(editor) || readOnlyRef.current || !query.search) {
+            return summarizeFindPlugin(isLiveEditor(editor) ? findPluginKey.getState(editor.state) : undefined, readOnlyRef.current);
+          }
+          const st = findPluginKey.getState(editor.state);
+          if (!st || !st.matches.length) return summarizeFindPlugin(st);
+          const curIdx = st.current >= 0 ? st.current : 0;
+          const curMatch = st.matches[curIdx];
+          if (!curMatch) return summarizeFindPlugin(st);
+          if (curMatch.kind !== 'text') {
+            // Active hit is a Mermaid/Math card: advance to the next editable text match instead of altering diagram source
+            const n = st.matches.length;
+            for (let step = 1; step < n; step++) {
+              const idx = (curIdx + step) % n;
+              if (st.matches[idx].kind === 'text') {
+                editor.view.dispatch(editor.state.tr.setMeta(findPluginKey, { type: 'setIndex', index: idx } satisfies FindPluginAction));
+                const summary = syncFindStateFromEditor(editor);
+                scrollActiveFindIntoView(rootRef.current);
+                return summary;
+              }
+            }
+            return summarizeFindPlugin(st);
+          }
+          const matchedText = editor.state.doc.textBetween(curMatch.from, curMatch.to, '\n');
+          const replacement = computeNoteReplacement(matchedText, query, curMatch.matchContext);
+          const tr = editor.state.tr.insertText(replacement, curMatch.from, curMatch.to);
+          editor.view.dispatch(tr);
+          // Position active match on the next hit at or after the replacement end
+          const afterPos = curMatch.from + replacement.length;
+          const refreshed = findPluginKey.getState(editor.state);
+          if (refreshed && refreshed.matches.length > 0) {
+            const nextIdx = pickNearestMatchIndex(refreshed.matches, afterPos);
+            if (nextIdx !== refreshed.current) {
+              editor.view.dispatch(editor.state.tr.setMeta(findPluginKey, { type: 'setIndex', index: nextIdx } satisfies FindPluginAction));
+            }
+          }
+          const summary = syncFindStateFromEditor(editor);
+          if (summary.total > 0) scrollActiveFindIntoView(rootRef.current);
+          return summary;
+        },
+        replaceAll(query: NoteFindQuery) {
+          if (!isLiveEditor(editor) || readOnlyRef.current || !query.search) {
+            return summarizeFindPlugin(isLiveEditor(editor) ? findPluginKey.getState(editor.state) : undefined, readOnlyRef.current);
+          }
+          const st = findPluginKey.getState(editor.state);
+          if (!st || !st.matches.length) return summarizeFindPlugin(st);
+          const textMatches = st.matches.filter((m) => m.kind === 'text');
+          if (!textMatches.length) return summarizeFindPlugin(st);
+          let tr = editor.state.tr;
+          for (let i = textMatches.length - 1; i >= 0; i--) {
+            const m = textMatches[i];
+            const matchedText = editor.state.doc.textBetween(m.from, m.to, '\n');
+            const replacement = computeNoteReplacement(matchedText, query, m.matchContext);
+            tr = tr.insertText(replacement, m.from, m.to);
+          }
+          editor.view.dispatch(tr);
+          const summary = syncFindStateFromEditor(editor);
+          if (summary.total > 0) scrollActiveFindIntoView(rootRef.current);
+          return summary;
+        },
+      };
+    },
+    [editor, syncFindStateFromEditor, applyFindQuery],
   );
 
   // Refresh syntax-highlight decorations whenever a lazy Lezer grammar finishes loading
   useEffect(() => {
-    if (!editor) return;
+    if (!isLiveEditor(editor)) return;
     return subscribeCodeHighlight(() => {
       if (!editor.isDestroyed) {
         editor.view.dispatch(editor.state.tr.setMeta(codeHighlightPluginKey, true));
@@ -1020,7 +1081,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
 
   // Feishu-style pointer-up reveal (plus touch pointercancel handoff for mobile OS long-press selection)
   useEffect(() => {
-    if (!editor || readOnly) return;
+    if (!isLiveEditor(editor) || readOnly) return;
     const revealSelection = (next: RichSelectionContext | null) => {
       if (next) {
         selectionCtxRef.current = next;
@@ -1086,7 +1147,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
   // Resolve top-level ProseMirror block metadata from an index
   const getTopBlockRange = useCallback(
     (index: number): { pos: number; size: number; type: string } | null => {
-      if (!editor) return null;
+      if (!isLiveEditor(editor)) return null;
       const doc = editor.state.doc;
       if (index < 0 || index >= doc.childCount) return null;
       let pos = 0;
@@ -1099,7 +1160,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
 
   const moveTopBlock = useCallback(
     (fromIndex: number, toIndex: number) => {
-      if (!editor) return;
+      if (!isLiveEditor(editor)) return;
       const doc = editor.state.doc;
       if (fromIndex < 0 || fromIndex >= doc.childCount) return;
       const clampedTo = Math.max(0, Math.min(toIndex, doc.childCount));
@@ -1176,7 +1237,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
 
   const runOnTableCell = useCallback(
     (cellEl: HTMLTableCellElement | null, action: (ed: NonNullable<typeof editor>) => void) => {
-      if (!editor || !cellEl || !cellEl.isConnected) return;
+      if (!isLiveEditor(editor) || !cellEl || !cellEl.isConnected) return;
       cancelTableLeave();
       try {
         const targetDom = cellEl.firstElementChild ?? cellEl;
@@ -1231,7 +1292,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
 
   const handleRootMouseMove = useCallback(
     (e: React.MouseEvent<HTMLDivElement>) => {
-      if (!editor || readOnlyRef.current || dragBlockIdx !== null) return;
+      if (!isLiveEditor(editor) || readOnlyRef.current || dragBlockIdx !== null) return;
       const root = rootRef.current;
       const pm = root?.querySelector<HTMLElement>('.nw-prosemirror');
       if (!root || !pm) return;
@@ -1316,7 +1377,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
   );
 
   const handleAddBlockBelow = useCallback(() => {
-    if (!editor || !hoveredBlock) return;
+    if (!isLiveEditor(editor) || !hoveredBlock) return;
     const range = getTopBlockRange(hoveredBlock.index);
     if (!range) return;
     const insertPos = range.pos + range.size;
@@ -1330,7 +1391,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
 
   const handleOpenBlockMenu = useCallback(
     (e: React.MouseEvent) => {
-      if (!editor || !hoveredBlock) return;
+      if (!isLiveEditor(editor) || !hoveredBlock) return;
       const idx = hoveredBlock.index;
       const range = getTopBlockRange(idx);
       if (!range) return;
@@ -1564,7 +1625,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
         }}
       >
         {/* Notion-style Hover Block Gutter Handle (`+` insert & `⋮⋮` drag/actions; hidden on tables where Feishu handles appear) */}
-        {!readOnly && editor && hoveredBlock && !(hoveredBlock.type === 'table' && tableHover) && (
+        {!readOnly && isLiveEditor(editor) && hoveredBlock && !(hoveredBlock.type === 'table' && tableHover) && (
           <div
             className="nw-block-gutter hide-mobile"
             style={{ top: hoveredBlock.top }}
@@ -1609,7 +1670,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
         )}
 
         {/* Feishu-style Hover Table Controls: edge `+` add row/col strips + subtle row/col pill handles */}
-        {!readOnly && editor && tableHover && (
+        {!readOnly && isLiveEditor(editor) && tableHover && (
           <TableHoverOverlays
             tableHover={tableHover}
             tableHighlight={tableHighlight}
@@ -1623,7 +1684,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
         )}
 
         {/* Compact, non-wrapping Feishu-style floating selection toolbar */}
-        {!readOnly && editor && selectionCtx && (
+        {!readOnly && isLiveEditor(editor) && selectionCtx && (
           <RichSelectionBar
             editor={editor}
             selectionCtx={selectionCtx}

@@ -288,6 +288,28 @@ try {
     await page.mouse.up();
     await page.locator('.note-selection-bar').waitFor({ state: 'visible', timeout: 2000 });
 
+    // Regression for lazy+Suspense mount with non-canonical blank lines (reproduces Welcome.md Tiptap 1ms destroy race)
+    for (const initMode of ['live', 'read']) {
+      await page.goto(`${BASE}/tests/note-live-read-parity.html?mode=${initMode}&nonCanonical=1`);
+      await page.locator('.nw-prosemirror h2').waitFor({ state: 'visible', timeout: 5000 });
+      await page.waitForTimeout(120);
+      assert.equal(await page.locator('.nw-prosemirror').count(), 1, `lazy Suspense mount in ${initMode} mode must render ProseMirror`);
+    }
+
+    // Regression for pendingFindRef: switching Source -> Live and issuing setFindQuery in a single rAF
+    // (before immediatelyRender: false finishes mounting ProseMirror) must replay highlights and onFindStateChange.
+    await page.goto(`${BASE}/tests/note-live-read-parity.html?mode=source`);
+    await page.locator('.cm-editor').waitFor({ state: 'visible', timeout: 5000 });
+    await page.evaluate(() => {
+      window.setFixtureMode('live');
+      window.requestAnimationFrame(() => {
+        window.setFixtureFind('mp-as');
+      });
+    });
+    await page.locator('.nw-prosemirror .nw-find-hit, .nw-prosemirror .nw-find-active').first().waitFor({ state: 'visible', timeout: 5000 });
+    const delayedFindState = await page.evaluate(() => window.getFixtureFindState());
+    assert.ok(delayedFindState.total >= 2, `delayed setFindQuery after Source -> Live must report >= 2 hits, got ${JSON.stringify(delayedFindState)}`);
+
     assert.deepEqual(errors, [], `unexpected page errors: ${errors.join('; ')}`);
     console.log('NOTE_LIVE_READ_PARITY_PASS');
   } finally {

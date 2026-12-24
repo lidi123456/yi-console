@@ -1,3 +1,6 @@
 {
-  "menu": "Menu"
+  "menu": "Menu",
+  "viewErrorTitle": "Something went wrong",
+  "viewErrorDesc": "This view ran into an unexpected error. You can retry or switch to another view.",
+  "viewErrorRetry": "Retry"
 }

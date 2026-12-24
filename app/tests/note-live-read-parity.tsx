@@ -1,17 +1,21 @@
 // Browser E2E fixture verifying 0px visual parity and calm read-only ergonomics across Live <-> Read modes.
-import { useRef, useState } from 'react';
+import { Suspense, lazy, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import '@fontsource-variable/inter';
 import '../src/back';
 import '../src/scrollbars';
 import { Lightbox } from '../src/components/Lightbox';
 import { Overlays, useContextMenu } from '../src/components/Overlay';
-import { NoteEditor, type NoteEditorHandle, type NoteEditorMode } from '../src/components/notes/NoteEditor';
+import type { NoteEditorHandle, NoteEditorMode } from '../src/components/notes/NoteEditor';
 import { PropertiesPanel } from '../src/components/notes/PropertiesPanel';
 import { setLangPref } from '../src/i18n';
 import type { NoteDetail, NoteMeta } from '../src/notes';
 import { setTheme } from '../src/theme';
 import '../src/styles.css';
+
+// Mount NoteEditor through React.lazy + Suspense just like production NoteDocumentPane / NoteTabPane
+// so Tiptap v3 + React 19 async Suspense mount races are always exercised by this E2E suite.
+const NoteEditor = lazy(() => import('../src/components/notes/NoteEditor').then((m) => ({ default: m.NoteEditor })));
 
 const INITIAL_RAW = [
   '---',
@@ -86,6 +90,7 @@ declare global {
     setFixtureTheme?: (t: 'light' | 'dark') => void;
     setFixtureRejectChecks?: (reject: boolean) => void;
     setFixtureFind?: (search: string) => { total: number; replaceable: number };
+    getFixtureFindState?: () => { total: number; replaceable: number };
     getFixtureLog?: () => { toggledChecks: Array<{ line: number; checked: boolean }>; openedLinks: string[] };
   }
 }
@@ -101,14 +106,19 @@ function toggleCheckboxAtLine(raw: string, lineNo: number, checked: boolean): st
 
 function FixtureApp() {
   useContextMenu();
-  const initModeParam = new URLSearchParams(window.location.search).get('mode');
+  const params = new URLSearchParams(window.location.search);
+  const initModeParam = params.get('mode');
   const initialMode: NoteEditorMode =
     initModeParam === 'read' || initModeParam === 'source' ? initModeParam : 'live';
-  const [raw, setRaw] = useState(INITIAL_RAW);
+  const nonCanonical = params.get('nonCanonical') === '1';
+  const [raw, setRaw] = useState(() =>
+    nonCanonical ? INITIAL_RAW.replace('\n\n## 七、', '\n\n\n\n## 七、').replace('\n\n> ', '\n\n\n> ') : INITIAL_RAW,
+  );
   const [mode, setMode] = useState<NoteEditorMode>(initialMode);
   const [rejectChecks, setRejectChecks] = useState(false);
   const [toggledChecks, setToggledChecks] = useState<Array<{ line: number; checked: boolean }>>([]);
   const [openedLinks, setOpenedLinks] = useState<string[]>([]);
+  const [findSummary, setFindSummary] = useState<{ total: number; replaceable: number }>({ total: 0, replaceable: 0 });
   const editorRef = useRef<NoteEditorHandle>(null);
 
   window.setFixtureMode = (m) => setMode(m);
@@ -121,6 +131,7 @@ function FixtureApp() {
     );
     return { total: st?.total ?? 0, replaceable: st?.replaceable ?? 0 };
   };
+  window.getFixtureFindState = () => findSummary;
   window.getFixtureLog = () => ({ toggledChecks, openedLinks });
 
   const detail: NoteDetail = {
@@ -167,21 +178,24 @@ function FixtureApp() {
               readOnly={mode === 'read'}
               onPatch={() => {}}
             />
-            <NoteEditor
-              ref={editorRef}
-              detail={detail}
-              mode={mode}
-              allNotes={[NOTE_META]}
-              allTags={['release', '1m-connections']}
-              onChangeRaw={setRaw}
-              onOpenWikilink={(target) => setOpenedLinks((cur) => [...cur, target])}
-              onToggleReadCheck={(line, checked) => {
-                if (rejectChecks) return false;
-                setToggledChecks((cur) => [...cur, { line, checked }]);
-                setRaw((cur) => toggleCheckboxAtLine(cur, line, checked));
-                return true;
-              }}
-            />
+            <Suspense fallback={null}>
+              <NoteEditor
+                ref={editorRef}
+                detail={detail}
+                mode={mode}
+                allNotes={[NOTE_META]}
+                allTags={['release', '1m-connections']}
+                onChangeRaw={setRaw}
+                onOpenWikilink={(target) => setOpenedLinks((cur) => [...cur, target])}
+                onToggleReadCheck={(line, checked) => {
+                  if (rejectChecks) return false;
+                  setToggledChecks((cur) => [...cur, { line, checked }]);
+                  setRaw((cur) => toggleCheckboxAtLine(cur, line, checked));
+                  return true;
+                }}
+                onFindStateChange={(st) => setFindSummary({ total: st.total, replaceable: st.replaceable })}
+              />
+            </Suspense>
           </div>
         </div>
       </div>

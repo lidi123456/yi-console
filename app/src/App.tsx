@@ -27,6 +27,7 @@ import { QuotaDialogHost } from './homeQuick';
 import { BrowserProfileModalHost } from './components/BrowserProfileModal';
 import { WorktreeSpaceModalHost } from './components/WorktreeSpaceModal';
 import { BatchDeleteModalHost } from './components/BatchDeleteModal';
+import { ViewErrorBoundary } from './components/ViewErrorBoundary';
 import { getT, useLang } from './i18n';
 
 // Route-level and on-demand modal code splitting for modules with zero static consumers outside App.tsx.
@@ -235,9 +236,11 @@ export function App() {
           <TitleBarStatus mobile />
         </div>
         <div className={`main-body view-${view.kind}`}>
-          <Suspense fallback={<div className="page muted" />}>
-            <Main />
-          </Suspense>
+          <ViewErrorBoundary resetKey={view}>
+            <Suspense fallback={<div className="page muted" />}>
+              <Main />
+            </Suspense>
+          </ViewErrorBoundary>
         </div>
       </main>
       </div>
