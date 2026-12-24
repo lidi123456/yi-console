@@ -149,7 +149,7 @@ pub(crate) async fn list_kiro(program: &Path) -> Result<Vec<HistoryEntry>> {
     )
     .into();
     cmd.stdin(std::process::Stdio::null()).kill_on_drop(true);
-    let out = tokio::time::timeout(Duration::from_secs(20), cmd.output()).await??;
+    let out = tokio::time::timeout(Duration::from_secs(20), crate::proctree::output(cmd)).await??;
     let v: Value = serde_json::from_slice(&out.stdout)?;
     let mut res = vec![];
     for group in v.as_array().into_iter().flatten() {

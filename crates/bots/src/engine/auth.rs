@@ -682,7 +682,7 @@ impl Engine {
         {
             cmd.creation_flags(0x0800_0000);
         }
-        let child = cmd.spawn()?;
+        let child = crate::ycp::spawn_tokio(cmd)?;
         let output = tokio::time::timeout(
             std::time::Duration::from_secs(timeout_secs),
             child.wait_with_output(),
@@ -923,7 +923,7 @@ impl Engine {
             cmd.current_dir(&cwd);
         }
 
-        let mut child = cmd.spawn().map_err(|e| {
+        let mut child = crate::ycp::spawn_tokio(cmd).map_err(|e| {
             AppError::coded(
                 error_codes::INTERNAL,
                 "connector.authLaunchFailed",

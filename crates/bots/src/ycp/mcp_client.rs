@@ -1067,10 +1067,9 @@ fn build_stdio_mcp_command(spec: &McpServerRef) -> (String, tokio::process::Comm
 }
 
 async fn stdio_mcp_list_tools(spec: &McpServerRef, timeout: Duration) -> Result<Vec<Value>> {
-    let (prog, mut cmd) = build_stdio_mcp_command(spec);
+    let (prog, cmd) = build_stdio_mcp_command(spec);
     tokio::time::timeout(timeout, async {
-        let mut child = cmd
-            .spawn()
+        let mut child = super::spawn_tokio(cmd)
             .with_context(|| format!("Failed to spawn stdio MCP server `{}` ({prog})", spec.name))?;
         let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("Missing MCP stdin"))?;
         let stdout = child.stdout.take().ok_or_else(|| anyhow!("Missing MCP stdout"))?;
@@ -1151,10 +1150,9 @@ async fn stdio_mcp_roundtrip(
     params: Value,
     timeout: Duration,
 ) -> Result<Value> {
-    let (prog, mut cmd) = build_stdio_mcp_command(spec);
+    let (prog, cmd) = build_stdio_mcp_command(spec);
     tokio::time::timeout(timeout, async {
-        let mut child = cmd
-            .spawn()
+        let mut child = super::spawn_tokio(cmd)
             .with_context(|| format!("Failed to spawn stdio MCP server `{}` ({prog})", spec.name))?;
         let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("Missing MCP stdin"))?;
         let stdout = child.stdout.take().ok_or_else(|| anyhow!("Missing MCP stdout"))?;

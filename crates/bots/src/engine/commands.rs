@@ -1769,7 +1769,9 @@ impl Engine {
             if !cwd.is_empty() {
                 cmd.current_dir(&cwd);
             }
-            match tokio::time::timeout(std::time::Duration::from_secs(18), cmd.output()).await {
+            match tokio::time::timeout(std::time::Duration::from_secs(18), ycp::output_tokio(cmd))
+                .await
+            {
                 Ok(Ok(out)) => {
                     let stdout = String::from_utf8_lossy(&out.stdout);
                     let stderr = String::from_utf8_lossy(&out.stderr);

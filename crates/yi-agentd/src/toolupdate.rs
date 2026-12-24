@@ -355,7 +355,7 @@ async fn run(hub: &Arc<Hub>, agent_id: &AgentId, path: &Path, args: &[String]) -
         publish(hub, agent_id, Some(&l), None, None);
     };
     line(&format!("$ {} {}", path.display(), args.join(" ")));
-    let mut child = cmd.spawn().map_err(|e| {
+    let mut child = crate::proctree::spawn(cmd).map_err(|e| {
         AppError::i18n(
             "toolUpdate.spawnFailed",
             format!("Failed to start update command: {e}"),

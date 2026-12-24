@@ -73,7 +73,7 @@ async fn refresh_pi_bearer_token(settings: &DaemonSettings, provider_id: &str) -
         .kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
-    let child = cmd.spawn().ok()?;
+    let child = crate::proctree::spawn(cmd).ok()?;
     let _tree = crate::proctree::Tree::attach(&child);
     let out = tokio::time::timeout(Duration::from_secs(15), child.wait_with_output())
         .await

@@ -189,7 +189,12 @@ pub fn start_with_registry(
         cmd.env(k, v);
     }
 
-    let mut child = match pair.slave.spawn_command(cmd) {
+    let slave = pair.slave;
+    let mut child = match crate::proctree::run_on_spawner(move || {
+        let res = slave.spawn_command(cmd);
+        drop(slave);
+        res
+    }) {
         Ok(c) => c,
         Err(e) => return em.exited_coded(
             yi_proto::ErrorDetail::new("process.spawnFailed")
@@ -198,7 +203,6 @@ pub fn start_with_registry(
             format!("Failed to start {}: {e}", program.display()),
         ),
     };
-    drop(pair.slave);
     let master = pair.master;
     let mut reader = match master.try_clone_reader() {
         Ok(r) => r,

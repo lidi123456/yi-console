@@ -2345,7 +2345,7 @@ impl Peer {
         {
             command.creation_flags(0x0800_0000);
         }
-        let mut child = command.spawn()?;
+        let mut child = crate::proctree::spawn(command)?;
         let input = child.stdin.take().unwrap();
         let output = BufReader::new(child.stdout.take().unwrap());
         let mut peer = Self {

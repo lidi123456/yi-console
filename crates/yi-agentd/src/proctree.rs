@@ -5,8 +5,131 @@
 //! into its own Job Object with KILL_ON_JOB_CLOSE: killing terminates the job, and closing the handle (drop, or the
 //! daemon dying) takes the whole tree down too.
 //! On Unix the child leads its own process group and we signal the group.
+//! On Linux, long-lived children are spawned from a dedicated immortal OS thread (`yi-proc-spawner`)
+//! so `prctl(PR_SET_PDEATHSIG, ...)` in a child process binds to a parent thread that lives for the
+//! entire daemon lifetime rather than an ephemeral Tokio worker or blocking pool thread.
 
 use tokio::process::{Child, Command};
+
+/// Run `f` on a dedicated immortal OS thread on Linux so any child process spawned inside `f`
+/// inherits a parent thread (`real_parent` TID) that lives for the entire lifetime of this process.
+///
+/// On Linux, `prctl(PR_SET_PDEATHSIG, sig)` triggers when the parent OS thread that executed
+/// `fork`/`clone` terminates — not when the parent process exits. Tokio's multi-threaded runtime
+/// detaches worker threads into the blocking pool whenever `tokio::task::block_in_place` runs, and
+/// those threads exit after `thread_keep_alive` (10 s by default); `spawn_blocking` and short-lived
+/// `std::thread`s are similarly ephemeral. Spawning children from such threads causes any child
+/// using `PR_SET_PDEATHSIG` to receive `SIGTERM`/`SIGKILL` while the daemon is still healthy.
+///
+/// On non-Linux platforms this runs `f` inline.
+pub fn run_on_spawner<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
+    #[cfg(target_os = "linux")]
+    {
+        linux_spawner::run(f)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        f()
+    }
+}
+
+/// Spawn a `tokio::process::Command` from the immortal spawner thread on Linux (entering the
+/// caller's current Tokio runtime handle so stdio pipes and `SIGCHLD` register with the caller's
+/// runtime), or directly on non-Linux platforms.
+pub fn spawn(mut cmd: Command) -> std::io::Result<Child> {
+    #[cfg(target_os = "linux")]
+    {
+        let handle = tokio::runtime::Handle::try_current().ok();
+        run_on_spawner(move || {
+            let _guard = handle.as_ref().map(tokio::runtime::Handle::enter);
+            cmd.spawn()
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        cmd.spawn()
+    }
+}
+
+/// Configure piped stdout/stderr, spawn a `tokio::process::Command` via [`spawn`] (using the
+/// immortal spawner thread on Linux), attach a process-tree guard so the whole tree is cleaned up
+/// on drop/cancellation, and collect its output.
+pub async fn output(mut cmd: Command) -> std::io::Result<std::process::Output> {
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    prepare(&mut cmd);
+    let child = spawn(cmd)?;
+    let _tree = Tree::attach(&child);
+    child.wait_with_output().await
+}
+
+/// Spawn a `std::process::Command` from the immortal spawner thread on Linux, or directly on
+/// non-Linux platforms.
+#[allow(dead_code)]
+pub fn spawn_std(mut cmd: std::process::Command) -> std::io::Result<std::process::Child> {
+    #[cfg(target_os = "linux")]
+    {
+        run_on_spawner(move || cmd.spawn())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        cmd.spawn()
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_spawner {
+    use std::cell::Cell;
+    use std::sync::{mpsc, Mutex, OnceLock};
+
+    type Job = Box<dyn FnOnce() + Send + 'static>;
+
+    thread_local! {
+        static ON_SPAWNER: Cell<bool> = const { Cell::new(false) };
+    }
+
+    fn sender() -> &'static Mutex<mpsc::Sender<Job>> {
+        static TX: OnceLock<Mutex<mpsc::Sender<Job>>> = OnceLock::new();
+        TX.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<Job>();
+            std::thread::Builder::new()
+                .name("yi-proc-spawner".into())
+                .spawn(move || {
+                    ON_SPAWNER.with(|flag| flag.set(true));
+                    while let Ok(job) = rx.recv() {
+                        // Never allow a caller panic to terminate this immortal thread; doing so
+                        // would trigger PR_SET_PDEATHSIG on every child spawned through it.
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                    }
+                })
+                .expect("failed to start Linux process spawner thread");
+            Mutex::new(tx)
+        })
+    }
+
+    pub fn run<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
+        if ON_SPAWNER.with(Cell::get) {
+            return f();
+        }
+        let (done_tx, done_rx) = mpsc::sync_channel::<std::thread::Result<R>>(1);
+        let job: Job = Box::new(move || {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+            let _ = done_tx.send(res);
+        });
+        {
+            let tx = sender().lock().unwrap_or_else(|e| e.into_inner());
+            tx.send(job)
+                .expect("Linux process spawner thread unexpectedly exited");
+        }
+        match done_rx
+            .recv()
+            .expect("Linux process spawner thread dropped reply channel")
+        {
+            Ok(val) => val,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+}
 
 /// Call before spawning
 pub fn prepare(cmd: &mut Command) {
@@ -302,5 +425,170 @@ mod tests {
         assert!(!d.contains(&child.id().unwrap()));
         drop(tree);
         let _ = child.wait().await;
+    }
+
+    #[test]
+    fn run_on_spawner_handles_panic_and_reentrancy() {
+        assert_eq!(run_on_spawner(|| run_on_spawner(|| 42)), 42);
+        let panicked = std::panic::catch_unwind(|| {
+            run_on_spawner(|| -> i32 {
+                panic!("expected spawner test panic");
+            })
+        });
+        assert!(panicked.is_err());
+        assert_eq!(run_on_spawner(|| 99), 99);
+    }
+
+    /// On Linux, a child that arms `PR_SET_PDEATHSIG(SIGTERM)` is killed if its spawning OS thread
+    /// exits. Spawning via `proctree::spawn_std` must bind it to the immortal spawner thread so it
+    /// survives ephemeral caller thread exit.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pdeathsig_child_survives_ephemeral_thread_exit() {
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+        use std::time::{Duration, Instant};
+
+        fn sleep_with_pdeathsig() -> std::process::Command {
+            let mut cmd = std::process::Command::new("sleep");
+            cmd.arg("30")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            prepare_std(&mut cmd);
+            // Safety: `prctl` is async-signal-safe and `PR_SET_PDEATHSIG` survives `execve`.
+            // Pass all 4 variadic `c_ulong` arguments explicitly to satisfy C varargs ABI.
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::prctl(
+                        libc::PR_SET_PDEATHSIG,
+                        libc::SIGTERM as libc::c_ulong,
+                        0 as libc::c_ulong,
+                        0 as libc::c_ulong,
+                        0 as libc::c_ulong,
+                    ) != 0
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            cmd
+        }
+
+        // Negative control: spawning directly on a short-lived thread causes SIGTERM on thread exit.
+        let mut direct_child = std::thread::spawn(|| sleep_with_pdeathsig().spawn().unwrap())
+            .join()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let direct_status = loop {
+            if let Some(st) = direct_child.try_wait().unwrap() {
+                break st;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "negative control child did not receive SIGTERM after spawning thread exited"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(
+            direct_status.signal(),
+            Some(libc::SIGTERM),
+            "expected SIGTERM from PR_SET_PDEATHSIG, got {direct_status:?}"
+        );
+
+        // Positive check: spawning via `proctree::spawn_std` from a short-lived thread survives.
+        let mut protected_child =
+            std::thread::spawn(|| spawn_std(sleep_with_pdeathsig()).unwrap())
+                .join()
+                .unwrap();
+        let tree = Tree::attach_std(&protected_child);
+        let pid = protected_child.id();
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(
+            protected_child.try_wait().unwrap().is_none(),
+            "child spawned via proctree::spawn_std unexpectedly exited after caller thread exited"
+        );
+        assert!(alive(pid), "protected child {pid} should still be alive");
+        drop(tree);
+        let _ = protected_child.wait();
+    }
+
+    /// Regression test for `tokio::task::block_in_place` retiring a Tokio worker thread into the
+    /// blocking pool and exiting after `thread_keep_alive`: a `PR_SET_PDEATHSIG` child spawned via
+    /// `proctree::spawn` must remain alive after the originating Tokio worker retires.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pdeathsig_child_survives_tokio_block_in_place_retirement() {
+        use std::time::{Duration, Instant};
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_keep_alive(Duration::from_millis(50))
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let handle = tokio::spawn(async {
+                let origin_tid = unsafe { libc::syscall(libc::SYS_gettid) };
+                let mut cmd = Command::new("sleep");
+                cmd.arg("30")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true);
+                prepare(&mut cmd);
+                // Safety: `prctl` is async-signal-safe and `PR_SET_PDEATHSIG` survives `execve`.
+                // Pass all 4 variadic `c_ulong` arguments explicitly to satisfy C varargs ABI.
+                unsafe {
+                    cmd.pre_exec(|| {
+                        if libc::prctl(
+                            libc::PR_SET_PDEATHSIG,
+                            libc::SIGTERM as libc::c_ulong,
+                            0 as libc::c_ulong,
+                            0 as libc::c_ulong,
+                            0 as libc::c_ulong,
+                        ) != 0
+                        {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+
+                let mut child = super::spawn(cmd).unwrap();
+                let tree = Tree::attach(&child);
+                let pid = child.id().unwrap();
+
+                // Force this Tokio worker thread out of the core pool and into the blocking pool,
+                // where it exits once `thread_keep_alive` (50 ms) elapses.
+                tokio::task::block_in_place(|| {
+                    std::thread::sleep(Duration::from_millis(10));
+                });
+
+                // Yield so the retired worker returns to the blocking pool and exits.
+                let tid_path = format!("/proc/self/task/{origin_tid}");
+                let retire_deadline = Instant::now() + Duration::from_secs(3);
+                while std::path::Path::new(&tid_path).exists() && Instant::now() < retire_deadline {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                assert!(
+                    !std::path::Path::new(&tid_path).exists(),
+                    "originating Tokio worker thread {origin_tid} did not retire after block_in_place"
+                );
+
+                // Give the kernel time to deliver any spurious PR_SET_PDEATHSIG signal.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "child spawned via proctree::spawn exited after Tokio worker {origin_tid} retired"
+                );
+                assert!(alive(pid), "child {pid} should remain alive");
+
+                drop(tree);
+                let _ = child.wait().await;
+            });
+            handle.await.unwrap();
+        });
     }
 }

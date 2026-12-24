@@ -34,7 +34,7 @@ async fn run_amp_cli(
     }
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
-    let child = cmd.spawn()?;
+    let child = crate::proctree::spawn(cmd)?;
     let _tree = crate::proctree::Tree::attach(&child);
     let output = tokio::time::timeout(timeout, child.wait_with_output())
         .await

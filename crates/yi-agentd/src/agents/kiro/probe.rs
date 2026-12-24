@@ -266,7 +266,10 @@ pub(crate) async fn kiro_whoami_email(settings: &DaemonSettings, penv: &ProbeEnv
     cmd.stdin(std::process::Stdio::null()).kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
-    let out = tokio::time::timeout(TIMEOUT, cmd.output()).await.ok()?.ok()?;
+    let out = tokio::time::timeout(TIMEOUT, crate::proctree::output(cmd))
+        .await
+        .ok()?
+        .ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
     let v: Value = serde_json::from_str(text.lines().find(|l| l.trim_start().starts_with('{'))?).ok()?;
     v["email"].as_str().filter(|s| !s.is_empty()).map(str::to_string)

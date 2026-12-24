@@ -401,7 +401,7 @@ pub(crate) async fn cursor_account(settings: &DaemonSettings, penv: &ProbeEnv) -
     cmd.stdin(std::process::Stdio::null()).kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
-    let out = tokio::time::timeout(TIMEOUT, cmd.output())
+    let out = tokio::time::timeout(TIMEOUT, crate::proctree::output(cmd))
         .await
         .map_err(|_| {
             AppError::timeout("quota.probeTimeout", "Timed out querying cursor")

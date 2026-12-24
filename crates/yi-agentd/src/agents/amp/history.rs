@@ -326,7 +326,7 @@ pub(crate) async fn list_threads(
     }
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
-    let Ok(child) = cmd.spawn() else {
+    let Ok(child) = crate::proctree::spawn(cmd) else {
         return vec![];
     };
     let _tree = crate::proctree::Tree::attach(&child);

@@ -298,8 +298,7 @@ async fn fetch_opencode_console_limits(settings: &DaemonSettings) -> Result<Usag
         .kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
-    let child = cmd
-        .spawn()
+    let child = crate::proctree::spawn(cmd)
         .map_err(|e| anyhow!("Failed to run opencode api: {e}"))?;
     let out = tokio::time::timeout(Duration::from_secs(20), child.wait_with_output())
         .await

@@ -10,6 +10,57 @@ pub const DEFAULT_VIEWPORT: (u32, u32) = (1280, 720);
 /// Device scale factor of a headless browser with `hi_dpi`
 pub const HI_DPI_SCALE: u32 = 2;
 
+/// Spawn a `tokio::process::Command` from a dedicated immortal OS thread on Linux so long-lived
+/// children (`Xvfb`, browser processes, or wrappers using `PR_SET_PDEATHSIG`) are never tied to
+/// an ephemeral Tokio worker or blocking pool thread. Pass-through on non-Linux platforms.
+fn spawn_tokio(mut cmd: Command) -> std::io::Result<Child> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::sync::{mpsc, Mutex, OnceLock};
+        type Job = Box<dyn FnOnce() + Send + 'static>;
+        static TX: OnceLock<Mutex<mpsc::Sender<Job>>> = OnceLock::new();
+        let tx = TX.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<Job>();
+            std::thread::Builder::new()
+                .name("yi-browser-spawner".into())
+                .spawn(move || {
+                    while let Ok(job) = rx.recv() {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                    }
+                })
+                .expect("failed to start Linux browser process spawner thread");
+            Mutex::new(tx)
+        });
+        let handle = tokio::runtime::Handle::try_current().ok();
+        let (done_tx, done_rx) =
+            mpsc::sync_channel::<std::thread::Result<std::io::Result<Child>>>(1);
+        let job: Job = Box::new(move || {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let _guard = handle.as_ref().map(tokio::runtime::Handle::enter);
+                cmd.spawn()
+            }));
+            let _ = done_tx.send(res);
+        });
+        {
+            let guard = tx.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .send(job)
+                .expect("Linux browser process spawner thread unexpectedly exited");
+        }
+        match done_rx
+            .recv()
+            .expect("Linux browser process spawner thread dropped reply channel")
+        {
+            Ok(res) => res,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        cmd.spawn()
+    }
+}
+
 /// Extract `<string>...</string>` immediately following `<key>{key}</key>` in an XML Info.plist.
 #[cfg(any(target_os = "macos", test))]
 fn plist_string(plist: &str, key: &str) -> Option<String> {
@@ -239,7 +290,7 @@ pub async fn private_display(o: &LaunchOptions, prepare: &(dyn Fn(&mut Command) 
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
         prepare(&mut cmd);
-        let mut child = cmd.spawn().map_err(|e| anyhow!("Failed to start Xvfb: {e}"))?;
+        let mut child = spawn_tokio(cmd).map_err(|e| anyhow!("Failed to start Xvfb: {e}"))?;
         let out = child.stdout.take().ok_or_else(|| anyhow!("Xvfb produced no output"))?;
         use tokio::io::AsyncBufReadExt;
         let mut lines = tokio::io::BufReader::new(out).lines();
@@ -862,7 +913,7 @@ pub async fn spawn(o: &LaunchOptions, prepare: &(dyn Fn(&mut Command) + Sync)) -
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console for the browser process
     prepare(&mut cmd);
-    let mut child = cmd.spawn().map_err(|e| anyhow!("Failed to start browser {}: {e}", o.executable.display()))?;
+    let mut child = spawn_tokio(cmd).map_err(|e| anyhow!("Failed to start browser {}: {e}", o.executable.display()))?;
     let tail = drain_stderr(&mut child);
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(30) {
@@ -914,7 +965,7 @@ pub async fn spawn_pipe(o: &LaunchOptions, prepare: &(dyn Fn(&mut Command) + Syn
         cmd.pre_exec(move || unix_pipe::install_child_fds(child_read_raw, child_write_raw));
     }
 
-    let spawn_res = cmd.spawn();
+    let spawn_res = spawn_tokio(cmd);
     // Close child ends immediately in the parent so EOF propagates cleanly on browser exit.
     drop(cmd_read);
     drop(evt_write);

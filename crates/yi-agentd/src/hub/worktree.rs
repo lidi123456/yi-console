@@ -1134,7 +1134,9 @@ async fn generate_branch_name_via_cli(
         .kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
-    let mut child = cmd.spawn().ok()?;
+    crate::proctree::prepare(&mut cmd);
+    let mut child = crate::proctree::spawn(cmd).ok()?;
+    let _tree = crate::proctree::Tree::attach(&child);
     let prompt_bytes = prompt.as_bytes().to_vec();
     let out = tokio::time::timeout(std::time::Duration::from_secs(15), async move {
         if let Some(mut stdin) = child.stdin.take() {

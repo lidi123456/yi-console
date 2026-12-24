@@ -2211,6 +2211,9 @@ pub(super) fn checkpoint_worktree_key(cwd: &str) -> String {
 /// Run synchronous blocking work (such as git checkpoint subprocesses) off Tokio multi-thread
 /// worker threads via `block_in_place` so unrelated sessions never stall, while preserving exact
 /// causal ordering and avoiding panics on `current_thread` runtimes or non-Tokio threads.
+/// Note: `block_in_place` moves the current worker thread into Tokio's blocking pool where it
+/// retires after `thread_keep_alive`; long-lived Linux child processes therefore spawn via
+/// `proctree::spawn` / `proctree::run_on_spawner` so `PR_SET_PDEATHSIG` never fires early.
 fn run_off_tokio_worker<R>(f: impl FnOnce() -> R) -> R {
     if matches!(
         tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()),

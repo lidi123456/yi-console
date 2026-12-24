@@ -42,6 +42,66 @@ const MAX_STDERR_LINE_BYTES: usize = 64 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
 const MAX_ICON_BYTES: u64 = 64 * 1024;
 
+/// Spawn a `tokio::process::Command` from a dedicated immortal OS thread on Linux so children
+/// that arm `PR_SET_PDEATHSIG` are never signaled when a Tokio worker or blocking thread exits
+/// (e.g. after `tokio::task::block_in_place` + `thread_keep_alive`). Pass-through on non-Linux.
+pub(crate) fn spawn_tokio(mut cmd: tokio::process::Command) -> std::io::Result<tokio::process::Child> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::sync::{mpsc as std_mpsc, OnceLock};
+        type Job = Box<dyn FnOnce() + Send + 'static>;
+        static TX: OnceLock<Mutex<std_mpsc::Sender<Job>>> = OnceLock::new();
+        let tx = TX.get_or_init(|| {
+            let (tx, rx) = std_mpsc::channel::<Job>();
+            std::thread::Builder::new()
+                .name("yi-ycp-spawner".into())
+                .spawn(move || {
+                    while let Ok(job) = rx.recv() {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                    }
+                })
+                .expect("failed to start Linux YCP process spawner thread");
+            Mutex::new(tx)
+        });
+        let handle = tokio::runtime::Handle::try_current().ok();
+        let (done_tx, done_rx) =
+            std_mpsc::sync_channel::<std::thread::Result<std::io::Result<tokio::process::Child>>>(1);
+        let job: Job = Box::new(move || {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let _guard = handle.as_ref().map(tokio::runtime::Handle::enter);
+                cmd.spawn()
+            }));
+            let _ = done_tx.send(res);
+        });
+        {
+            let guard = tx.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .send(job)
+                .expect("Linux YCP process spawner thread unexpectedly exited");
+        }
+        match done_rx
+            .recv()
+            .expect("Linux YCP process spawner thread dropped reply channel")
+        {
+            Ok(res) => res,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        cmd.spawn()
+    }
+}
+
+/// Configure piped stdout/stderr, spawn via [`spawn_tokio`], and collect output.
+pub(crate) async fn output_tokio(
+    mut cmd: tokio::process::Command,
+) -> std::io::Result<std::process::Output> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let child = spawn_tokio(cmd)?;
+    child.wait_with_output().await
+}
+
 /// Read a single `\n`-terminated UTF-8 line up to `max_bytes` bytes (excluding trailing `\r\n`).
 /// Returns `Ok(None)` at EOF and `Err(InvalidData)` without unbounded buffering if a line exceeds `max_bytes`.
 pub(crate) async fn read_bounded_line<R: AsyncBufRead + Unpin>(
@@ -564,7 +624,7 @@ impl YcpGateway {
                 {
                     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
                 }
-                let mut child = match cmd.spawn() {
+                let mut child = match spawn_tokio(cmd) {
                     Ok(c) => c,
                     Err(e) => {
                         eprintln!("[ycp managed {}] spawn failed: {e}", current_row.id);

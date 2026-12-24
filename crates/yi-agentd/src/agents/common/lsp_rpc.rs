@@ -187,7 +187,7 @@ pub(crate) async fn converse_lsp_in_env(
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
 
-    let mut child = cmd.spawn()?;
+    let mut child = crate::proctree::spawn(cmd)?;
     let tree = crate::proctree::Tree::attach(&child);
     let io_res = match (child.stdin.take(), child.stdout.take()) {
         (Some(mut stdin), Some(stdout)) => {

@@ -400,7 +400,7 @@ impl JsonProc {
             cmd.creation_flags(0x0800_0000);
         }
         crate::proctree::prepare(&mut cmd);
-        let mut child = cmd.spawn()?;
+        let mut child = crate::proctree::spawn(cmd)?;
         let tree = crate::proctree::Tree::attach(&child);
         let mut stdin = child.stdin.take().expect("stdin");
         let (stdin_tx, mut stdin_rx) = mpsc::channel::<Vec<u8>>(STDIN_QUEUE_CAPACITY);
