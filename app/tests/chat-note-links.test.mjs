@@ -17,9 +17,12 @@ import {
 import {
   buildNoteUrl,
   extractNoteArtifactMeta,
+  filterSessionComposerNoteActivities,
   matchLocalVaultPath,
   parseNoteHref,
+  reconcilePendingNoteActivities,
   trimNoteUrlCandidate,
+  upsertNoteActivity,
 } from '../src/chatNoteParse.ts';
 import { noteTabPath, parseNoteTab } from '../src/noteTabPath.ts';
 
@@ -929,5 +932,95 @@ describe('chat Markdown yi-note:// rendering and DOMPurify allowlist', () => {
     // Verify ChatMarkdown wires TableViewer onLinkClick to openNoteLink
     const chatMdSrc = fs.readFileSync(path.join(srcDir, 'components/ChatMarkdown.tsx'), 'utf8');
     assert.match(chatMdSrc, /<TableViewer[\s\S]*?onLinkClick=\{[\s\S]*?openNoteLink\(e,\s*ctx\)/);
+  });
+
+  test('filterSessionComposerNoteActivities hides creates/updates, keeps deletes and deduplicated pending writes', () => {
+    const items = [
+      { id: '1', sessionId: 's1', src: '', action: 'created', undoId: 'u1' },
+      { id: '2', sessionId: 's1', src: '', action: 'updated', undoId: 'u2' },
+      { id: '3', sessionId: 's1', src: '', action: 'deleted', undoId: 'u3' },
+      { id: '3b', sessionId: 's1', src: '', action: 'deleted', undoId: 'u3b', dismissed: true },
+      { id: '4-new', sessionId: 's1', src: '', action: 'pending_write', pendingId: 'pw-1' },
+      { id: '4-old', sessionId: 's1', src: '', action: 'pending_write', pendingId: 'pw-1' },
+      { id: '5-new', sessionId: 's1', src: '', action: 'pending_write', pendingId: 'pw-2', dismissed: true },
+      { id: '5-old', sessionId: 's1', src: '', action: 'pending_write', pendingId: 'pw-2' },
+      { id: '6', sessionId: 's1', src: '', action: 'pending_write' },
+      { id: '7', sessionId: 's2', src: '', action: 'pending_write', pendingId: 'pw-3' },
+      { id: '8', sessionId: 's1', src: 'h1|c1', action: 'pending_write', pendingId: 'pw-1' },
+    ];
+
+    const filtered = filterSessionComposerNoteActivities(items, 's1');
+    assert.deepEqual(
+      filtered.map((x) => x.id),
+      ['3', '4-new', '8'],
+    );
+
+    const srcDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '../src');
+    const sessionViewSrc = fs.readFileSync(path.join(srcDir, 'components/SessionView.tsx'), 'utf8');
+    assert.match(sessionViewSrc, /filterSessionComposerNoteActivities\(noteActivities,\s*sessionId\)/);
+    assert.match(sessionViewSrc, /tn\('aiActivityDeleted'/);
+    assert.match(sessionViewSrc, /notesCall\('notes\.undo'/);
+    assert.match(sessionViewSrc, /dismissNoteActivityByPendingId\(act\.pendingId,\s*act\.src\)/);
+    assert.doesNotMatch(sessionViewSrc, /aiActivityUpdated|aiActivityCreated/);
+
+    const notesSrc = fs.readFileSync(path.join(srcDir, 'notes.ts'), 'utf8');
+    assert.match(notesSrc, /upsertNoteActivity\(state\.activities,\s*item,\s*60\)/);
+    assert.match(notesSrc, /reconcilePendingNoteActivities\(/);
+    assert.match(notesSrc, /rpcErrorDetail\(err\)\?\.key\s*===\s*'notes\.pendingNotFound'/);
+  });
+
+  test('upsertNoteActivity replaces stacked pending_write per (src, pendingId) and reconcilePendingNoteActivities avoids in-flight races', () => {
+    const initial = [
+      { id: 'a1', seq: 1, src: '', sessionId: 's1', action: 'pending_write', pendingId: 'pw-1', dismissed: true },
+      { id: 'a2', seq: 2, src: 'h1|c1', sessionId: 's1', action: 'pending_write', pendingId: 'pw-1' },
+      { id: 'a3', seq: 3, src: '', sessionId: 's1', action: 'deleted', undoId: 'u1' },
+    ];
+
+    // Stacking a newer update for ('', 'pw-1') replaces the older dismissed entry without touching ('h1|c1', 'pw-1') or deleted items
+    const afterStack = upsertNoteActivity(initial, {
+      id: 'a4',
+      seq: 4,
+      src: '',
+      sessionId: 's1',
+      action: 'pending_write',
+      pendingId: 'pw-1',
+    });
+    assert.deepEqual(
+      afterStack.map((x) => x.id),
+      ['a4', 'a2', 'a3'],
+    );
+
+    // Add a newer pending_write (seq 5) and an older resolved one (seq 2) for src=''
+    const withMore = upsertNoteActivity(
+      upsertNoteActivity(afterStack, {
+        id: 'a5',
+        seq: 5,
+        src: '',
+        sessionId: 's1',
+        action: 'pending_write',
+        pendingId: 'pw-inflight',
+      }),
+      {
+        id: 'a0',
+        seq: 2,
+        src: '',
+        sessionId: 's1',
+        action: 'pending_write',
+        pendingId: 'pw-stale',
+      },
+    );
+
+    // Reconcile bootstrap captured at reqSeq=4 where only 'pw-1' is still pending on src=''
+    const reconciled = reconcilePendingNoteActivities(withMore, '', new Set(['pw-1']), 4);
+    const byId = Object.fromEntries(reconciled.map((x) => [x.id, x]));
+    assert.equal(byId.a0.dismissed, true, 'stale pending_write (seq <= reqSeq) absent from bootstrap must be dismissed');
+    assert.equal(byId.a4.dismissed, undefined, 'still-live pending_write must remain active');
+    assert.equal(byId.a5.dismissed, undefined, 'newer in-flight pending_write (seq > reqSeq) must not be pruned');
+    assert.equal(byId.a2.dismissed, undefined, 'pending_write on another src must remain untouched');
+    assert.equal(byId.a3.dismissed, undefined, 'non-pending deleted activity must remain untouched');
+
+    // Re-running reconciliation when nothing changes preserves the array reference
+    const same = reconcilePendingNoteActivities(reconciled, '', new Set(['pw-1']), 4);
+    assert.equal(same, reconciled);
   });
 });

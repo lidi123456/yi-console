@@ -48,7 +48,9 @@ import { MobileSubagentDrawer } from './SubagentTab';
 import { UsageDialog } from './UsageDialog';
 import { SessionMemoryDrawer } from './MemoryView';
 import { SessionNotesTab } from './notes/SessionNotesTab';
-import { dismissNoteActivity, ensureSessionNotesMcp, notesCall, useNotesState } from '../notes';
+import { dismissNoteActivity, dismissNoteActivityByPendingId, ensureSessionNotesMcp, notesCall, useNotesState } from '../notes';
+import { filterSessionComposerNoteActivities, isHtmlNotePath, isNotebookNotePath } from '../chatNoteParse';
+import { rpcErrorDetail } from '../rpcError';
 import { noteTabPath } from '../noteTabPath';
 import { SessionBotBar } from './BotsSection';
 import { BotAvatar } from './BotAvatar';
@@ -361,7 +363,7 @@ export function SessionView({
     void ensureSessionNotesMcp(hostId, info);
   }, [connected, hostId, info?.id, info?.mode, info?.tool, info?.clientMcp, notesMcpSpec]);
   const sessionNoteActivities = useMemo(
-    () => noteActivities.filter((a) => !a.dismissed && a.sessionId === sessionId),
+    () => filterSessionComposerNoteActivities(noteActivities, sessionId),
     [noteActivities, sessionId],
   );
   useBack(notesOpen, () => setNotesOpen(false));
@@ -1323,21 +1325,18 @@ export function SessionView({
                 <div className="note-activity-bar">
                   {sessionNoteActivities.slice(0, 3).map((act) => {
                     const tn = getT('notes');
-                    const label =
-                      act.action === 'created'
-                        ? tn('aiActivityCreated', { title: act.title || act.path })
-                        : act.action === 'deleted'
-                          ? tn('aiActivityDeleted', { title: act.title || act.path })
-                          : act.action === 'pending_write'
-                            ? tn('aiActivityPending', { title: act.title || act.path })
-                            : tn('aiActivityUpdated', { title: act.title || act.path });
-                    const isNbAct = Boolean(act.path && act.path.toLowerCase().endsWith('.ipynb'));
+                    const isDeleted = act.action === 'deleted';
+                    const label = isDeleted
+                      ? tn('aiActivityDeleted', { title: act.title || act.path })
+                      : tn('aiActivityPending', { title: act.title || act.path });
+                    const isNbAct = Boolean(act.path && isNotebookNotePath(act.path));
+                    const isHtmlAct = Boolean(act.path && isHtmlNotePath(act.path));
                     return (
                       <div key={act.id} className="note-activity-card">
-                        <Icon name={isNbAct ? 'code' : 'note'} size={14} />
+                        <Icon name={isNbAct ? 'code' : isHtmlAct ? 'globe' : 'note'} size={14} />
                         <span className="note-activity-text truncate">{label}</span>
                         <div className="note-activity-acts">
-                          {act.path && (
+                          {act.path && !isDeleted && (
                             <>
                               <button
                                 type="button"
@@ -1357,16 +1356,19 @@ export function SessionView({
                               </button>
                             </>
                           )}
-                          {act.undoId && (
+                          {isDeleted && act.undoId && (
                             <button
                               type="button"
                               className="btn small"
                               onClick={async () => {
                                 try {
-                                  await notesCall('notes.undo', { undoId: act.undoId }, act.src || undefined);
+                                  await notesCall('notes.undo', { undoId: act.undoId }, act.src);
                                   dismissNoteActivity(act.id);
                                   toast(tn('undone'));
                                 } catch (e) {
+                                  if (rpcErrorDetail(e)?.key === 'notes.undoNotFound') {
+                                    dismissNoteActivity(act.id);
+                                  }
                                   errorToast(e);
                                 }
                               }}
@@ -1382,8 +1384,7 @@ export function SessionView({
                                 className="btn primary small"
                                 onClick={async () => {
                                   try {
-                                    await notesCall('notes.resolvePending', { pendingId: act.pendingId, approve: true }, act.src || undefined);
-                                    dismissNoteActivity(act.id);
+                                    await notesCall('notes.resolvePending', { pendingId: act.pendingId, approve: true }, act.src);
                                     toast(tn('saved'));
                                   } catch (e) {
                                     errorToast(e);
@@ -1397,8 +1398,7 @@ export function SessionView({
                                 className="btn small"
                                 onClick={async () => {
                                   try {
-                                    await notesCall('notes.resolvePending', { pendingId: act.pendingId, approve: false }, act.src || undefined);
-                                    dismissNoteActivity(act.id);
+                                    await notesCall('notes.resolvePending', { pendingId: act.pendingId, approve: false }, act.src);
                                   } catch (e) {
                                     errorToast(e);
                                   }
@@ -1412,7 +1412,11 @@ export function SessionView({
                             type="button"
                             className="icon-btn"
                             style={{ width: 22, height: 22 }}
-                            onClick={() => dismissNoteActivity(act.id)}
+                            onClick={() =>
+                              act.pendingId
+                                ? dismissNoteActivityByPendingId(act.pendingId, act.src)
+                                : dismissNoteActivity(act.id)
+                            }
                             aria-label={tn('close')}
                           >
                             <Icon name="x" size={12} />

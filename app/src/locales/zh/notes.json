@@ -139,8 +139,6 @@
   "savedAsNote": "已保存为笔记「{{title}}」",
   "appendedToNote": "已追加到「{{title}}」",
   "reviewSaveTodo": "记为待办笔记",
-  "aiActivityCreated": "AI 新建了笔记「{{title}}」",
-  "aiActivityUpdated": "AI 更新了笔记「{{title}}」",
   "aiActivityDeleted": "AI 将笔记「{{title}}」移至回收站",
   "aiActivityPending": "AI 提议修改笔记「{{title}}」",
   "viewNote": "查看",

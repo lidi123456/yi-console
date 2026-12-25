@@ -4,6 +4,7 @@
 // (reusing the same desktop source discovery as `bots.ts`).
 
 import { useSyncExternalStore } from 'react';
+import { reconcilePendingNoteActivities, upsertNoteActivity } from './chatNoteParse';
 import {
   extractMcpToolNames,
   hasCurrentNotesMcp,
@@ -12,6 +13,7 @@ import {
   sideChatNotesClientMcp,
   stripNotesMcpInstructions,
 } from './notesMcpSync';
+import { rpcErrorDetail } from './rpcError';
 import { hubCall, rpc } from './transport';
 import { agentCaps, type AgentInfo, type SessionClientMcp, type SessionInfo } from './types';
 import { lsGet, lsSet } from './util';
@@ -319,6 +321,7 @@ export interface NotesBootstrap {
 
 export interface NoteActivityEvent {
   id: string;
+  seq: number;
   src: string;
   hostId: string;
   sessionId: string;
@@ -412,19 +415,39 @@ export function notesCall<T = unknown>(cmd: string, args: Record<string, unknown
   if (target === null) {
     return Promise.reject(new Error('Desktop Notes engine is offline'));
   }
+  let p: Promise<T>;
   if (!target) {
-    return hubCall<T>(cmd, args);
+    p = hubCall<T>(cmd, args);
+  } else {
+    const sep = target.indexOf('|');
+    if (sep <= 0 || sep >= target.length - 1) {
+      return Promise.reject(new Error(`Invalid remote Notes desktop source: ${target}`));
+    }
+    const hostId = target.slice(0, sep);
+    const clientId = target.slice(sep + 1);
+    p = rpc<T>(hostId, 'client.call', { clientId, cmd, args });
   }
-  const sep = target.indexOf('|');
-  if (sep <= 0 || sep >= target.length - 1) {
-    return Promise.reject(new Error(`Invalid remote Notes desktop source: ${target}`));
+  if (cmd === 'notes.resolvePending' && typeof args.pendingId === 'string' && args.pendingId) {
+    const pid = args.pendingId;
+    return p.then(
+      (res) => {
+        dismissNoteActivityByPendingId(pid, target);
+        return res;
+      },
+      (err) => {
+        if (rpcErrorDetail(err)?.key === 'notes.pendingNotFound') {
+          dismissNoteActivityByPendingId(pid, target);
+        }
+        throw err;
+      },
+    );
   }
-  const hostId = target.slice(0, sep);
-  const clientId = target.slice(sep + 1);
-  return rpc<T>(hostId, 'client.call', { clientId, cmd, args });
+  return p;
 }
 
 let bootInflight: Promise<NotesBootstrap | null> | null = null;
+let bootPendingRefresh = false;
+let nextActivitySeq = 0;
 let boardBridgeKey: string | null = null;
 let boardBridgeHeartbeat: number | null = null;
 
@@ -448,15 +471,21 @@ function ensureBoardBridgeRegistered() {
 }
 
 export async function refreshNotesBootstrap(src?: string): Promise<NotesBootstrap | null> {
-  if (bootInflight && src === undefined) return bootInflight;
+  if (bootInflight && src === undefined) {
+    bootPendingRefresh = true;
+    return bootInflight;
+  }
   const run = (async () => {
     // Try local desktop engine first unless an explicit remote source is requested
     if (src === undefined || src === '') {
+      const localReqSeq = nextActivitySeq;
       try {
         const boot = await hubCall<NotesBootstrap>('notes.bootstrap', {});
         if (boot?.clientId) registerOwnClientId(boot.clientId);
         ensureBoardBridgeRegistered();
-        update({ localAvailable: true, activeSrc: '', bootstrap: boot, version: state.version + 1 });
+        const livePendingIds = new Set((boot?.pending ?? []).map((p) => p.pendingId));
+        const activities = reconcilePendingNoteActivities(state.activities, '', livePendingIds, localReqSeq);
+        update({ localAvailable: true, activeSrc: '', bootstrap: boot, activities, version: state.version + 1 });
         return boot;
       } catch {
         // Not available locally (e.g. mobile); fall through to remote desktop source
@@ -473,9 +502,12 @@ export async function refreshNotesBootstrap(src?: string): Promise<NotesBootstra
       update({ activeSrc: '', bootstrap: null, version: state.version + 1 });
       return null;
     }
+    const remoteReqSeq = nextActivitySeq;
     try {
       const boot = await notesCall<NotesBootstrap>('notes.bootstrap', {}, target);
-      update({ activeSrc: target, bootstrap: boot, version: state.version + 1 });
+      const livePendingIds = new Set((boot?.pending ?? []).map((p) => p.pendingId));
+      const activities = reconcilePendingNoteActivities(state.activities, target, livePendingIds, remoteReqSeq);
+      update({ activeSrc: target, bootstrap: boot, activities, version: state.version + 1 });
       return boot;
     } catch {
       if (!state.localAvailable && state.activeSrc === target) {
@@ -488,6 +520,10 @@ export async function refreshNotesBootstrap(src?: string): Promise<NotesBootstra
     bootInflight = run;
     run.finally(() => {
       if (bootInflight === run) bootInflight = null;
+      if (bootPendingRefresh) {
+        bootPendingRefresh = false;
+        void refreshNotesBootstrap();
+      }
     });
   }
   return run;
@@ -518,8 +554,10 @@ export function onNotesChanged(src: string, ev?: Record<string, unknown>) {
 }
 
 export function onNotesActivity(ev: Record<string, unknown>, src: string) {
+  const seq = ++nextActivitySeq;
   const item: NoteActivityEvent = {
-    id: `na-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    id: `na-${Date.now()}-${seq}-${Math.random().toString(36).slice(2, 7)}`,
+    seq,
     src,
     hostId: String(ev.hostId ?? ''),
     sessionId: String(ev.sessionId ?? ''),
@@ -532,12 +570,21 @@ export function onNotesActivity(ev: Record<string, unknown>, src: string) {
     pendingId: typeof ev.pendingId === 'string' ? ev.pendingId : undefined,
     ts: typeof ev.ts === 'number' ? ev.ts : Date.now(),
   };
-  const next = [item, ...state.activities].slice(0, 60);
+  const next = upsertNoteActivity(state.activities, item, 60);
   update({ activities: next, version: state.version + 1 });
 }
 
 export function dismissNoteActivity(id: string) {
   update({ activities: state.activities.map((a) => (a.id === id ? { ...a, dismissed: true } : a)) });
+}
+
+export function dismissNoteActivityByPendingId(pendingId: string, src?: string) {
+  const matches = (a: NoteActivityEvent) =>
+    a.pendingId === pendingId && (src === undefined || a.src === src);
+  if (!pendingId || !state.activities.some((a) => !a.dismissed && matches(a))) return;
+  update({
+    activities: state.activities.map((a) => (matches(a) ? { ...a, dismissed: true } : a)),
+  });
 }
 
 export function openQuickCapture(prefill: QuickCapturePrefill = {}) {

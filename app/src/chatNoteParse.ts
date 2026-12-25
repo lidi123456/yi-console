@@ -20,6 +20,101 @@ export interface NoteArtifactCardMeta {
   undoId?: string;
 }
 
+export interface SessionNoteActivityLike {
+  action: 'created' | 'updated' | 'deleted' | 'pending_write';
+  sessionId: string;
+  pendingId?: string;
+  undoId?: string;
+  dismissed?: boolean;
+  src?: string;
+  seq?: number;
+}
+
+/**
+ * Select note activities that should appear above the chat composer for `sessionId`.
+ * Non-destructive AI note writes (`created` / `updated`) are omitted above the composer because
+ * they are already surfaced inline via `.chat-artifact-card` items, `yi-note://` chips, or the
+ * tool step group (and Notes AI Side-Chat keeps its own undo card in `NoteAiSidePane`).
+ * Actionable confirm-mode `pending_write` proposals (deduplicated per `(src, pendingId)`, keeping
+ * the newest entry) and destructive `deleted` moves-to-Trash (which have no inline artifact card
+ * and expose 1-click Undo) remain visible.
+ */
+export function filterSessionComposerNoteActivities<T extends SessionNoteActivityLike>(
+  activities: readonly T[],
+  sessionId: string,
+): T[] {
+  const out: T[] = [];
+  const seenPending = new Set<string>();
+  for (const a of activities) {
+    if (a.sessionId !== sessionId) continue;
+    if (a.action === 'pending_write' && a.pendingId) {
+      const key = `${a.src ?? ''}\0${a.pendingId}`;
+      if (seenPending.has(key)) continue;
+      seenPending.add(key);
+      if (a.dismissed) continue;
+      out.push(a);
+    } else if (a.action === 'deleted') {
+      if (a.dismissed) continue;
+      out.push(a);
+    }
+  }
+  return out;
+}
+
+/**
+ * Prepend a newly received note activity while replacing any prior `pending_write` entries for
+ * the same `(src, pendingId)` so confirm-mode stacked edits never render duplicate cards.
+ */
+export function upsertNoteActivity<T extends SessionNoteActivityLike>(
+  activities: readonly T[],
+  item: T,
+  maxItems = 60,
+): T[] {
+  const base =
+    item.action === 'pending_write' && item.pendingId
+      ? activities.filter(
+          (a) =>
+            !(
+              a.action === 'pending_write' &&
+              a.pendingId === item.pendingId &&
+              (a.src ?? '') === (item.src ?? '')
+            ),
+        )
+      : activities;
+  return [item, ...base].slice(0, maxItems);
+}
+
+/**
+ * Dismiss stale `pending_write` activities for `src` that were recorded at or before `reqSeq`
+ * (a local monotonic sequence captured before sending `notes.bootstrap`) and are no longer
+ * present in `livePendingIds`. Newer activities (`seq > reqSeq`) are preserved so in-flight
+ * bootstrap responses never prune freshly queued proposals.
+ */
+export function reconcilePendingNoteActivities<T extends SessionNoteActivityLike>(
+  activities: readonly T[],
+  src: string,
+  livePendingIds: ReadonlySet<string>,
+  reqSeq: number,
+): T[] {
+  let changed = false;
+  const next = activities.map((a) => {
+    if (
+      !a.dismissed &&
+      a.action === 'pending_write' &&
+      a.pendingId &&
+      (a.src ?? '') === src &&
+      typeof a.seq === 'number' &&
+      a.seq <= reqSeq &&
+      !livePendingIds.has(a.pendingId)
+    ) {
+      changed = true;
+      return { ...a, dismissed: true };
+    }
+    return a;
+  });
+  return changed ? next : (activities as T[]);
+}
+
 export interface LocalVaultEntry {
   id: string;
   rootPath: string;

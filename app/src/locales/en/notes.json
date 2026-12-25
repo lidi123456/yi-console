@@ -143,8 +143,6 @@
   "savedAsNote": "Saved to note \"{{title}}\"",
   "appendedToNote": "Appended to \"{{title}}\"",
   "reviewSaveTodo": "Save as Todo note",
-  "aiActivityCreated": "AI created note \"{{title}}\"",
-  "aiActivityUpdated": "AI updated note \"{{title}}\"",
   "aiActivityDeleted": "AI moved note \"{{title}}\" to Trash",
   "aiActivityPending": "AI proposed editing note \"{{title}}\"",
   "viewNote": "Open",
