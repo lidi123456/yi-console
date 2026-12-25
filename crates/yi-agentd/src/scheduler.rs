@@ -2013,7 +2013,8 @@ mod tests {
                     session_id: "s-mcp".into(),
                     name: Some("Other".into()),
                     prompt: "Other job".into(),
-                    cron: Some("0 9 * * *".into()),
+                    // Minute 5 never coincides with s1's 09:00 UTC fire in any host timezone (cron uses local time)
+                    cron: Some("5 9 * * *".into()),
                     delay_seconds: None,
                     run_at: None,
                     overlap_policy: None,
