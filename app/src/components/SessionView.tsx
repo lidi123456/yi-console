@@ -20,6 +20,14 @@ import { writeClipboard } from '../clipboard';
 import { exportSession, OPEN_CHANGES, OPEN_FILE, openFileInPanel, openFilesInPanel, renameSession, renameWorktreeBranch, sessionMenu, showChanges, showTurnDiff, takeOpenChangesCwd } from './SessionActions';
 import { AI_PREFIX } from './AiBrowser';
 import { beginWidthDrag, FilePanel } from './FilePanel';
+import {
+  NARROW_SPLIT_OVERLAY_PX,
+  filePanelOpenKey,
+  readFilePanelFull,
+  resolveInitialPanelFull,
+  resolvePanelFullOnOpen,
+  writeFilePanelFull,
+} from '../filePanelLayout';
 import { openWorktreeSpaceModal } from './WorktreeSpaceModal';
 import { SideChatsMenu, sideTabPath, startSideChat } from './SideChatTab';
 import { useSessionPrewarm } from './useSessionPrewarm';
@@ -175,38 +183,82 @@ export function SessionView({
   const filesOnly = info?.tool === 'files';
   // Browser session: persistent cookie-isolated web session with Cookie & AI Copilot drawer
   const browserOnly = info?.tool === 'browser';
-  // Minimum .session-split width (px) to show main chat + FilePanel side by side; narrower desktop splits open in overlay (full) mode so the sidebar stays open without collapsing the panel.
-  const NARROW_SPLIT_OVERLAY_PX = 720;
+  const standalonePanel = filesOnly || browserOnly;
   const sideTriggerRef = useRef<HTMLButtonElement>(null);
   const split = useRef<HTMLDivElement>(null);
-  // Width of the workspace file panel (drag the left edge) and full screen
+  // Width of the workspace file panel (drag the left edge) and per-session full-screen state
   const [panelW, setPanelW] = useState(() => lsGet('file-panel-w', 640));
-  const [full, setFull] = useState(false);
   const shouldOpenPanelOverlay = () => {
     if (typeof window === 'undefined' || window.innerWidth <= 760) return false;
     const w = split.current?.clientWidth ?? 0;
     return w > 0 && w < NARROW_SPLIT_OVERLAY_PX;
   };
   // Whether the file panel is open: remembered per session (like the bottom terminal), so opening it in one session doesn't open it in others
-  const filesKey = `file-panel-${key}`;
+  const filesKey = filePanelOpenKey(key);
   const [files, setFiles] = useState(() => lsGet(filesKey, false));
   // Option 1A keep-alive: mount FilePanel on first open in this session and keep it mounted via CSS hidden until session unmount
   const [filesMounted, setFilesMounted] = useState(() => lsGet(filesKey, false));
+  const [full, setFull] = useState(() =>
+    resolveInitialPanelFull({
+      open: lsGet(filesKey, false),
+      savedFull: readFilePanelFull(key),
+      standalone: standalonePanel,
+      narrowOverlay: false,
+    }),
+  );
+  const setPanelFull = (next: boolean) => {
+    writeFilePanelFull(key, next);
+    setFull(next);
+  };
+  const closeFilesPanel = () => {
+    lsSet(filesKey, false);
+    setFiles(false);
+    writeFilePanelFull(key, false);
+    setFull(false);
+  };
+  const openClosedFilesPanel = () => {
+    lsSet(filesKey, true);
+    setFiles(true);
+    setFilesMounted(true);
+    writeFilePanelFull(key, false);
+    setFull(
+      resolvePanelFullOnOpen({
+        wasFull: false,
+        savedFull: false,
+        standalone: standalonePanel,
+        narrowOverlay: shouldOpenPanelOverlay(),
+      }),
+    );
+  };
   useEffect(() => {
     const f = lsGet(filesKey, false);
     setFiles(f);
     setFilesMounted(f);
-    setFull(!filesOnly && !browserOnly && f && shouldOpenPanelOverlay());
-  }, [filesKey]);
+    setFull(
+      resolveInitialPanelFull({
+        open: f,
+        savedFull: readFilePanelFull(key),
+        standalone: standalonePanel,
+        narrowOverlay: shouldOpenPanelOverlay(),
+      }),
+    );
+  }, [key, filesKey]); // eslint-disable-line react-hooks/exhaustive-deps
   const overlayInitKey = useRef('');
   useEffect(() => {
     if (!hasInfo || overlayInitKey.current === filesKey) return;
     overlayInitKey.current = filesKey;
-    if (!filesOnly && !browserOnly && files && shouldOpenPanelOverlay()) setFull(true);
-  }, [hasInfo, filesKey, files, filesOnly, browserOnly]);
+    setFull(
+      resolveInitialPanelFull({
+        open: lsGet(filesKey, false),
+        savedFull: readFilePanelFull(key),
+        standalone: standalonePanel,
+        narrowOverlay: shouldOpenPanelOverlay(),
+      }),
+    );
+  }, [hasInfo, key, filesKey, standalonePanel]);
   // Lift Cmd/Ctrl+P QuickOpen globally inside SessionView when FilePanel is closed (FilePanel handles it when open)
   useEffect(() => {
-    if (filesOnly || browserOnly || files) return;
+    if (standalonePanel || files) return;
     const onKey = (e: KeyboardEvent) => {
       if (isImeComposing(e) || getState().palette) return;
       if (!isPrimaryMod(e) || e.shiftKey || e.altKey || e.key.toLowerCase() !== 'p') return;
@@ -214,17 +266,14 @@ export function SessionView({
       const tgt = e.target as HTMLElement | null;
       if (tgt?.closest('.xterm, .term, .modal-bg, .dlg-bg, .palette, .qo')) return;
       e.preventDefault();
-      lsSet(filesKey, true);
-      setFiles(true);
-      setFilesMounted(true);
-      setFull(shouldOpenPanelOverlay());
+      openClosedFilesPanel();
       setTimeout(() => {
         window.dispatchEvent(new CustomEvent('yi-console:open-quick', { detail: { hostId, sessionId, mode: '' } }));
       }, 60);
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [files, filesKey, filesOnly, browserOnly, hostId, sessionId]);
+  }, [files, key, filesKey, standalonePanel, hostId, sessionId]);
   // Active directory in the file panel (defaults to info.cwd; can switch to any detected git worktree of the same repo)
   const panelCwdKey = `file-panel-cwd-${key}`;
   const [panelCwd, setPanelCwd] = useState(() => lsGet(panelCwdKey, ''));
@@ -254,11 +303,8 @@ export function SessionView({
   };
   const activeFileCwd = tempPanelCwd || panelCwd || info?.cwd || '';
   const toggleFiles = () => {
-    const next = !files;
-    lsSet(filesKey, next);
-    setFiles(next);
-    if (next) setFilesMounted(true);
-    setFull(next && shouldOpenPanelOverlay());
+    if (files) closeFilesPanel();
+    else openClosedFilesPanel();
   };
   // "View changes" / a file link in a reply: open the file panel (which switches itself to "Changes" or opens the file)
   useEffect(() => {
@@ -274,7 +320,14 @@ export function SessionView({
       lsSet(filesKey, true);
       setFiles(true);
       setFilesMounted(true);
-      setFull(shouldOpenPanelOverlay());
+      setFull((prev) =>
+        resolvePanelFullOnOpen({
+          wasFull: prev,
+          savedFull: readFilePanelFull(key),
+          standalone: standalonePanel,
+          narrowOverlay: shouldOpenPanelOverlay(),
+        }),
+      );
     };
     window.addEventListener(OPEN_CHANGES, on);
     window.addEventListener(OPEN_FILE, on);
@@ -282,7 +335,7 @@ export function SessionView({
       window.removeEventListener(OPEN_CHANGES, on);
       window.removeEventListener(OPEN_FILE, on);
     };
-  }, [hostId, sessionId, filesKey, info?.cwd]);
+  }, [hostId, sessionId, key, filesKey, standalonePanel, info?.cwd]);
   // Bottom terminal panel: toggle remembered per session, so opening it in one session doesn't pop up a terminal in others
   const termKey = `term-panel-${key}`;
   const [, bumpTerm] = useState(0);
@@ -541,10 +594,8 @@ export function SessionView({
     lsSet(pinKey, next);
     clearHoverTimer();
     if (next && files && !mobileViewport) {
-      lsSet(filesKey, false);
-      setFiles(false);
+      closeFilesPanel();
       setFileOpen(false);
-      setFull(false);
     }
     setOutlineMode(next ? 'none' : 'click');
   };
@@ -1428,7 +1479,7 @@ export function SessionView({
         <TermPanel key={`term-${hostId}-${normDirPath(info.cwd)}`} hostId={hostId} info={info} onClose={toggleTerm} />
       )}
     </div>
-      {!filesOnly && !browserOnly && files && full && <div className="panel-scrim hide-mobile" onClick={() => setFull(false)} title={t('exitFullscreen')} />}
+      {!filesOnly && !browserOnly && files && full && <div className="panel-scrim hide-mobile" onClick={() => setPanelFull(false)} title={t('exitFullscreen')} />}
       {!filesOnly && !browserOnly && files && !full && fileOpen && <div className="panel-resizer hide-mobile" onPointerDown={dragPanel} title={t('dragToResize')} />}
       {!filesOnly && !browserOnly && filesMounted && (
         <FilePanel
@@ -1441,7 +1492,7 @@ export function SessionView({
           sessionId={sessionId}
           status={info.status}
           fullscreen={full}
-          onFullscreen={() => setFull(!full)}
+          onFullscreen={() => setPanelFull(!full)}
           onClose={toggleFiles}
           onFileOpen={setFileOpen}
         />
