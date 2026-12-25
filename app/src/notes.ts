@@ -4,12 +4,25 @@
 // (reusing the same desktop source discovery as `bots.ts`).
 
 import { useSyncExternalStore } from 'react';
-import { extractMcpToolNames, hasCurrentNotesMcp, mergeSessionNotesMcp } from './notesMcpSync';
+import {
+  extractMcpToolNames,
+  hasCurrentNotesMcp,
+  isNotesMcpExplicitlyDisabled,
+  mergeSessionNotesMcp,
+  sideChatNotesClientMcp,
+  stripNotesMcpInstructions,
+} from './notesMcpSync';
 import { hubCall, rpc } from './transport';
-import { agentCaps, type AgentInfo, type SessionInfo } from './types';
+import { agentCaps, type AgentInfo, type SessionClientMcp, type SessionInfo } from './types';
 import { lsGet, lsSet } from './util';
 
-export { hasCurrentNotesMcp, mergeSessionNotesMcp };
+export {
+  hasCurrentNotesMcp,
+  isNotesMcpExplicitlyDisabled,
+  mergeSessionNotesMcp,
+  sideChatNotesClientMcp,
+  stripNotesMcpInstructions,
+};
 
 type HostAgentsLookup = (hostId: string) => readonly AgentInfo[] | undefined;
 let hostAgentsLookup: HostAgentsLookup | null = null;
@@ -555,6 +568,24 @@ export function toggleNotesFocusRail() {
 /** Return `yi_notes` ClientMcp spec if the notes engine is available and MCP is enabled. */
 export function getNotesClientMcpSpec(): ClientMcpSpec | null {
   return state.bootstrap?.mcpSpec ?? null;
+}
+
+/** True when Notes bootstrap has loaded and `settings.mcpEnabled` is explicitly disabled (`false`). */
+export function isNotesMcpDisabled(): boolean {
+  return isNotesMcpExplicitlyDisabled(state.bootstrap?.settings);
+}
+
+/** Return `[yi_notes]` ClientMcp payload (instructions stripped) for creating a side chat / review / copilot,
+ *  or `undefined` when Notes MCP is disabled/offline or the target agent lacks MCP support. */
+export function getSideChatNotesClientMcp(
+  hostId: string,
+  agentId: string,
+  supportsMcp?: boolean,
+): SessionClientMcp[] | undefined {
+  const spec = getNotesClientMcpSpec();
+  if (!spec) return undefined;
+  const canMcp = supportsMcp ?? agentCaps(agentId, hostAgentsLookup?.(hostId)).mcp;
+  return sideChatNotesClientMcp(spec, canMcp);
 }
 
 const syncedNotesMcp = new Map<string, string>();

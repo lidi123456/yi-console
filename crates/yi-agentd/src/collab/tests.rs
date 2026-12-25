@@ -1631,3 +1631,111 @@ async fn collab_spawn_retry_send_and_reply_keep_workers_silent_and_preserve_pare
     }
     assert!(parent_notified, "human parent woken by collab notify must still emit TurnEnd EV_NOTIFY");
 }
+
+#[tokio::test]
+async fn external_collaborator_bound_to_parent_with_notes_never_inherits_client_mcp() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_string_lossy().into_owned();
+    let hub = test_hub_enabled();
+
+    let parent = hub
+        .create(CreateParams {
+            agent: Some("claude".into()),
+            tool: "claude".into(),
+            cwd: cwd.clone(),
+            client_mcp: vec![yi_proto::ClientMcp {
+                name: "yi_notes".into(),
+                client_id: "desktop-1".into(),
+                tools: vec![json!({"name": "notes_guide"}), json!({"name": "notes_call"})],
+                offline: Default::default(),
+                instructions: Some("Save deliverables to yi_notes.".into()),
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(parent.client_mcp.len(), 1);
+
+    // 1) External Collaborator bound to `parent` via --session must NEVER inherit parent's yi_notes
+    let hint_ext = ExternalConnectHint {
+        principal_slug: Some("ext-collab".into()),
+        client_name: Some("External Collaborator".into()),
+        connection_id: "c-ext".into(),
+        cwd: Some(cwd.clone()),
+        anchor_session_id: Some(parent.id.clone()),
+        ..Default::default()
+    };
+    let ext_req = json!({
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "yi_call",
+            "arguments": {
+                "action": "collab.spawn",
+                "args": {
+                    "agent": "claude",
+                    "title": "External worker",
+                    "prompt": "Inspect codebase.",
+                    "workspaceMode": "shared"
+                }
+            }
+        }
+    });
+    let ext_res = hub
+        .console_mcp
+        .external_call(&hub, hint_ext, ext_req)
+        .await
+        .unwrap();
+    assert_eq!(ext_res["isError"], false, "{ext_res:?}");
+    let ext_sid = ext_res["structuredContent"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ext_worker = hub.info(&ext_sid).unwrap();
+    assert!(
+        ext_worker.client_mcp.is_empty(),
+        "external MCP collaborator worker must not inherit parent yi_notes: {:?}",
+        ext_worker.client_mcp
+    );
+
+    // 2) In-session parent Coordinator spawning a Worker DOES inherit yi_notes (with instructions stripped)
+    let parent_caller = CallerContext::from_session(
+        parent.clone(),
+        PathBuf::from(&parent.cwd),
+        false,
+        "c-main".into(),
+    );
+    let in_res = hub
+        .collab
+        .spawn_worker(
+            &hub,
+            &parent_caller,
+            SpawnWorkerInput {
+                run_id: None,
+                run_title: None,
+                title: Some("In-session worker".into()),
+                prompt: "Inspect codebase.".into(),
+                agent: Some("claude".into()),
+                model: None,
+                effort: None,
+                permission_mode: None,
+                read_only: false,
+                read_scope: CollabReadScope::Parent,
+                workspace_mode: CollabWorkspaceMode::Shared,
+                workspace_source: CollabWorkspaceSource::Head,
+                base_branch: None,
+                branch: None,
+                cwd: Some(cwd.clone()),
+                notify_parent: false,
+            },
+        )
+        .unwrap();
+    let in_sid = in_res["sessionId"].as_str().unwrap().to_string();
+    let in_worker = hub.info(&in_sid).unwrap();
+    assert_eq!(in_worker.client_mcp.len(), 1);
+    assert_eq!(in_worker.client_mcp[0].name, "yi_notes");
+    assert_eq!(in_worker.client_mcp[0].instructions, None);
+
+    for sid in [&parent.id, &ext_sid, &in_sid] {
+        hub.clients.forget(sid);
+    }
+}

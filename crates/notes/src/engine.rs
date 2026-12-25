@@ -97,6 +97,10 @@ pub(crate) struct ObservedSession {
     pub read_only_review: bool,
 }
 
+fn is_read_only_session_json(s: &Value) -> bool {
+    s["review"].is_object() || s["collab"]["readOnly"].as_bool() == Some(true)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SessionModeState {
     Normal,
@@ -634,7 +638,7 @@ impl Engine {
             .get(&(host.to_string(), sid.to_string()))
             .cloned();
         if hint_review == Some(true)
-            || (hint_review.is_none() && observed.as_ref().is_some_and(|s| s.read_only_review))
+            || observed.as_ref().is_some_and(|s| s.read_only_review)
         {
             return SessionModeState::ReadOnlyReview;
         }
@@ -689,7 +693,7 @@ impl Engine {
                 let title = s["title"].as_str().unwrap_or("").to_string();
                 let tool = extract_session_agent(s);
                 let perm = s["permissionMode"].as_str().unwrap_or("").to_string();
-                let read_only_review = s["review"].is_object();
+                let read_only_review = is_read_only_session_json(s);
                 sessions.insert(
                     (host.to_string(), sid.to_string()),
                     ObservedSession {
@@ -733,7 +737,7 @@ impl Engine {
                 let title = s["title"].as_str().unwrap_or("").to_string();
                 let tool = extract_session_agent(s);
                 let perm = s["permissionMode"].as_str().unwrap_or("").to_string();
-                let read_only_review = s["review"].is_object();
+                let read_only_review = is_read_only_session_json(s);
                 self.sessions.lock().unwrap().insert(
                     (host.to_string(), sid.to_string()),
                     ObservedSession {

@@ -2,6 +2,52 @@
 
 use super::*;
 
+/// Inherit valid, non-conflicting Client MCP registrations (such as `yi_notes`) from a
+/// non-Bot parent session onto a newly created structured MCP-capable side chat, stripping
+/// `instructions` so artifact-creation guidance stays scoped to top-level chats.
+///
+/// Inheritance is skipped when explicitly disabled (`inherit_parent_client_mcp == Some(false)`),
+/// when the child is a Bot session, or when the child is a collaboration Worker spawned by an
+/// external MCP principal (`ext:*`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_side_chat_client_mcp(
+    explicit: &[ClientMcp],
+    inherit_parent_client_mcp: Option<bool>,
+    side_chat: bool,
+    mode: SessionMode,
+    supports_mcp: bool,
+    bot: Option<&BotLink>,
+    collab: Option<&yi_proto::CollabWorkerMeta>,
+    side_parent: Option<&SessionInfo>,
+    settings: &DaemonSettings,
+) -> Vec<ClientMcp> {
+    let mut out = explicit.to_vec();
+    if inherit_parent_client_mcp == Some(false)
+        || !side_chat
+        || mode != SessionMode::Structured
+        || !supports_mcp
+        || bot.is_some()
+        || collab.is_some_and(|c| c.coordinator_principal_id.starts_with("ext:"))
+    {
+        return out;
+    }
+    let Some(parent) = side_parent.filter(|par| par.bot.is_none()) else {
+        return out;
+    };
+    for m in &parent.client_mcp {
+        if out.iter().any(|existing| existing.name == m.name) {
+            continue;
+        }
+        if crate::clientmcp::validate(std::slice::from_ref(m), settings).is_err() {
+            continue;
+        }
+        let mut inherited = m.clone();
+        inherited.instructions = None;
+        out.push(inherited);
+    }
+    out
+}
+
 impl Hub {
     /// After a daemon restart, the old tool processes are all gone, so mark everything exited. Queued messages come
     /// back held (`queue_paused` = restart): what the user meant to send next may no longer fit, so they wait for "resume"
@@ -675,6 +721,17 @@ impl Hub {
             .filter(|s| !s.trim().is_empty())
             .or_else(|| browser_meta.as_ref().map(|b| b.profile_name.clone()))
             .unwrap_or_default();
+        let client_mcp = resolve_side_chat_client_mcp(
+            &p.client_mcp,
+            p.inherit_parent_client_mcp,
+            side_chat,
+            mode,
+            supports_mcp,
+            p.bot.as_ref(),
+            p.collab.as_ref(),
+            side_parent.as_ref(),
+            &settings_snap,
+        );
         let info = SessionInfo {
             id,
             agent: session_kind.agent_id().cloned(),
@@ -725,7 +782,7 @@ impl Hub {
             pending: None,
             turn: None,
             bot: p.bot.clone(),
-            client_mcp: p.client_mcp.clone(),
+            client_mcp,
             append_system_prompt: p.append_system_prompt.clone().filter(|s| !s.trim().is_empty()),
             account_id,
             account_label,

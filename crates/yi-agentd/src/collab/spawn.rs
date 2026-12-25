@@ -730,6 +730,7 @@ impl CollabManager {
             prompt: None,
             parent_id,
             side_chat: true,
+            inherit_parent_client_mcp: caller.is_external().then_some(false),
             append_system_prompt: Some(system_prompt),
             account_id,
             worktree: create_worktree,

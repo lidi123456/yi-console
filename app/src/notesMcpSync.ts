@@ -37,6 +37,33 @@ export function hasCurrentNotesMcp(
   return curNames.length === specNames.length && curNames.every((n, i) => n === specNames[i]);
 }
 
+/** Return a `SessionClientMcp` copy of `spec` with `instructions` stripped (used for side chats, reviews, bots, and collab workers). */
+export function stripNotesMcpInstructions(spec: NotesClientMcpSpecLike): SessionClientMcp {
+  return {
+    name: spec.name,
+    clientId: spec.clientId,
+    tools: spec.tools,
+    ...(spec.offline ? { offline: spec.offline } : {}),
+  };
+}
+
+/** Build the `clientMcp` array for creating a side chat / review / copilot session when `supportsMcp` is true. */
+export function sideChatNotesClientMcp(
+  spec: NotesClientMcpSpecLike | null,
+  supportsMcp: boolean,
+): SessionClientMcp[] | undefined {
+  if (!spec || !supportsMcp) return undefined;
+  return [stripNotesMcpInstructions(spec)];
+}
+
+/** True when Notes settings explicitly disable `yi_notes` MCP (`mcpEnabled === false`), so new side chats
+ *  should opt out of inheriting a stale `client_mcp` registration from their parent session. */
+export function isNotesMcpExplicitlyDisabled(
+  settings: { mcpEnabled?: boolean } | null | undefined,
+): boolean {
+  return settings?.mcpEnabled === false;
+}
+
 /**
  * Pure helper: compute the updated `clientMcp` array if `info` is missing `yi_notes` or has an outdated spec,
  * preserving all other client MCP servers. Automatically strips `instructions` on `sideChat`, `review`, `bot`,
@@ -57,16 +84,12 @@ export function mergeSessionNotesMcp(
   if (info.tool === 'shell' || info.tool === 'files' || info.tool === 'browser') return null;
   if (opts?.supportsMcp === false) return null;
   if (info.bot && !opts?.onCite) return null;
+  if (info.collab?.coordinatorPrincipalId?.startsWith('ext:') && !opts?.onCite) return null;
   if (hasCurrentNotesMcp(info, spec)) return null;
   const existing = info.clientMcp ?? [];
   const stripInstructions = Boolean(info.sideChat || info.review || info.bot || info.collab);
   const effectiveSpec: SessionClientMcp = stripInstructions
-    ? {
-        name: spec.name,
-        clientId: spec.clientId,
-        tools: spec.tools,
-        ...(spec.offline ? { offline: spec.offline } : {}),
-      }
+    ? stripNotesMcpInstructions(spec)
     : spec;
   return [...existing.filter((m) => m.name !== spec.name), effectiveSpec];
 }

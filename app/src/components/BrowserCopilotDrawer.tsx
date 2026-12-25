@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { getAgentMru, queryAgentCatalog, recordAgentUse, resolveHostAgentCatalog } from '../agentCatalog';
 import { canUseNativeBrowser } from '../browserEngine';
 import { getT, useLang } from '../i18n';
+import { getSideChatNotesClientMcp, isNotesMcpDisabled } from '../notes';
 import { errorToast, useStore } from '../store';
 import { rpc } from '../transport';
 import { resolveSessionBadge, splitAgentId, type AgentId, type SessionInfo } from '../types';
@@ -77,6 +78,9 @@ export function BrowserCopilotDrawer({
     setCreating(true);
     try {
       const { tool, acpAgentId } = splitAgentId(agentId);
+      const selected = availableAgents.find((a) => a.id === agentId);
+      const notesClientMcp = getSideChatNotesClientMcp(hostId, agentId, selected?.capabilities.mcp);
+      const disableInheritClientMcp = isNotesMcpDisabled();
       const created = await rpc<SessionInfo>(hostId, 'session.create', {
         agent: agentId,
         tool,
@@ -87,6 +91,8 @@ export function BrowserCopilotDrawer({
         sideChat: true,
         browserUse: true,
         permissionMode: 'default',
+        ...(notesClientMcp ? { clientMcp: notesClientMcp } : {}),
+        ...(disableInheritClientMcp ? { inheritParentClientMcp: false } : {}),
       });
       recordAgentUse(agentId);
       onSelectSide(created.id);

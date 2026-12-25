@@ -401,6 +401,7 @@ async fn call_review_start(
         permission_mode,
         focus: args["focus"].as_str().map(str::to_string),
         ai_dispatched: true,
+        inherit_parent_client_mcp: caller.is_external().then_some(false),
     };
     let h_clone = hub.clone();
     let started = match tokio::task::spawn_blocking(move || review_service::start_review(&h_clone, input)).await {

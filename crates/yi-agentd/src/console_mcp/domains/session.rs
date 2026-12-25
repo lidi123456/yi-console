@@ -1657,6 +1657,7 @@ async fn call_session_spawn_side_chat(
         permission_mode: Some(perm),
         parent_id: Some(anchor.id.clone()),
         side_chat: true,
+        inherit_parent_client_mcp: caller.is_external().then_some(false),
         account_id: same_tool.then(|| anchor.account_id.clone()).flatten(),
         ai_dispatched: true,
         ..Default::default()

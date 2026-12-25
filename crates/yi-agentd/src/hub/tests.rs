@@ -8268,6 +8268,7 @@ async fn generic_acp_rejects_terminal_and_missing_or_disabled_agent() {
         computer_use: false,
         browser_use: false,
         client_mcp: vec![],
+        inherit_parent_client_mcp: None,
         append_system_prompt: None,
         account_id: None,
         review: None,
@@ -11421,6 +11422,270 @@ fn set_client_mcp_on_resumed_session_marks_client_mcp_notice_dirty() {
     )
     .unwrap();
     assert!(!rt.proc.lock().unwrap().client_mcp_notice_dirty);
+}
+
+#[tokio::test]
+async fn side_chat_inherits_parent_client_mcp_without_instructions() {
+    let mut settings = DaemonSettings::default();
+    test_stub_agent_binaries(&mut settings);
+    let hub = Hub::new(Store::open_memory().unwrap(), settings.clone());
+    test_hold_launches(&hub);
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().display().to_string();
+
+    let notes_mcp = ClientMcp {
+        name: "yi_notes".into(),
+        client_id: "desktop-1".into(),
+        tools: vec![json!({"name": "notes_guide"}), json!({"name": "notes_call"})],
+        offline: Default::default(),
+        instructions: Some("Save deliverables to yi_notes.".into()),
+    };
+    let custom_mcp = ClientMcp {
+        name: "custom_ext".into(),
+        client_id: "desktop-1".into(),
+        tools: vec![json!({"name": "ext_call"})],
+        offline: Default::default(),
+        instructions: Some("Custom instruction.".into()),
+    };
+
+    // 1) Top-level parent with yi_notes + custom_ext
+    let parent = hub
+        .create(CreateParams {
+            agent: Some("claude".into()),
+            tool: "claude".into(),
+            cwd: cwd.clone(),
+            client_mcp: vec![notes_mcp.clone(), custom_mcp.clone()],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(parent.client_mcp.len(), 2);
+    assert_eq!(
+        parent.client_mcp[0].instructions.as_deref(),
+        Some("Save deliverables to yi_notes.")
+    );
+
+    // 2) Regular side chat inherits parent client_mcp with instructions stripped
+    let regular_side = hub
+        .create(CreateParams {
+            agent: Some("claude".into()),
+            tool: "claude".into(),
+            cwd: cwd.clone(),
+            parent_id: Some(parent.id.clone()),
+            side_chat: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(regular_side.client_mcp.len(), 2);
+    assert_eq!(regular_side.client_mcp[0].name, "yi_notes");
+    assert_eq!(regular_side.client_mcp[0].client_id, "desktop-1");
+    assert_eq!(regular_side.client_mcp[0].instructions, None);
+    assert_eq!(regular_side.client_mcp[1].name, "custom_ext");
+    assert_eq!(regular_side.client_mcp[1].instructions, None);
+    let side_spec = hub.spec_for(&regular_side, false, 80, 24).unwrap();
+    assert!(side_spec.allow_mcp.iter().any(|m| m == "yi_notes"));
+    assert_eq!(side_spec.client_mcp_instructions, None);
+
+    // 3) Code review side chat inherits parent client_mcp with instructions stripped
+    let review_side = hub
+        .create(CreateParams {
+            agent: Some("claude".into()),
+            tool: "claude".into(),
+            cwd: cwd.clone(),
+            parent_id: Some(parent.id.clone()),
+            side_chat: true,
+            review: Some(ReviewMeta {
+                scope: "uncommitted".into(),
+                uncommitted_filter: None,
+                base: None,
+                target: None,
+                include_uncommitted: None,
+                merge_base: None,
+                base_rev: None,
+                end_rev: None,
+                commits: vec![],
+                contiguous: None,
+                range_expr: None,
+                scope_label: None,
+                included_files: vec![],
+                excluded_files: vec![],
+                total_files_count: None,
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(review_side.client_mcp.len(), 2);
+    assert!(review_side.client_mcp.iter().any(|m| m.name == "yi_notes" && m.instructions.is_none()));
+
+    // 4) Collab Worker sidecar inherits parent client_mcp with instructions stripped
+    let collab_side = hub
+        .create(CreateParams {
+            agent: Some("claude".into()),
+            tool: "claude".into(),
+            cwd: cwd.clone(),
+            parent_id: Some(parent.id.clone()),
+            side_chat: true,
+            collab: Some(CollabWorkerMeta {
+                run_id: "run-1".into(),
+                task_id: "task-1".into(),
+                attempt_id: "att-1".into(),
+                attempt_no: 1,
+                coordinator_principal_id: format!("session:{}", parent.id),
+                read_only: false,
+                read_scope: Default::default(),
+                snapshot_commit: None,
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(collab_side.client_mcp.len(), 2);
+    assert!(collab_side.client_mcp.iter().any(|m| m.name == "yi_notes" && m.instructions.is_none()));
+
+    // 5) Explicit caller client_mcp overrides same-named parent entry while still inheriting others
+    let fresh_notes = ClientMcp {
+        name: "yi_notes".into(),
+        client_id: "desktop-2".into(),
+        tools: vec![json!({"name": "notes_guide"}), json!({"name": "notes_call"})],
+        offline: Default::default(),
+        instructions: None,
+    };
+    let override_side = hub
+        .create(CreateParams {
+            agent: Some("claude".into()),
+            tool: "claude".into(),
+            cwd: cwd.clone(),
+            parent_id: Some(parent.id.clone()),
+            side_chat: true,
+            client_mcp: vec![fresh_notes],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(override_side.client_mcp.len(), 2);
+    let notes_entry = override_side.client_mcp.iter().find(|m| m.name == "yi_notes").unwrap();
+    assert_eq!(notes_entry.client_id, "desktop-2");
+    assert!(override_side.client_mcp.iter().any(|m| m.name == "custom_ext" && m.instructions.is_none()));
+
+    // 6) External MCP collab Worker (`ext:*`) must NEVER inherit parent client_mcp
+    let ext_collab_side = hub
+        .create(CreateParams {
+            agent: Some("claude".into()),
+            tool: "claude".into(),
+            cwd: cwd.clone(),
+            parent_id: Some(parent.id.clone()),
+            side_chat: true,
+            collab: Some(CollabWorkerMeta {
+                run_id: "run-ext".into(),
+                task_id: "task-ext".into(),
+                attempt_id: "att-ext".into(),
+                attempt_no: 1,
+                coordinator_principal_id: "ext:claude-code".into(),
+                read_only: false,
+                read_scope: Default::default(),
+                snapshot_commit: None,
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        ext_collab_side.client_mcp.is_empty(),
+        "external MCP collab worker must never inherit parent client_mcp"
+    );
+
+    // 7) Explicit opt-out (`inheritParentClientMcp: false`, e.g. when Notes mcpEnabled === false) skips inheritance
+    let opt_out_params: CreateParams = serde_json::from_value(json!({
+        "agent": "claude",
+        "tool": "claude",
+        "cwd": cwd,
+        "parentId": parent.id,
+        "sideChat": true,
+        "inheritParentClientMcp": false
+    }))
+    .unwrap();
+    assert_eq!(opt_out_params.inherit_parent_client_mcp, Some(false));
+    let opt_out_side = hub.create(opt_out_params).unwrap();
+    assert!(
+        opt_out_side.client_mcp.is_empty(),
+        "inheritParentClientMcp=false must not inherit parent client_mcp"
+    );
+
+    // 8) Edge cases via helper: non-MCP agent, Bot child/parent, and conflicting host MCP server are skipped cleanly
+    let non_mcp = super::restore::resolve_side_chat_client_mcp(
+        &[],
+        None,
+        true,
+        SessionMode::Structured,
+        false,
+        None,
+        None,
+        Some(&parent),
+        &settings,
+    );
+    assert!(non_mcp.is_empty());
+
+    let bot_link = BotLink {
+        bot_id: "b1".into(),
+        bot_name: "Bot".into(),
+        role: "bot".into(),
+        task_id: None,
+        client_id: String::new(),
+    };
+    let bot_child = super::restore::resolve_side_chat_client_mcp(
+        &[],
+        None,
+        true,
+        SessionMode::Structured,
+        true,
+        Some(&bot_link),
+        None,
+        Some(&parent),
+        &settings,
+    );
+    assert!(bot_child.is_empty());
+
+    let mut bot_parent = parent.clone();
+    bot_parent.bot = Some(bot_link);
+    let from_bot = super::restore::resolve_side_chat_client_mcp(
+        &[],
+        None,
+        true,
+        SessionMode::Structured,
+        true,
+        None,
+        None,
+        Some(&bot_parent),
+        &settings,
+    );
+    assert!(from_bot.is_empty());
+
+    let mut conflict_settings = settings.clone();
+    conflict_settings.mcp_servers.push(
+        serde_json::from_value(json!({"name": "yi_notes", "command": "x"})).unwrap(),
+    );
+    let filtered = super::restore::resolve_side_chat_client_mcp(
+        &[],
+        None,
+        true,
+        SessionMode::Structured,
+        true,
+        None,
+        None,
+        Some(&parent),
+        &conflict_settings,
+    );
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].name, "custom_ext");
+    assert_eq!(filtered[0].instructions, None);
+
+    for sid in [
+        &parent.id,
+        &regular_side.id,
+        &review_side.id,
+        &collab_side.id,
+        &override_side.id,
+        &ext_collab_side.id,
+        &opt_out_side.id,
+    ] {
+        hub.clients.forget(sid);
+    }
 }
 
 #[test]

@@ -5,6 +5,7 @@ import { resolveHostAgentCatalog } from '../agentCatalog';
 import { useBack } from '../back';
 import { deleteChatScrollState, deleteReviewPaneState } from '../chatScrollState';
 import { getT, useLang } from '../i18n';
+import { ensureSessionNotesMcp, useNotesState } from '../notes';
 import { getActiveReviewId, setActiveReviewId } from '../reviewState';
 import {
   bringSideChatToMain,
@@ -600,6 +601,11 @@ function RegularSideChatPane({
   const infoToolLabel = info ? sessionToolLabel(info, acpAgents, hostHello?.agents) : '';
   const connected = hostState === 'connected';
   const prewarm = useSessionPrewarm(hostId, info, connected);
+  const notesMcpSpec = useNotesState((s) => s.bootstrap?.mcpSpec ?? null);
+  useEffect(() => {
+    if (!connected || !info || !notesMcpSpec) return;
+    void ensureSessionNotesMcp(hostId, info);
+  }, [connected, hostId, info?.id, info?.mode, info?.tool, info?.agent, info?.acpAgentId, info?.clientMcp, notesMcpSpec]);
   const [usageOpen, setUsageOpen] = useState(false);
   const infoCaps = useMemo(() => agentCaps(info ?? null, hostHello?.agents), [info, hostHello?.agents]);
   const canSwitchAuth = !!info && hasAgentAuth(infoCaps);

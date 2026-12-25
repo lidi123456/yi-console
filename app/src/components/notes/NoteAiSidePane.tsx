@@ -14,7 +14,7 @@ import { getT, useLang } from '../../i18n';
 import {
   dismissNoteActivity,
   ensureSessionNotesMcp,
-  getNotesClientMcpSpec,
+  getSideChatNotesClientMcp,
   notesCall,
   useNotesState,
   type NoteDetail,
@@ -655,7 +655,11 @@ export function NoteAiSidePane({
     setCreating(true);
     try {
       const targetAgents = hostAgents(targetHost);
-      const mcpSpec = agentCapsOf(targetHost, targetAgent).mcp ? getNotesClientMcpSpec() : null;
+      const clientMcp = getSideChatNotesClientMcp(
+        targetHost,
+        targetAgent,
+        agentCapsOf(targetHost, targetAgent).mcp,
+      );
       const { tool: legacyTool, acpAgentId } = splitAgentId(targetAgent);
       const sameAgent =
         !!activeInfo && activeRef?.hostId === targetHost && targetAgent === currentAgent;
@@ -684,7 +688,7 @@ export function NoteAiSidePane({
         permissionMode: resolvedPerm,
         ...(resolvedModel ? { model: resolvedModel } : {}),
         ...(resolvedEffort ? { effort: resolvedEffort } : {}),
-        clientMcp: mcpSpec ? [mcpSpec] : undefined,
+        ...(clientMcp ? { clientMcp } : {}),
         appendSystemPrompt: buildCopilotSystemPrompt(detail, targetPolicy),
       });
       recordAgentUse(targetAgent);

@@ -3179,6 +3179,44 @@ async fn plan_mode_artifacts_only_and_readonly_strict_precedence() {
     .unwrap();
     assert_eq!(review_blocked["isError"], true);
 
+    // 2b. Read-only collab Worker (`collab.readOnly == true`) observed via session.updated MUST be strictly ReadOnly
+    // even in plan mode with allowArtifactsInPlan=true, artifactWriteMode=direct, and a legacy readOnlyReview=false hint.
+    notes.engine.observe(
+        "local",
+        "session.updated",
+        &json!({
+            "id": "s-collab-ro",
+            "title": "RO Worker",
+            "tool": "claude",
+            "permissionMode": "plan",
+            "collab": {
+                "runId": "r1",
+                "taskId": "t1",
+                "attemptId": "a1",
+                "attemptNo": 1,
+                "coordinatorPrincipalId": "session:p1",
+                "readOnly": true
+            }
+        }),
+    );
+    let ro_worker_blocked = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-collab-ro",
+            "permissionMode": "plan",
+            "readOnlyReview": false,
+            "tool": "notes_call",
+            "arguments": {
+                "action": "create_artifact",
+                "args": { "title": "Blocked Worker Artifact", "body": "Should fail\n" }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ro_worker_blocked["isError"], true);
+
     // 3. writePolicy == "readonly" ALWAYS takes strict precedence over artifactWriteMode == "direct"
     notes
         .engine

@@ -35,7 +35,14 @@ import {
 import { deriveSideTitle, sideChatTitle } from '../sideChat';
 import { errorToast, hostStatus, hydrateSessionFromCache, loadOlder, registerVisibleChildSession, retrySessionSync, skey, toast, useSessionData, useStore } from '../store';
 import { unmapHost } from '../bots';
-import { effectiveNotesSrc, openQuickCapture } from '../notes';
+import {
+  effectiveNotesSrc,
+  ensureSessionNotesMcp,
+  getSideChatNotesClientMcp,
+  isNotesMcpDisabled,
+  openQuickCapture,
+  useNotesState,
+} from '../notes';
 import { rpc } from '../transport';
 import {
   agentCaps,
@@ -969,6 +976,12 @@ export function ReviewLaunchDialog({
 
       const chosenModelConfig = configModel ? pickModelConfig(cfgOptions, config) : undefined;
       const reviewerLabel = selectedAgent?.displayName || TOOL_LABEL[tool] || agentId;
+      const notesClientMcp = getSideChatNotesClientMcp(
+        hostId,
+        agentId,
+        selectedAgent?.capabilities.mcp ?? agentCaps(agentId, hostAgentsList).mcp,
+      );
+      const disableInheritClientMcp = isNotesMcpDisabled();
       const created = await rpc<SessionInfo>(hostId, 'session.create', {
         agent: agentId,
         tool,
@@ -983,6 +996,8 @@ export function ReviewLaunchDialog({
         modelConfig: chosenModelConfig,
         title: tx('reviewSessionTitle', { tool: reviewerLabel, scope: scopeLabel }),
         review: reviewPayload,
+        ...(notesClientMcp ? { clientMcp: notesClientMcp } : {}),
+        ...(disableInheritClientMcp ? { inheritParentClientMcp: false } : {}),
       });
       recordAgentUse(agentId);
 
@@ -1772,6 +1787,11 @@ export function ReviewSidePane({
   const [, lang] = useLang();
   const connected = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status.status === 'connected');
   const prewarm = useSessionPrewarm(hostId, info, connected);
+  const notesMcpSpec = useNotesState((s) => s.bootstrap?.mcpSpec ?? null);
+  useEffect(() => {
+    if (!connected || !info || !notesMcpSpec) return;
+    void ensureSessionNotesMcp(hostId, info);
+  }, [connected, hostId, info?.id, info?.mode, info?.tool, info?.agent, info?.acpAgentId, info?.clientMcp, notesMcpSpec]);
   const inMemMeta = getReviewMeta(reviewSessionId);
   const meta = resolveReviewMeta(info, inMemMeta);
 

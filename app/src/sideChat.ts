@@ -2,10 +2,11 @@ import { recordAgentUse } from './agentCatalog';
 import { getComposerSnapshot } from './composerState';
 import { addContextRefToChat, type ContextRefInput } from './contextRefs';
 import { getT } from './i18n';
+import { getSideChatNotesClientMcp, isNotesMcpDisabled } from './notes';
 import { inheritPermMode, permModes } from './perm';
 import { getSession, hostAgents, hostStatus, loadSession, peekSession, skey, toast } from './store';
 import { rpc } from './transport';
-import { defaultCapabilitiesFor, isAiSession, sessionAgentId, sessionToolLabel, splitAgentId, TOOL_LABEL, type AcpAgentInfo, type AgentInfo, type HubEvent, type SessionInfo, type ToolKind } from './types';
+import { agentCaps, defaultCapabilitiesFor, isAiSession, sessionAgentId, sessionToolLabel, splitAgentId, TOOL_LABEL, type AcpAgentInfo, type AgentInfo, type HubEvent, type SessionInfo, type ToolKind } from './types';
 import { STATUS_LABEL } from './util';
 import { openFileInPanel } from './components/SessionActions';
 
@@ -139,6 +140,8 @@ export async function startSideChat(opts: {
   const { tool, acpAgentId } = splitAgentId(targetAgent);
   const parentAgent = sessionAgentId(parent);
   const sameAgent = targetAgent === parentAgent;
+  const notesClientMcp = getSideChatNotesClientMcp(hostId, targetAgent, agentCaps(targetAgent, agents).mcp);
+  const disableInheritClientMcp = isNotesMcpDisabled();
   const created = await rpc<SessionInfo>(hostId, 'session.create', {
     agent: targetAgent,
     tool,
@@ -151,6 +154,8 @@ export async function startSideChat(opts: {
     ...(sameAgent && parent.model ? { model: parent.model } : {}),
     ...(sameAgent && parent.effort ? { effort: parent.effort } : {}),
     ...(sameAgent && parent.accountId ? { accountId: parent.accountId } : {}),
+    ...(notesClientMcp ? { clientMcp: notesClientMcp } : {}),
+    ...(disableInheritClientMcp ? { inheritParentClientMcp: false } : {}),
     ...(prompt ? { prompt } : {}),
   });
   recordAgentUse(targetAgent);

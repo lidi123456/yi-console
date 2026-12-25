@@ -958,6 +958,9 @@ pub struct CreateParams {
     /// MCP servers served by a client (chat mode of the six AI tools only)
     #[serde(default)]
     pub client_mcp: Vec<ClientMcp>,
+    /// Whether a side chat inherits valid `client_mcp` entries from its parent session (`None` defaults to `true`)
+    #[serde(default)]
+    pub inherit_parent_client_mcp: Option<bool>,
     /// The Bot this session belongs to
     #[serde(default)]
     pub bot: Option<BotLink>,

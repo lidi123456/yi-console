@@ -84,6 +84,8 @@ pub struct StartReviewInput {
     pub focus: Option<String>,
     /// True when initiated programmatically by an AI agent via `console_mcp`.
     pub ai_dispatched: bool,
+    /// Whether the review side chat inherits parent `client_mcp` entries (`None` defaults to `true`).
+    pub inherit_parent_client_mcp: Option<bool>,
 }
 
 /// Normalize a file path emitted by an AI reviewer into repo-relative forward-slash form.
@@ -1325,6 +1327,7 @@ pub fn start_review(hub: &Arc<Hub>, input: StartReviewInput) -> Result<(SessionI
         permission_mode: Some(permission_mode),
         parent_id: Some(parent.id.clone()),
         side_chat: true,
+        inherit_parent_client_mcp: input.inherit_parent_client_mcp,
         account_id: input.account_id,
         review: Some(meta.clone()),
         ai_dispatched: input.ai_dispatched,

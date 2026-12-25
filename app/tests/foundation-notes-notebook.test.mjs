@@ -1,9 +1,17 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 
 import { normalizeTerminalStream, parseAnsi, stripAnsi, xterm256 } from '../src/ansi.ts';
 import { isNoteTab, noteTabLabel, noteTabPath, parseNoteTab } from '../src/noteTabPath.ts';
-import { hasCurrentNotesMcp, mergeSessionNotesMcp } from '../src/notesMcpSync.ts';
+import {
+  hasCurrentNotesMcp,
+  isNotesMcpExplicitlyDisabled,
+  mergeSessionNotesMcp,
+  sideChatNotesClientMcp,
+  stripNotesMcpInstructions,
+} from '../src/notesMcpSync.ts';
 import {
   isCacheableDiskFile,
   isDiskBackedTabKey,
@@ -141,7 +149,15 @@ describe('notesMcpSync fingerprint convergence & session-type instruction stripp
     for (const patch of [
       { sideChat: true },
       { review: { id: 'r1' } },
-      { collab: { runId: 'run-1', taskId: 't1', attemptNo: 1, parentSessionId: 'p1', role: 'worker' } },
+      {
+        collab: {
+          runId: 'run-1',
+          taskId: 't1',
+          attemptId: 'att-1',
+          attemptNo: 1,
+          coordinatorPrincipalId: 'session:p1',
+        },
+      },
     ]) {
       const merged = mergeSessionNotesMcp(
         { mode: 'structured', tool: 'claude', bot: undefined, clientMcp: [], ...patch },
@@ -151,6 +167,26 @@ describe('notesMcpSync fingerprint convergence & session-type instruction stripp
       assert.equal(merged?.[0].instructions, undefined);
     }
 
+    // External MCP collab Worker (`ext:*`) must NOT passively receive yi_notes on tab open
+    const extWorkerInfo = {
+      mode: 'structured',
+      tool: 'claude',
+      bot: undefined,
+      clientMcp: [],
+      sideChat: true,
+      collab: {
+        runId: 'run-ext',
+        taskId: 't-ext',
+        attemptId: 'att-ext',
+        attemptNo: 1,
+        coordinatorPrincipalId: 'ext:claude-code',
+      },
+    };
+    assert.equal(mergeSessionNotesMcp(extWorkerInfo, baseSpec), null);
+    const extWorkerCited = mergeSessionNotesMcp(extWorkerInfo, baseSpec, { onCite: true });
+    assert.equal(extWorkerCited?.length, 1);
+    assert.equal(extWorkerCited?.[0].instructions, undefined);
+
     const botCited = mergeSessionNotesMcp(
       { mode: 'structured', tool: 'claude', bot: { botId: 'b1', role: 'bot' }, clientMcp: [] },
       baseSpec,
@@ -158,5 +194,53 @@ describe('notesMcpSync fingerprint convergence & session-type instruction stripp
     );
     assert.equal(botCited?.length, 1);
     assert.equal(botCited?.[0].instructions, undefined);
+  });
+
+  test('stripNotesMcpInstructions, sideChatNotesClientMcp, and isNotesMcpExplicitlyDisabled prepare side-chat clientMcp safely', () => {
+    const stripped = stripNotesMcpInstructions({
+      ...baseSpec,
+      offline: { notes_call: 'offline' },
+    });
+    assert.equal(stripped.name, 'yi_notes');
+    assert.equal(stripped.clientId, 'client-1');
+    assert.deepEqual(stripped.offline, { notes_call: 'offline' });
+    assert.equal('instructions' in stripped, false);
+
+    assert.equal(sideChatNotesClientMcp(null, true), undefined);
+    assert.equal(sideChatNotesClientMcp(baseSpec, false), undefined);
+    const list = sideChatNotesClientMcp(baseSpec, true);
+    assert.equal(list?.length, 1);
+    assert.equal(list?.[0].name, 'yi_notes');
+    assert.equal(list?.[0].instructions, undefined);
+
+    assert.equal(isNotesMcpExplicitlyDisabled(null), false);
+    assert.equal(isNotesMcpExplicitlyDisabled(undefined), false);
+    assert.equal(isNotesMcpExplicitlyDisabled({ mcpEnabled: true }), false);
+    assert.equal(isNotesMcpExplicitlyDisabled({ mcpEnabled: false }), true);
+  });
+
+  test('side-chat creation and pane components wire yi_notes ClientMcp mount, opt-out, and backfill', () => {
+    const srcRoot = path.resolve(import.meta.dirname, '../src');
+    const read = (rel) => fs.readFileSync(path.join(srcRoot, rel), 'utf8');
+
+    for (const rel of [
+      'sideChat.ts',
+      'components/BrowserCopilotDrawer.tsx',
+      'components/ReviewTab.tsx',
+      'components/notes/NoteAiSidePane.tsx',
+    ]) {
+      const code = read(rel);
+      assert.match(code, /getSideChatNotesClientMcp/, `${rel} must attach yi_notes on side-chat creation`);
+    }
+
+    for (const rel of ['sideChat.ts', 'components/BrowserCopilotDrawer.tsx', 'components/ReviewTab.tsx']) {
+      const code = read(rel);
+      assert.match(code, /inheritParentClientMcp:\s*false/, `${rel} must opt out of parent client_mcp inheritance when mcpEnabled is false`);
+    }
+
+    for (const rel of ['components/SideChatTab.tsx', 'components/ReviewTab.tsx']) {
+      const code = read(rel);
+      assert.match(code, /ensureSessionNotesMcp\(hostId,\s*info\)/, `${rel} must backfill yi_notes on open side-chat panes`);
+    }
   });
 });

@@ -516,13 +516,15 @@ impl Clients {
                 }
                 let arguments = packet["params"]["arguments"].clone();
                 let project_name = self.resolve_project_name(&info.cwd).await;
+                let read_only_session = info.review.is_some()
+                    || info.collab.as_ref().is_some_and(|c| c.read_only);
                 let params = json!({
                     "sessionId": sid,
                     "server": server,
                     "tool": tool,
                     "arguments": arguments,
                     "permissionMode": info.permission_mode,
-                    "readOnlyReview": info.review.is_some(),
+                    "readOnlyReview": read_only_session,
                     "cwd": info.cwd,
                     "sessionTitle": info.title,
                     "projectName": project_name,
@@ -1042,6 +1044,51 @@ mod tests {
                 .and_then(|v| v.as_deref()),
             Some("my-main-repo")
         );
+
+        // Read-only collab Worker forwards readOnlyReview = true; writable collab Worker forwards false
+        for (sid, read_only, expected) in [
+            ("s-collab-ro", true, true),
+            ("s-collab-rw", false, false),
+        ] {
+            let mut cinfo = hub.info("s").unwrap();
+            cinfo.id = sid.into();
+            cinfo.cwd = wt_dir.display().to_string();
+            cinfo.permission_mode = Some(if read_only { "plan" } else { "default" }.into());
+            cinfo.side_chat = true;
+            cinfo.collab = Some(yi_proto::CollabWorkerMeta {
+                run_id: "r1".into(),
+                task_id: "t1".into(),
+                attempt_id: "a1".into(),
+                attempt_no: 1,
+                coordinator_principal_id: "session:p1".into(),
+                read_only,
+                read_scope: Default::default(),
+                snapshot_commit: None,
+            });
+            cinfo.client_mcp = vec![entry()];
+            let _rx_c = hub.test_insert_session(cinfo);
+            clients.tickets.lock().unwrap().insert(
+                (sid.into(), "yi_notes".into()),
+                Ticket { ticket: format!("tok-{sid}"), proxy: None },
+            );
+            let c3 = clients.clone();
+            let h3 = hub.clone();
+            let req = json!({
+                "sessionId": sid,
+                "server": "yi_notes",
+                "ticket": format!("tok-{sid}"),
+                "packet": {
+                    "method": "tools/call",
+                    "params": {"name": "notes_list", "arguments": {}}
+                }
+            });
+            let t3 = tokio::spawn(async move { c3.proxy(&h3, &req, pid).await });
+            let n3: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+            assert_eq!(n3["params"]["readOnlyReview"], expected);
+            let cid3 = n3["params"]["callId"].as_str().unwrap().to_string();
+            clients.result(9, &json!({"callId": cid3, "result": "ok"})).unwrap();
+            let _ = t3.await.unwrap().unwrap();
+        }
     }
 
     #[tokio::test]

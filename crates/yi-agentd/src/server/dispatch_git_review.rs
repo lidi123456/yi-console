@@ -167,6 +167,7 @@ pub(super) async fn dispatch(
                 permission_mode: p["permissionMode"].as_str().map(str::to_string),
                 focus: p["focus"].as_str().map(str::to_string),
                 ai_dispatched: false,
+                inherit_parent_client_mcp: p["inheritParentClientMcp"].as_bool(),
             };
             let (session, meta) = tokio::task::spawn_blocking(move || {
                 crate::review_service::start_review(&h, input)
