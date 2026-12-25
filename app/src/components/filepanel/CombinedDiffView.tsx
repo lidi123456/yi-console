@@ -2,11 +2,15 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { writeClipboard } from '../../clipboard';
 import { getComposerSnapshot, setComposerRefs, subscribeComposer } from '../../composerState';
 import { addContextRefToChat, type ContextRef } from '../../contextRefs';
+import {
+  filePanelViewedKey,
+  readFilePanelViewed,
+  writeFilePanelViewed,
+} from '../../filePanelLayout';
 import { getT, useLang } from '../../i18n';
 import { normalizeReviewPath } from '../../reviewState';
 import { skey as sessionKeyOf, toast } from '../../store';
 import { rpc } from '../../transport';
-import { lsGet, lsSet } from '../../util';
 import { PaneDiff } from '../DiffView';
 import { Icon } from '../Icon';
 import { askText, openMenu } from '../Overlay';
@@ -303,6 +307,7 @@ export function CombinedDiffView({
   hostId,
   cwd,
   sessionId,
+  storageSessionKey,
   scope = 'uncommitted',
   branchBase,
   turnBaseRef,
@@ -316,6 +321,7 @@ export function CombinedDiffView({
   hostId: string;
   cwd: string;
   sessionId?: string;
+  storageSessionKey?: string;
   scope?: CombinedDiffScope;
   branchBase?: string;
   turnBaseRef?: string;
@@ -382,8 +388,9 @@ export function CombinedDiffView({
       : scope === 'branch'
         ? `branch:${branchBase ?? ''}`
         : 'uncommitted';
-  const storageKey = `wt-viewed-${hostId}::${cwd}::${scopeTag}`;
-  const [viewed, setViewed] = useState<Record<string, string>>(() => lsGet<Record<string, string>>(storageKey, {}));
+  const viewedSessionKey = storageSessionKey || sKey || hostId;
+  const storageKey = filePanelViewedKey(viewedSessionKey, cwd, scopeTag);
+  const [viewed, setViewed] = useState<Record<string, string>>(() => readFilePanelViewed(viewedSessionKey, cwd, scopeTag));
   const [diffs, setDiffs] = useState<Record<string, string | null>>(() => ({ ...initialDiffs }));
   const [loadingMap, setLoadingMap] = useState<Record<string, boolean>>({});
   const [hideViewed, setHideViewed] = useState(false);
@@ -421,8 +428,8 @@ export function CombinedDiffView({
 
   useEffect(() => {
     loadedHashRef.current = {};
-    setViewed(lsGet<Record<string, string>>(storageKey, {}));
-  }, [storageKey]);
+    setViewed(readFilePanelViewed(viewedSessionKey, cwd, scopeTag));
+  }, [storageKey, viewedSessionKey, cwd, scopeTag]);
 
   const recordLoadedDiffs = useCallback(
     (incoming: Record<string, string | null | undefined>) => {
@@ -447,12 +454,12 @@ export function CombinedDiffView({
             }
           }
           if (!dirty) return cur;
-          lsSet(storageKey, next);
+          writeFilePanelViewed(viewedSessionKey, cwd, scopeTag, next);
           return next;
         });
       }
     },
-    [storageKey],
+    [viewedSessionKey, cwd, scopeTag],
   );
 
   // Hard reset only when repo/scope changes; soft-mark cached diffs stale on background refreshRev polls so
@@ -758,11 +765,11 @@ export function CombinedDiffView({
         const next = { ...cur };
         if (next[entry.rel] === fp) delete next[entry.rel];
         else next[entry.rel] = fp;
-        lsSet(storageKey, next);
+        writeFilePanelViewed(viewedSessionKey, cwd, scopeTag, next);
         return next;
       });
     },
-    [storageKey],
+    [viewedSessionKey, cwd, scopeTag],
   );
 
   const expandFile = useCallback((rel: string) => {
@@ -794,7 +801,7 @@ export function CombinedDiffView({
       } else {
         for (const e of entries) next[e.rel] = diffFingerprint(e);
       }
-      lsSet(storageKey, next);
+      writeFilePanelViewed(viewedSessionKey, cwd, scopeTag, next);
       return next;
     });
   };

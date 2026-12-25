@@ -7,6 +7,7 @@ import {
 } from '../chatScrollState';
 import { clearComposerState } from '../composerState';
 import { clearDirtyDraftsForHost } from '../draftCache';
+import { clearFilePanelHostStorage, pruneFilePanelHostStorage } from '../filePanelLayout';
 import { clearHostImageCaches, clearSessionImageCache } from '../imageCache';
 import { invalidateStaleLivePlaceholder } from '../sessionStream';
 import { getLang, trErr } from '../i18n';
@@ -159,6 +160,7 @@ function evictHost(hostId: string) {
   deleteSessionDiskCache(hostId);
   unsubQueue.clearHost(hostId);
   clearDirtyDraftsForHost(hostId);
+  clearFilePanelHostStorage(hostId);
   clearChatScrollStateForHost(hostId);
   clearReviewPaneStateForHost(hostId);
   clearHostImageCaches(hostId);
@@ -364,6 +366,10 @@ export async function refreshSessions(hostId: string) {
     const list = await rpc<SessionInfo[]>(hostId, 'session.list');
     if ((sessionLoadGen.get(hostId) ?? 0) !== gen) return;
     pruneHostSessions(hostId, list);
+    pruneFilePanelHostStorage(
+      hostId,
+      list.map((x) => x.id),
+    );
     for (const fn of hostSessionsSyncedListeners) fn(hostId, list);
     seedSideChatBaseline(hostId, list);
     const before = new Map((state.sessions[hostId] ?? []).map((x) => [x.id, x]));

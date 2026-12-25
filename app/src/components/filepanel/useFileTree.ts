@@ -8,6 +8,11 @@ import {
   type MutableRefObject,
   type RefObject,
 } from 'react';
+import {
+  filePanelExpandedKey,
+  readFilePanelExpanded,
+  writeFilePanelExpanded,
+} from '../../filePanelLayout';
 import { isDirtyOpenFile, isReloadableTextDiskTab, type OpenDiskFile, type OpenFile } from '../../fileTabPredicates';
 import { getT } from '../../i18n';
 import { errorToast, toast } from '../../store';
@@ -30,9 +35,11 @@ import {
 } from './utils';
 
 const tx = getT('filePanel');
+const EMPTY_EXPANDED_DIRS = new Set<string>();
 
 export function useFileTree(opts: {
   hostId: string;
+  sessionKey: string;
   cwd: string;
   lang: string;
   connected: boolean;
@@ -49,7 +56,7 @@ export function useFileTree(opts: {
   setTree: (open: boolean) => void;
   setFocusKey: (k: string | null) => void;
 }) {
-  const { hostId, cwd, lang, connected, visible } = opts;
+  const { hostId, sessionKey, cwd, lang, connected, visible } = opts;
 
   const [hidden, setHidden] = useState(() => lsGet('wp-hidden', true));
   const [root, setRoot] = useState<string | null>(() => rootCache.get(rootKey(hostId, cwd, hidden))?.path ?? null);
@@ -57,11 +64,30 @@ export function useFileTree(opts: {
     const c = rootCache.get(rootKey(hostId, cwd, hidden));
     return c ? { [c.path]: c.entries } : {};
   });
-  const expKey = `wp-exp-${hostId}/${cwd}`;
-  const [expanded, setExpanded] = useState<Set<string>>(() => new Set(lsGet<string[]>(expKey, [])));
+  const expKey = filePanelExpandedKey(sessionKey, cwd);
+  const [expandedState, setExpandedState] = useState<{ key: string; dirs: Set<string>; dirty: boolean }>(() => ({
+    key: expKey,
+    dirs: new Set(readFilePanelExpanded(sessionKey, cwd)),
+    dirty: false,
+  }));
+  const expanded = expandedState.key === expKey ? expandedState.dirs : EMPTY_EXPANDED_DIRS;
   const expandedRef = useRef(expanded);
   expandedRef.current = expanded;
   const expLoaded = useRef(expKey);
+  const expScopeRef = useRef({ expKey, sessionKey, cwd });
+  expScopeRef.current = { expKey, sessionKey, cwd };
+  const setExpanded = useCallback(
+    (next: Set<string> | ((prev: Set<string>) => Set<string>)) => {
+      const { expKey: curKey, sessionKey: curSk, cwd: curCwd } = expScopeRef.current;
+      setExpandedState((cur) => {
+        const base = cur.key === curKey ? cur.dirs : new Set(readFilePanelExpanded(curSk, curCwd));
+        const dirs = typeof next === 'function' ? next(base) : next;
+        if (cur.key === curKey && dirs === cur.dirs) return cur;
+        return { key: curKey, dirs, dirty: true };
+      });
+    },
+    [],
+  );
   const [treeLoading, setTreeLoading] = useState(false);
   const [loadingDirs, setLoadingDirs] = useState<Set<string>>(() => new Set());
   const treeGenRef = useRef(0);
@@ -87,6 +113,7 @@ export function useFileTree(opts: {
 
   const load = useCallback(
     async (dir: string, quiet = false) => {
+      const reqGen = treeGenRef.current;
       if (!quiet) {
         setLoadingDirs((s) => {
           const n = new Set(s);
@@ -96,9 +123,11 @@ export function useFileTree(opts: {
       }
       try {
         const r = await rpc<{ path: string; entries: DirEntry[] }>(hostId, 'fs.list', { path: dir, showHidden: hidden });
+        if (treeGenRef.current !== reqGen) return null;
         setKids((k) => ({ ...k, [dir]: r.entries }));
         return r.path;
       } catch (e) {
+        if (treeGenRef.current !== reqGen) return null;
         if (quiet) {
           setExpanded((x) => {
             if (!x.has(dir)) return x;
@@ -119,7 +148,7 @@ export function useFileTree(opts: {
         }
       }
     },
-    [hostId, hidden],
+    [hostId, hidden, setExpanded],
   );
 
   const loadDirsBatched = useCallback(
@@ -171,8 +200,8 @@ export function useFileTree(opts: {
     let want = expandedRef.current;
     if (expLoaded.current !== expKey) {
       expLoaded.current = expKey;
-      want = new Set(lsGet<string[]>(expKey, []));
-      setExpanded(want);
+      want = new Set(readFilePanelExpanded(sessionKey, cwd));
+      setExpandedState({ key: expKey, dirs: want, dirty: false });
     }
     setTreeLoading(true);
     rpc<{ path: string; entries: DirEntry[] }>(hostId, 'fs.list', { path: cwd, showHidden: hidden })
@@ -191,11 +220,13 @@ export function useFileTree(opts: {
       .finally(() => {
         if (treeGenRef.current === gen) setTreeLoading(false);
       });
-  }, [hostId, cwd, hidden]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [hostId, sessionKey, cwd, hidden]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
-    if (expLoaded.current === expKey) lsSet(expKey, [...expanded].slice(-300));
-  }, [expanded, expKey]);
+    if (expandedState.key === expKey && expandedState.dirty) {
+      writeFilePanelExpanded(sessionKey, cwd, [...expandedState.dirs].slice(-300));
+    }
+  }, [expandedState, expKey, sessionKey, cwd]);
 
   const refreshTree = () => {
     if (!root) return;

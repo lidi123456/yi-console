@@ -1,4 +1,5 @@
 import { createPendingDeleteTracker } from '../botCleanup';
+import { clearFilePanelSessionStorage } from '../filePanelLayout';
 import { forgetSessions, markSeen } from '../overview';
 import { recordSessionVisit, resolveAfterSessionRemoval, type SessionRef } from '../sessionNav';
 import { isHostSession, type SessionInfo } from '../types';
@@ -143,6 +144,7 @@ export function handleSessionsRemoved(hostId: string, sessionIds: string[]) {
   const removed = new Set(sessionIds);
   applySessionRemoval((r) => r.hostId === hostId && removed.has(r.sessionId));
   forgetSessions(hostId, sessionIds);
+  for (const sid of removed) clearFilePanelSessionStorage(hostId, sid);
 }
 
 export function goBack() {

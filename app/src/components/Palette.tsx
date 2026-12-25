@@ -2,13 +2,14 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useBack } from '../back';
 import { getT, useLang } from '../i18n';
 import { hasNoPrimaryOrCtrlMod, isImeComposing, isMacPlatform, isPrimaryMod } from '../keyboard';
-import { getState, goBack, goForward, navigate, openCliImportModal, orderedSessions, openNewSession, setState, toggleSidebar, useStore } from '../store';
+import { getState, goBack, goForward, navigate, openCliImportModal, orderedSessions, openNewSession, setState, skey, toggleSidebar, useStore } from '../store';
 import { openQuickCapture, openQuickSwitcher } from '../notes';
 import { openFileInPanel, renameSession } from './SessionActions';
+import { filePanelCwdKey, readFilePanelTabs } from '../filePanelLayout';
 import { isDiskBackedTabKey, stripDiffTabPrefix } from '../fileTabPredicates';
 import { isHostSession, resolveSessionBadge, sessionToolLabel } from '../types';
 import { HighlightText, buildCrossHostMessageMatches, useSessionContentSearch } from '../sessionContentSearch';
-import { basename, fuzzyScore, timeAgo } from '../util';
+import { basename, fuzzyScore, lsGet, timeAgo } from '../util';
 import { Icon, StatusSpinner, ToolBadge } from './Icon';
 import { unseenTurn, useSeenVersion } from '../overview';
 import { isSessionUnread, sessionStatusClass } from '../sidebarStatus';
@@ -244,26 +245,31 @@ export function Palette() {
     if (view.kind === 'session') {
       try {
         const curSess = sessions[view.hostId]?.find((x) => x.id === view.sessionId);
-        const tabStoreKey = curSess?.cwd ? `wp-open-${view.hostId}/${curSess.cwd}` : '';
-        const saved = tabStoreKey ? localStorage.getItem(tabStoreKey) : null;
-        if (saved) {
-          const parsed = JSON.parse(saved);
-          const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.tabs) ? parsed.tabs : [];
-          const seenPaths = new Set<string>();
-          for (const item of list.slice(0, 30)) {
-            const raw = typeof item === 'string' ? item : typeof item?.path === 'string' ? item.path : '';
-            if (!raw || !isDiskBackedTabKey(raw)) continue;
-            const p = stripDiffTabPrefix(raw);
-            if (!p || seenPaths.has(p)) continue;
-            seenPaths.add(p);
-            openTabEntries.push({
-              key: `tab-${p}`,
-              label: basename(p),
-              sub: p,
-              icon: 'file',
-              run: () => openFileInPanel(view.hostId, view.sessionId, p),
-            });
-          }
+        const sessionKey = skey(view.hostId, view.sessionId);
+        const panelCwd = lsGet<string>(filePanelCwdKey(sessionKey), '');
+        const activeCwd = panelCwd || curSess?.cwd || '';
+        const saved = activeCwd
+          ? readFilePanelTabs(sessionKey, activeCwd, {
+              standalone: curSess?.tool === 'files',
+              baseCwd: curSess?.cwd,
+              hostId: view.hostId,
+              sessionId: view.sessionId,
+            })
+          : null;
+        const list = saved?.tabs ?? [];
+        const seenPaths = new Set<string>();
+        for (const raw of list.slice(0, 30)) {
+          if (!raw || !isDiskBackedTabKey(raw)) continue;
+          const p = stripDiffTabPrefix(raw);
+          if (!p || seenPaths.has(p)) continue;
+          seenPaths.add(p);
+          openTabEntries.push({
+            key: `tab-${p}`,
+            label: basename(p),
+            sub: p,
+            icon: 'file',
+            run: () => openFileInPanel(view.hostId, view.sessionId, p),
+          });
         }
       } catch { /* ignore */ }
     }

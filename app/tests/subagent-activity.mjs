@@ -150,18 +150,19 @@ try {
     await saveShot(page, '01-subagent-desktop-live-light.png');
 
     // Subagent tabs must NOT be persisted in localStorage
-    const savedTabs = await page.evaluate(() => localStorage.getItem('wp-open-local//repo/hardware-eda'));
+    const savedTabs = await page.evaluate(() => localStorage.getItem('wp-open-local::main-sub-1::/repo/hardware-eda'));
     assert.ok(
       savedTabs && savedTabs.includes('/repo/hardware-eda/src/export.py') && !savedTabs.includes('subagent:'),
       `localStorage leaked subagent tab: ${savedTabs}`,
     );
 
-    // Switching to another session in the same cwd (with its own FilePanel open) must NOT leak this session's subagent tab,
-    // and switching back must restore the open subagent tab as active alongside export.py
+    // Switching to another session in the same cwd (with its own FilePanel open) must NOT leak this session's
+    // file tabs or subagent tab, and switching back must restore the open subagent tab as active alongside export.py
     await page.locator('.sidebar').getByText('DRC 规则矩阵梳理').click();
     await page.waitForFunction(() => document.querySelector('.session-name')?.textContent?.includes('DRC 规则矩阵梳理'));
     await page.locator('.wp-ftab').first().waitFor();
-    assert.equal(await page.locator('.wp-ftab').count(), 1, 'other session FilePanel must mount only its own shared file tab (export.py)');
+    assert.equal(await page.locator('.wp-ftab').count(), 1, 'other session FilePanel must mount only its own tab (drc.py)');
+    assert.match(await page.locator('.wp-ftab').first().innerText(), /drc\.py/);
     assert.equal(await page.locator('.wp-ftab-subagent').count(), 0, 'other session in same cwd must not see subagent tab');
 
     await page.locator('.sidebar').getByText('PCB 符号、封装与 3D 导出验证').click();
@@ -170,7 +171,7 @@ try {
     await page.locator('.wp-ftab-subagent').waitFor();
     assert.equal(await page.locator('.wp-ftab').count(), 2, 'subagent tab and export.py both restored after session switch');
     assert.match(await page.locator('.sub-title').innerText(), /Footprint and 3D features/);
-    const savedTabsAfterSwitch = await page.evaluate(() => localStorage.getItem('wp-open-local//repo/hardware-eda'));
+    const savedTabsAfterSwitch = await page.evaluate(() => localStorage.getItem('wp-open-local::main-sub-1::/repo/hardware-eda'));
     assert.ok(savedTabsAfterSwitch && !savedTabsAfterSwitch.includes('subagent:'), 'localStorage still omits subagent tabs after switch');
 
     // When a non-subagent tab (export.py) is active, switching away and back preserves both tabs with export.py still active

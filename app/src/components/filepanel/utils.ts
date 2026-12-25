@@ -25,13 +25,46 @@ export const STALE_REOPEN_MS = 10_000;
 export const UNTITLED = 'untitled:';
 export const isUntitled = (t: string) => t.startsWith(UNTITLED);
 
-/** Untitled text per panel (keyed like the remembered tabs), so it survives the panel remounting; it isn't kept across app restarts */
+/** Untitled text per panel (keyed by per-session tabsKey), so it survives remounts without leaking across sessions */
 export const untitledCache = new Map<string, Map<string, string>>();
 export const untitledStore = (key: string) => {
   let m = untitledCache.get(key);
   if (!m) untitledCache.set(key, (m = new Map()));
   return m;
 };
+
+export function clearUntitledForSession(sessionKey: string, hostId: string, sessionId: string) {
+  const prefix = `wp-open-${sessionKey}::`;
+  const legacyKey = `wp-open-s-${hostId}/${sessionId}`;
+  for (const k of [...untitledCache.keys()]) {
+    if (k.startsWith(prefix) || k === legacyKey) untitledCache.delete(k);
+  }
+}
+
+export function clearUntitledForHost(hostId: string) {
+  const prefix = `wp-open-${hostId}::`;
+  const legacyPrefix = `wp-open-s-${hostId}/`;
+  for (const k of [...untitledCache.keys()]) {
+    if (k.startsWith(prefix) || k.startsWith(legacyPrefix)) untitledCache.delete(k);
+  }
+}
+
+export function pruneUntitledForHost(hostId: string, liveSessionIds: Iterable<string>) {
+  const live = new Set(liveSessionIds);
+  const prefix = `wp-open-${hostId}::`;
+  const legacyPrefix = `wp-open-s-${hostId}/`;
+  for (const k of [...untitledCache.keys()]) {
+    if (k.startsWith(prefix)) {
+      const rest = k.slice(prefix.length);
+      const sep = rest.indexOf('::');
+      const sid = sep > 0 ? rest.slice(0, sep) : null;
+      if (sid !== null && !live.has(sid)) untitledCache.delete(k);
+    } else if (k.startsWith(legacyPrefix)) {
+      const sid = k.slice(legacyPrefix.length);
+      if (!live.has(sid)) untitledCache.delete(k);
+    }
+  }
+}
 
 /** VS Code's label for an untitled file: its first line (whitespace collapsed, at most 40 characters, needs a letter or digit), else Untitled-N */
 export const untitledLabel = (t: string, text: string) => {

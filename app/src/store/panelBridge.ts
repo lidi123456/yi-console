@@ -1,3 +1,4 @@
+import { filePanelOpenKey } from '../filePanelLayout';
 import { lsSet } from '../util';
 import { skey, state, type View } from './state';
 import { sessionInfo } from './agents';
@@ -44,7 +45,7 @@ function enqueueOpenFiles(hostId: string, targetId: string, reqs: OpenFileReq[])
   if (!reqs.length) return;
   const sessionId = panelSessionId(hostId, targetId);
   const k = skey(hostId, sessionId);
-  lsSet(`file-panel-${k}`, true);
+  lsSet(filePanelOpenKey(k), true);
   const q = pendingFiles.get(k) ?? [];
   for (const r of reqs) {
     const idx = q.findIndex((x) => x.path === r.path);

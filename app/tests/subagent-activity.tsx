@@ -454,6 +454,10 @@ let currentSessions = makeInitialSessions();
 let mainEvents: HubEvent[] = [...MAIN_EVENTS];
 
 class FixtureSocket {
+  static readonly CONNECTING = 0;
+  static readonly OPEN = 1;
+  static readonly CLOSING = 2;
+  static readonly CLOSED = 3;
   readyState = 0;
   onopen?: () => void;
   onmessage?: (event: { data: string }) => void;
@@ -548,10 +552,15 @@ function resetFixture() {
   localStorage.setItem('file-panel-local::main-sub-1', JSON.stringify(wantPanelOpen));
   localStorage.setItem('file-panel-local::other-sess-2', JSON.stringify(wantPanelOpen));
   localStorage.setItem(
-    'wp-open-local//repo/hardware-eda',
+    'wp-open-local::main-sub-1::/repo/hardware-eda',
     JSON.stringify({ tabs: ['/repo/hardware-eda/src/export.py'], current: '/repo/hardware-eda/src/export.py' }),
   );
+  localStorage.setItem(
+    'wp-open-local::other-sess-2::/repo/hardware-eda',
+    JSON.stringify({ tabs: ['/repo/hardware-eda/src/drc.py'], current: '/repo/hardware-eda/src/drc.py' }),
+  );
   localStorage.setItem('wp-tree-local::main-sub-1', JSON.stringify(false));
+  localStorage.setItem('wp-tree-local::other-sess-2', JSON.stringify(false));
   localStorage.setItem('file-panel-w', JSON.stringify(540));
 
   setState({

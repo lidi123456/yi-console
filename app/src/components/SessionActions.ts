@@ -6,6 +6,7 @@ import { agentCapsOf, errorToast, getState, handleSessionsRemoved, hostAgents, h
 import { hubCall, rpc } from '../transport';
 import { agentCaps, isAiSession, isHostSession, isScheduleEligibleSession, resolveAgentDisplay, resolveSessionBadge, sessionAgentId, sessionToolLabel, type AgentInfo, type HubEvent, type SessionInfo, type ToolKind } from '../types';
 import { requestScheduleModal } from './ScheduleModal';
+import { filePanelOpenKey, filePanelTreeOpenKey, filePanelViewKey } from '../filePanelLayout';
 import { downloadText, isMobile, lsSet, safeFileName, sessionMarkdown, toB64 } from '../util';
 import { customHandoffTemplate, handoffPrompt, handoffTemplate, handoffViaSessionRead, templateNeedsDigest, templateNeedsPath } from '../handoff';
 import { markSeen, markUnread, unseenTurn } from '../overview';
@@ -51,9 +52,9 @@ export const takeOpenChangesCwd = (hostId: string, sessionId: string): string | 
 export function showChanges(hostId: string, targetId: string, cwd?: string) {
   const sessionId = panelSessionId(hostId, targetId);
   const k = skey(hostId, sessionId);
-  lsSet(`file-panel-${k}`, true);
-  lsSet(`wp-tree-${k}`, true);
-  lsSet(`wp-view-${k}`, 'changes');
+  lsSet(filePanelOpenKey(k), true);
+  lsSet(filePanelTreeOpenKey(k), true);
+  lsSet(filePanelViewKey(k), 'changes');
   if (cwd) pendingChangesCwd.set(k, cwd);
   else pendingChangesCwd.delete(k);
   pendingChanges.add(k);
@@ -65,9 +66,9 @@ export function showChanges(hostId: string, targetId: string, cwd?: string) {
 /** Open the file panel on the "Changes" view scoped to a specific completed turn's checkpoint diff */
 export function showTurnDiff(hostId: string, sessionId: string, turn: number) {
   const k = skey(hostId, sessionId);
-  lsSet(`file-panel-${k}`, true);
-  lsSet(`wp-tree-${k}`, true);
-  lsSet(`wp-view-${k}`, 'changes');
+  lsSet(filePanelOpenKey(k), true);
+  lsSet(filePanelTreeOpenKey(k), true);
+  lsSet(filePanelViewKey(k), 'changes');
   pendingChanges.add(k);
   pendingTurns.set(k, turn);
   setTimeout(() => window.dispatchEvent(new CustomEvent(OPEN_CHANGES, { detail: { hostId, sessionId, turn } })), 0);

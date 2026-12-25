@@ -5,7 +5,14 @@ import { deleteDirtyDraft, getDirtyDraft, setDirtyDraft } from '../draftCache';
 import { getT, trErr, useLang } from '../i18n';
 import { usePageVisible } from '../overview';
 import { isConflict, isDisconnectedOrTimeout, isUnknownMethod } from '../rpcError';
-import { errorToast, hostStatus, navigate, openFileInPanel, openNewSession, skey, toast, useSessionData, useSessionDiffEvents, useStore } from '../store';
+import {
+  filePanelTabsKey,
+  filePanelTreeOpenKey,
+  filePanelViewKey,
+  readFilePanelTabs,
+  writeFilePanelTabs,
+} from '../filePanelLayout';
+import { errorToast, hostStatus, navigate, onHostEvicted, onHostSessionsSynced, onSessionEvicted, openFileInPanel, openNewSession, skey, toast, useSessionData, useSessionDiffEvents, useStore } from '../store';
 import { rpc } from '../transport';
 import type { FileDiff } from '../types';
 import { fmtSize, lsGet, lsSet } from '../util';
@@ -147,6 +154,8 @@ import { createTabSessionHelpers, useTabOverflow } from './filepanel/useTabHelpe
 import {
   baseName,
   beginWidthDrag,
+  clearUntitledForHost,
+  clearUntitledForSession,
   extOf,
   gitCache,
   gitKey,
@@ -160,6 +169,7 @@ import {
   MAIN_MIN,
   norm,
   parentOf,
+  pruneUntitledForHost,
   searchRows,
   sepOf,
   TREE_DEFAULT,
@@ -181,6 +191,15 @@ const NoteTabPane = lazy(() => import('./notes/NoteTabPane').then((m) => ({ defa
 const NotebookView = lazy(() => import('./notebook/NotebookView').then((m) => ({ default: m.NotebookView })));
 
 const tx = getT('filePanel');
+
+onSessionEvicted((hostId, sid) => clearUntitledForSession(skey(hostId, sid), hostId, sid));
+onHostEvicted((hostId) => clearUntitledForHost(hostId));
+onHostSessionsSynced((hostId, sessions) =>
+  pruneUntitledForHost(
+    hostId,
+    sessions.map((s) => s.id),
+  ),
+);
 
 export function FilePanel({
   hostId,
@@ -224,9 +243,9 @@ export function FilePanel({
   const sessionKey = skey(hostId, sessionId);
   const hostConnected = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status.status === 'connected');
   useBrowserProfiles(hostId, hostConnected);
-  const treeOpenKey = `wp-tree-${sessionKey}`;
-  const viewKey = `wp-view-${sessionKey}`;
-  const tabsKey = standalone ? `wp-open-s-${hostId}/${sessionId}` : `wp-open-${hostId}/${cwd}`;
+  const treeOpenKey = filePanelTreeOpenKey(sessionKey);
+  const viewKey = filePanelViewKey(sessionKey);
+  const tabsKey = filePanelTabsKey(sessionKey, cwd);
   const untitled = untitledStore(tabsKey);
   const [treeOpen, setTreeOpen] = useState(() => lsGet(treeOpenKey, true));
   const treeOpenRef = useRef(treeOpen);
@@ -479,6 +498,7 @@ export function FilePanel({
     sRows,
   } = useFileTree({
     hostId,
+    sessionKey,
     cwd,
     lang,
     connected,
@@ -663,6 +683,7 @@ export function FilePanel({
     path: string,
     quiet = false,
     force = false,
+    onError?: (err: unknown) => void,
   ): Promise<{ file: OpenDiskFile; fromCache: true } | { file: OpenFile; fromCache: false } | null> => {
     if (isSideTab(path)) return { file: { kind: 'side', path, rev: nextFileRev() }, fromCache: false };
     if (isSubagentTab(path)) return { file: { kind: 'subagent', path, rev: nextFileRev() }, fromCache: false };
@@ -755,6 +776,7 @@ export function FilePanel({
           };
         }
       }
+      onError?.(e);
       if (!quiet) errorToast(e);
       return null;
     }
@@ -1420,15 +1442,17 @@ export function FilePanel({
   };
   useEffect(() => {
     if (!root || restored.current) return;
-    restored.current = true;
-    const saved = lsGet<{ tabs: string[]; current: string | null } | null>(tabsKey, null);
+    const saved = readFilePanelTabs(sessionKey, cwd, { standalone, baseCwd, hostId, sessionId });
     const memSub = standalone ? { openedPaths: [], selectedPath: null } : getDesktopSubagentTabs(hostId, sessionId);
     const memSubTabs = memSub.openedPaths.filter((p) => {
       const parsed = parseSubagentTab(p);
       if (!parsed) return false;
       return !parsed.ownerSessionId || !rawHostSessions || hostSessions.some((s) => s.id === parsed.ownerSessionId);
     });
-    if (!saved?.tabs?.length && !memSubTabs.length) return;
+    if (!saved?.tabs?.length && !memSubTabs.length) {
+      restored.current = true;
+      return;
+    }
     const r = norm(root);
     const inRoot = (p: string) => norm(p).startsWith(r + '/');
     const savedKeep = (saved?.tabs ?? [])
@@ -1456,10 +1480,26 @@ export function FilePanel({
         : savedCur && keep.includes(savedCur)
           ? savedCur
           : keep[keep.length - 1];
-    if (!cur) return;
+    if (!cur) {
+      restored.current = true;
+      return;
+    }
+    if (
+      isDiskBackedTabKey(cur) &&
+      !hostConnectedRef.current &&
+      !hasCachedFile(stripDiffTabPrefix(cur)) &&
+      !getDirtyDraft(hostId, norm(stripDiffTabPrefix(cur)))
+    ) {
+      // Defer disk-file tab restoration while offline so persisted tabs are preserved and retried on reconnect.
+      return;
+    }
+    restored.current = true;
     const restoreSeq = openSeqRef.current;
     restoring.current = true;
-    readFileWithMeta(cur, true).then((res) => {
+    let readErr: unknown = undefined;
+    readFileWithMeta(cur, true, false, (err) => {
+      readErr = err;
+    }).then((res) => {
       if (!mountedRef.current) return;
       restoring.current = false;
       const f = res?.file ?? null;
@@ -1478,8 +1518,14 @@ export function FilePanel({
         return;
       }
       if (!f) {
+        if (!hostConnectedRef.current || (readErr !== undefined && isDisconnectedOrTimeout(readErr))) {
+          restored.current = false;
+          syncSubagentTabsNow(openTabsRef.current, fileRef.current);
+          return;
+        }
         const remaining = keep.filter((t) => t !== cur);
         if (!remaining.length) {
+          writeFilePanelTabs(sessionKey, cwd, [], null, { standalone, baseCwd, hostId, sessionId });
           syncSubagentTabsNow(openTabsRef.current, fileRef.current);
           return;
         }
@@ -1502,7 +1548,7 @@ export function FilePanel({
         else if ((isAiTab(f.path) || isSideTab(f.path) || isSubagentTab(f.path) || isNoteTab(f.path)) && lsGet<boolean | null>(treeOpenKey, null) === null) setTreeOpen(false);
       }
     });
-  }, [root]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [root, hostConnected]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     if (!restored.current || restoring.current || !root) return;
     const persistTabs = tabs.filter((t) => !isReviewTab(t) && !isSubagentTab(t));
@@ -1510,9 +1556,9 @@ export function FilePanel({
       file?.path && !isReviewTab(file.path) && !isSubagentTab(file.path) && persistTabs.includes(file.path)
         ? file.path
         : null;
-    lsSet(tabsKey, { tabs: persistTabs, current: persistCur });
+    writeFilePanelTabs(sessionKey, cwd, persistTabs, persistCur, { standalone, baseCwd, hostId, sessionId });
     syncSubagentTabsNow(tabs, file);
-  }, [tabs.join('|'), file?.kind, file?.path, root, hostId, sessionId, standalone]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [tabs.join('|'), file?.kind, file?.path, root, hostId, sessionId, sessionKey, cwd, baseCwd, standalone]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (!visible || file?.kind !== 'subagent') return;
@@ -3403,6 +3449,7 @@ export function FilePanel({
               hostId={hostId}
               cwd={cwd}
               sessionId={canAttachToChat ? sessionId : undefined}
+              storageSessionKey={sessionKey}
               scope={diffScope}
               branchBase={effBranchBase}
               turnBaseRef={activeTurnCkpt?.baseRef}

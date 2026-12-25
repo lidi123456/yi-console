@@ -22,6 +22,7 @@ import { AI_PREFIX } from './AiBrowser';
 import { beginWidthDrag, FilePanel } from './FilePanel';
 import {
   NARROW_SPLIT_OVERLAY_PX,
+  filePanelCwdKey,
   filePanelOpenKey,
   readFilePanelFull,
   resolveInitialPanelFull,
@@ -277,7 +278,7 @@ export function SessionView({
     return () => window.removeEventListener('keydown', onKey);
   }, [files, key, filesKey, standalonePanel, hostId, sessionId]);
   // Active directory in the file panel (defaults to info.cwd; can switch to any detected git worktree of the same repo)
-  const panelCwdKey = `file-panel-cwd-${key}`;
+  const panelCwdKey = filePanelCwdKey(key);
   const [panelCwd, setPanelCwd] = useState(() => lsGet(panelCwdKey, ''));
   // One-shot directory override from Overview's ProjectPanel / side chat "View changes" (never persisted to localStorage)
   const [tempPanelCwd, setTempPanelCwd] = useState(() => takeOpenChangesCwd(hostId, sessionId) ?? '');
