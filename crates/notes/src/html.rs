@@ -281,19 +281,142 @@ fn find_tag_open_end(lower: &str, tag: &str) -> Option<usize> {
     None
 }
 
-/// Extract the text content inside the first `<tag>...</tag>` pair (ASCII case-insensitive).
-fn extract_first_tag_inner(raw: &str, tag: &str) -> Option<String> {
-    let lower = raw.to_ascii_lowercase();
-    let open_end = find_tag_open_end(&lower, tag)?;
-    let close_needle = format!("</{tag}");
-    let close_rel = lower[open_end..].find(&close_needle)?;
-    let inner = &raw[open_end..open_end + close_rel];
+/// Locate the byte range `(open_end, close_start)` inside the first non-self-closing
+/// `<tag ...>...</tag>` pair in `cleaned` (where non-prose blocks have been space-blanked
+/// preserving exact 1:1 byte offsets into the original HTML).
+fn find_first_tag_inner_span(cleaned: &str, tag: &str) -> Option<(usize, usize)> {
+    let bytes = cleaned.as_bytes();
+    let tag_bytes = tag.as_bytes();
+    let mut i = 0usize;
+    while i + 2 + tag_bytes.len() <= bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if bytes[i + 1] != b'/' && match_tag_name_ci(bytes, i + 1, tag_bytes) {
+            let name_end = i + 1 + tag_bytes.len();
+            let Some((open_end, self_closing)) = scan_open_tag_end(bytes, name_end) else {
+                return None;
+            };
+            if self_closing {
+                i = open_end;
+                continue;
+            }
+            let mut j = open_end;
+            while j + 2 + tag_bytes.len() <= bytes.len() {
+                if bytes[j] == b'<'
+                    && bytes[j + 1] == b'/'
+                    && match_tag_name_ci(bytes, j + 2, tag_bytes)
+                {
+                    let after_close = j + 2 + tag_bytes.len();
+                    if matches!(
+                        bytes.get(after_close).copied(),
+                        Some(b'>' | b' ' | b'\t' | b'\r' | b'\n')
+                    ) {
+                        return Some((open_end, j));
+                    }
+                }
+                j += 1;
+            }
+            return None;
+        }
+        // Skip other HTML tags (including quoted attribute values such as `<meta content="...">`
+        // or `<iframe srcdoc="...<title>...</title>...">`) so attributes cannot spoof tags.
+        let next = bytes[i + 1];
+        if next.is_ascii_alphabetic() || matches!(next, b'/' | b'!' | b'?') {
+            if let Some((tag_end, _)) = scan_open_tag_end(bytes, i + 1) {
+                i = tag_end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Extract the text content inside the first `<tag>...</tag>` pair (ASCII case-insensitive)
+/// from space-blanked prose HTML.
+fn extract_first_tag_inner(cleaned: &str, tag: &str) -> Option<String> {
+    let (open_end, close_start) = find_first_tag_inner_span(cleaned, tag)?;
+    let inner = &cleaned[open_end..close_start];
     let stripped = strip_all_tags(inner);
     let collapsed = collapse_ws(&decode_basic_entities(&stripped));
     if collapsed.is_empty() {
         None
     } else {
         Some(collapsed)
+    }
+}
+
+/// Update (or insert) the document `<title>` element in `raw` so the indexed HTML title matches
+/// `new_title` without modifying `<h1>` or any other body markup, comments, `<script>`, `<style>`,
+/// or `<svg>` blocks. Returns `None` when no file edit is required.
+pub fn set_html_title(raw: &str, new_title: &str, fallback_stem: &str) -> Option<String> {
+    let clean = collapse_ws(new_title);
+    if clean.is_empty() {
+        return None;
+    }
+    let cleaned = strip_non_prose_blocks(raw);
+    let esc = escape_html_text(&clean);
+
+    if let Some((open_end, close_start)) = find_first_tag_inner_span(&cleaned, "title") {
+        if raw.is_char_boundary(open_end) && raw.is_char_boundary(close_start) {
+            let cur_inner =
+                collapse_ws(&decode_basic_entities(&strip_all_tags(&raw[open_end..close_start])));
+            if cur_inner == clean {
+                return None;
+            }
+            let mut out = String::with_capacity(raw.len() + esc.len());
+            out.push_str(&raw[..open_end]);
+            out.push_str(&esc);
+            out.push_str(&raw[close_start..]);
+            return Some(out);
+        }
+    }
+
+    match find_safe_artifact_meta_target(raw) {
+        PrefixInsertTarget::InsideHead(head_pos) => {
+            let snippet = format!("\n  <title>{esc}</title>");
+            let mut out = String::with_capacity(raw.len() + snippet.len());
+            out.push_str(&raw[..head_pos]);
+            out.push_str(&snippet);
+            out.push_str(&raw[head_pos..]);
+            Some(out)
+        }
+        PrefixInsertTarget::AfterHtmlOpen(html_pos) => {
+            let snippet = format!("\n<head>\n  <title>{esc}</title>\n</head>");
+            let mut out = String::with_capacity(raw.len() + snippet.len());
+            out.push_str(&raw[..html_pos]);
+            out.push_str(&snippet);
+            out.push_str(&raw[html_pos..]);
+            Some(out)
+        }
+        PrefixInsertTarget::WrapFragment => {
+            if extract_first_tag_inner(&cleaned, "h1").is_none() && clean == fallback_stem {
+                return None;
+            }
+            let bytes = raw.as_bytes();
+            let bom_len = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                3
+            } else {
+                0
+            };
+            let after_ws = skip_ascii_ws_and_comments(bytes, bom_len);
+            if let Some(after_doctype) = advance_leading_tag_ci(bytes, after_ws, b"<!doctype") {
+                let snippet = format!("\n<title>{esc}</title>");
+                let mut out = String::with_capacity(raw.len() + snippet.len());
+                out.push_str(&raw[..after_doctype]);
+                out.push_str(&snippet);
+                out.push_str(&raw[after_doctype..]);
+                return Some(out);
+            }
+            let snippet = format!("<title>{esc}</title>\n");
+            let mut out = String::with_capacity(raw.len() + snippet.len());
+            out.push_str(&raw[..bom_len]);
+            out.push_str(&snippet);
+            out.push_str(&raw[bom_len..]);
+            Some(out)
+        }
     }
 }
 
@@ -666,8 +789,9 @@ pub fn index_html_from_raw_with_times(
     };
     let stem = strip_note_ext(file_name).to_string();
 
-    let title = extract_first_tag_inner(raw, "title")
-        .or_else(|| extract_first_tag_inner(raw, "h1"))
+    let cleaned_html = strip_non_prose_blocks(raw);
+    let title = extract_first_tag_inner(&cleaned_html, "title")
+        .or_else(|| extract_first_tag_inner(&cleaned_html, "h1"))
         .unwrap_or_else(|| stem.clone());
 
     let artifact_type = extract_meta_content(raw, "yi-artifact-type");
@@ -683,7 +807,6 @@ pub fn index_html_from_raw_with_times(
         }
     }
 
-    let cleaned_html = strip_non_prose_blocks(raw);
     let outline = extract_html_outline(&cleaned_html);
     let body_slice = {
         let low = cleaned_html.to_ascii_lowercase();

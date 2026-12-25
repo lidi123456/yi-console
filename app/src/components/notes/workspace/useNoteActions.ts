@@ -57,7 +57,7 @@ export function useNoteActions(opts: {
   registerLocalNote: (meta: NoteMeta) => void;
   openNote: (path: string, openOpts?: { newTab?: boolean; pane?: NotePaneId; skipHistory?: boolean; inSplit?: boolean }) => void;
   expandFolderPath: (folderPath: string) => void;
-  propagatePathRename: (fromPath: string, toPath: string, isFolder: boolean) => void;
+  propagatePathRename: (fromPath: string, toPath: string, isFolder: boolean, nextMeta?: NoteMeta) => void;
   hydrateVaultState: (nextVid: string, explicitPath?: string) => void;
   setScope: (s: ScopeFilter) => void;
   setNavMode: (m: NotesNavMode) => void;
@@ -189,7 +189,7 @@ export function useNoteActions(opts: {
         { vaultId: opts.vaultId, fromPath, toPath, updateLinks: true },
         opts.src,
       );
-      opts.propagatePathRename(fromPath, res.note.meta.path, false);
+      opts.propagatePathRename(fromPath, res.note.meta.path, false, res.note.meta);
       if (targetFolder) opts.expandFolderPath(targetFolder);
       const destLabel = targetFolder || t('vaultRoot');
       toast(
@@ -213,7 +213,7 @@ export function useNoteActions(opts: {
         { vaultId: meta.vaultId, fromPath: meta.path, toPath: next, updateLinks: true },
         opts.src,
       );
-      opts.propagatePathRename(meta.path, res.note.meta.path, false);
+      opts.propagatePathRename(meta.path, res.note.meta.path, false, res.note.meta);
       toast(t('renamedNote', { count: res.updatedLinks }));
     } catch (e) {
       errorToast(e);

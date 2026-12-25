@@ -18,7 +18,7 @@ pub use parse_serialize::{
 };
 pub use patch_ops::{
     apply_notebook_cell_ops, apply_notebook_properties, build_notebook_json,
-    summarize_notebook_diff,
+    summarize_notebook_diff, sync_notebook_title,
 };
 pub use rehydrate_budget::{
     detach_disk_matching_outputs, detach_large_outputs, extract_detached_output,

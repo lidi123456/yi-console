@@ -5462,3 +5462,310 @@ async fn vault_watch_engine_sustained_notify_burst_does_not_starve_periodic_prob
         "periodic probe must execute for passive vault under sustained notify load: {passive_stats:?}"
     );
 }
+
+#[test]
+fn html_set_title_handles_comments_svg_scripts_missing_head_and_fragments() {
+    // 1. Updates real <title> while ignoring comments, <svg><title>, and <script> literals
+    let doc = concat!(
+        "<!doctype html>\n",
+        "<!-- <title>Commented Title</title> -->\n",
+        "<html>\n<head>\n",
+        "  <svg><title>Icon Tooltip</title></svg>\n",
+        "  <title>Old Deck</title>\n",
+        "</head>\n<body>\n",
+        "  <h1>Hero Banner</h1>\n",
+        "  <script>const tpl = '<title>Script Fake</title>';</script>\n",
+        "</body>\n</html>\n",
+    );
+    let updated = crate::html::set_html_title(doc, "Quiet & Speed <v2>", "Quiet - Speed -v2-")
+        .expect("should update real <title>");
+    assert!(updated.contains("<!-- <title>Commented Title</title> -->"));
+    assert!(updated.contains("<svg><title>Icon Tooltip</title></svg>"));
+    assert!(updated.contains("<title>Quiet &amp; Speed &lt;v2&gt;</title>"));
+    assert!(updated.contains("<h1>Hero Banner</h1>"));
+    assert!(updated.contains("const tpl = '<title>Script Fake</title>';"));
+    let idx = crate::html::index_html_from_raw_with_times(
+        "default",
+        "Quiet - Speed -v2-.html",
+        &updated,
+        updated.len() as u64,
+        1000,
+        1000,
+        false,
+    );
+    assert_eq!(idx.meta.title, "Quiet & Speed <v2>");
+    // Idempotent when already matching
+    assert!(crate::html::set_html_title(&updated, "Quiet & Speed <v2>", "Quiet - Speed -v2-").is_none());
+
+    // 2. Empty <title></title> is filled in-place without adding a second <title>
+    let empty_t = "<!doctype html><html><head><title></title></head><body><h1>Hero</h1></body></html>";
+    let filled = crate::html::set_html_title(empty_t, "Filled", "Filled").unwrap();
+    assert_eq!(
+        filled,
+        "<!doctype html><html><head><title>Filled</title></head><body><h1>Hero</h1></body></html>"
+    );
+
+    // 3. Missing <title> inside <head> inserts <title> while leaving <h1> untouched
+    let no_title = "<!doctype html><html><head><meta charset=\"utf-8\"></head><body><h1>Keep H1</h1></body></html>";
+    let inserted = crate::html::set_html_title(no_title, "Renamed Deck", "Renamed Deck").unwrap();
+    assert!(inserted.contains("<title>Renamed Deck</title>"));
+    assert!(inserted.contains("<h1>Keep H1</h1>"));
+
+    // 4. Missing <head> under <html> inserts <head><title>...</title></head>
+    let no_head = "<!doctype html><html lang=\"en\"><body><h1>Body</h1></body></html>";
+    let with_head = crate::html::set_html_title(no_head, "Fresh", "Fresh").unwrap();
+    assert!(with_head.contains("<head>\n  <title>Fresh</title>\n</head>"));
+    assert!(with_head.contains("<h1>Body</h1>"));
+
+    // 5. Bare fragment without <h1> needs no edit when title matches stem, but prepends <title> if <h1> exists
+    let plain_frag = "<section><p>Hello</p></section>";
+    assert!(crate::html::set_html_title(plain_frag, "Hello", "Hello").is_none());
+    let h1_frag = "<h1>Original Heading</h1><p>Body</p>";
+    let patched_frag = crate::html::set_html_title(h1_frag, "Renamed Frag", "Renamed Frag").unwrap();
+    assert!(patched_frag.starts_with("<title>Renamed Frag</title>\n"));
+    assert!(patched_frag.contains("<h1>Original Heading</h1>"));
+
+    // 6. Quoted HTML inside attributes (<meta content="...">, <iframe srcdoc="...">) must never be matched or mutated
+    let attr_doc = concat!(
+        "<!doctype html>\n",
+        "<html><head>\n",
+        "  <meta name=\"description\" content=\"Example <title>Meta Fake</title> and <h1>Meta H1</h1>\">\n",
+        "  <title>Real Page Title</title>\n",
+        "</head><body>\n",
+        "  <iframe srcdoc=\"<html><head><title>Iframe Fake</title></head><body><h1>Iframe H1</h1></body></html>\"></iframe>\n",
+        "</body></html>\n",
+    );
+    let idx_attr = crate::html::index_html_from_raw_with_times(
+        "default",
+        "Attr.html",
+        attr_doc,
+        attr_doc.len() as u64,
+        1000,
+        1000,
+        false,
+    );
+    assert_eq!(idx_attr.meta.title, "Real Page Title");
+    let patched_attr = crate::html::set_html_title(attr_doc, "Updated Real Title", "Updated Real Title")
+        .expect("should update real <title> instead of meta/iframe attribute");
+    assert!(patched_attr.contains("content=\"Example <title>Meta Fake</title> and <h1>Meta H1</h1>\""));
+    assert!(patched_attr.contains("<title>Updated Real Title</title>"));
+    assert!(patched_attr.contains("srcdoc=\"<html><head><title>Iframe Fake</title></head><body><h1>Iframe H1</h1></body></html>\""));
+
+    // Attribute-only <title> inside <iframe srcdoc> when document has no real <title> must insert into <head>
+    let iframe_only = "<!doctype html><html><head><meta charset=\"utf-8\"></head><body><iframe srcdoc=\"<title>Nested</title>\"></iframe><h1>Outer</h1></body></html>";
+    let idx_iframe = crate::html::index_html_from_raw_with_times(
+        "default",
+        "Outer.html",
+        iframe_only,
+        iframe_only.len() as u64,
+        1000,
+        1000,
+        false,
+    );
+    assert_eq!(idx_iframe.meta.title, "Outer");
+    let patched_iframe = crate::html::set_html_title(iframe_only, "Renamed Outer", "Renamed Outer").unwrap();
+    assert!(patched_iframe.contains("<head>\n  <title>Renamed Outer</title><meta charset=\"utf-8\"></head>"));
+    assert!(patched_iframe.contains("srcdoc=\"<title>Nested</title>\""));
+
+    // 7. HTML5 documents with <!doctype html> but omitted <html>/<head> must insert <title> AFTER <!doctype> (avoid Quirks Mode)
+    let doctype_omitted = "<!doctype html>\n<meta charset=\"utf-8\">\n<h1>No Html Or Head</h1>";
+    let patched_dt = crate::html::set_html_title(doctype_omitted, "Standards Mode", "Standards Mode").unwrap();
+    assert!(
+        patched_dt.starts_with("<!doctype html>\n<title>Standards Mode</title>\n<meta charset=\"utf-8\">"),
+        "expected <title> inserted immediately after <!doctype html>, got: {patched_dt}"
+    );
+    let bom_doctype = "\u{feff}<!-- lead -->\n<!DOCTYPE html>\n<h1>Bom Doc</h1>";
+    let patched_bom = crate::html::set_html_title(bom_doctype, "Bom Standards", "Bom Standards").unwrap();
+    assert!(
+        patched_bom.starts_with("\u{feff}<!-- lead -->\n<!DOCTYPE html>\n<title>Bom Standards</title>\n<h1>Bom Doc</h1>"),
+        "expected BOM + comment + DOCTYPE preserved before <title>, got: {patched_bom}"
+    );
+}
+
+#[tokio::test]
+async fn rename_syncs_html_and_notebook_titles_while_preserving_folder_moves() {
+    let tmp = TempDir::new().unwrap();
+    let hub = ClientHub::new(tmp.path().join("client"), None, false, Arc::new(|_| {}));
+    let notes = crate::start(&hub, &tmp.path().join("app"), "TestPC").unwrap();
+
+    // 1. HTML artifact with <title> and <h1>: renaming updates <title> and meta.title while preserving <h1>
+    let slide_old = "\u{672a}\u{547d}\u{540d} HTML \u{00b7} \u{4ea4}\u{4e92}\u{5f0f}\u{5e7b}\u{706f}\u{7247}";
+    let slide_trimmed = "\u{672a}\u{547d}\u{540d} HTML \u{00b7} \u{4ea4}\u{4e92}\u{5f0f}\u{5e7b}\u{706f}";
+    let created_html = notes
+        .engine
+        .command(
+            "notes.create",
+            json!({
+                "vaultId": "default",
+                "title": slide_old,
+                "docKind": "html",
+                "html": format!(
+                    "<!doctype html><html><head><title>{slide_old}</title></head><body><h1>Visual Hero</h1><svg><title>Icon</title></svg></body></html>"
+                )
+            }),
+        )
+        .await
+        .unwrap();
+    let old_html_path = created_html["note"]["meta"]["path"].as_str().unwrap().to_string();
+    assert_eq!(created_html["note"]["meta"]["title"], slide_old);
+
+    let ren_html = notes
+        .engine
+        .command(
+            "notes.rename",
+            json!({
+                "vaultId": "default",
+                "fromPath": old_html_path,
+                "toPath": format!("{slide_trimmed}.html"),
+                "title": slide_trimmed
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ren_html["note"]["meta"]["path"], format!("{slide_trimmed}.html"));
+    assert_eq!(ren_html["note"]["meta"]["title"], slide_trimmed);
+    let html_raw = ren_html["note"]["raw"].as_str().unwrap();
+    assert!(html_raw.contains(&format!("<title>{slide_trimmed}</title>")));
+    assert!(html_raw.contains("<h1>Visual Hero</h1>"));
+    assert!(html_raw.contains("<svg><title>Icon</title></svg>"));
+
+    // 2. Same-path rename with explicit `title` still repairs a diverged <title> in place
+    let diverged_path = "Diverged.html";
+    notes
+        .engine
+        .command(
+            "notes.create",
+            json!({
+                "vaultId": "default",
+                "title": "Diverged",
+                "docKind": "html",
+                "html": "<!doctype html><html><head><title>Stale Title</title></head><body><h1>Keep</h1></body></html>"
+            }),
+        )
+        .await
+        .unwrap();
+    let repaired = notes
+        .engine
+        .command(
+            "notes.rename",
+            json!({
+                "vaultId": "default",
+                "fromPath": diverged_path,
+                "toPath": diverged_path,
+                "title": "Diverged"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(repaired["note"]["meta"]["path"], diverged_path);
+    assert_eq!(repaired["note"]["meta"]["title"], "Diverged");
+    assert!(repaired["note"]["raw"].as_str().unwrap().contains("<title>Diverged</title>"));
+
+    // 3. Moving an HTML file to another folder (same filename stem, no explicit title) preserves custom <title>
+    let custom_html = notes
+        .engine
+        .command(
+            "notes.create",
+            json!({
+                "vaultId": "default",
+                "title": "Diff Spec",
+                "docKind": "html",
+                "html": "<!doctype html><html><head><title>Full Display Title</title></head><body><h1>Body</h1></body></html>"
+            }),
+        )
+        .await
+        .unwrap();
+    let moved_html = notes
+        .engine
+        .command(
+            "notes.rename",
+            json!({
+                "vaultId": "default",
+                "fromPath": custom_html["note"]["meta"]["path"],
+                "toPath": "Archive/Diff Spec.html"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(moved_html["note"]["meta"]["path"], "Archive/Diff Spec.html");
+    assert_eq!(moved_html["note"]["meta"]["title"], "Full Display Title");
+
+    // 4. Notebook with metadata.yi_console.title AND Notebook with only Markdown # H1 both sync cleanly on rename
+    let nb_prop = notes
+        .engine
+        .command(
+            "notes.create",
+            json!({
+                "vaultId": "default",
+                "title": "Old Book",
+                "docKind": "notebook",
+                "properties": { "title": "Old Book Title" },
+                "cells": [{ "cellType": "code", "source": "print(42)" }]
+            }),
+        )
+        .await
+        .unwrap();
+    let nb_prop_ren = notes
+        .engine
+        .command(
+            "notes.rename",
+            json!({
+                "vaultId": "default",
+                "fromPath": nb_prop["note"]["meta"]["path"],
+                "toPath": "New Book.ipynb",
+                "title": "New Book"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(nb_prop_ren["note"]["meta"]["path"], "New Book.ipynb");
+    assert_eq!(nb_prop_ren["note"]["meta"]["title"], "New Book");
+    assert!(nb_prop_ren["note"]["raw"].as_str().unwrap().contains("print(42)"));
+
+    let nb_h1 = notes
+        .engine
+        .command(
+            "notes.create",
+            json!({
+                "vaultId": "default",
+                "title": "Scratch",
+                "docKind": "notebook",
+                "cells": [{ "cellType": "markdown", "source": "# Original Heading\n\nNotes" }]
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(nb_h1["note"]["meta"]["title"], "Original Heading");
+    let nb_h1_ren = notes
+        .engine
+        .command(
+            "notes.rename",
+            json!({
+                "vaultId": "default",
+                "fromPath": nb_h1["note"]["meta"]["path"],
+                "toPath": "Q4 Analysis.ipynb",
+                "title": "Q4 Analysis"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(nb_h1_ren["note"]["meta"]["path"], "Q4 Analysis.ipynb");
+    assert_eq!(nb_h1_ren["note"]["meta"]["title"], "Q4 Analysis");
+    assert!(nb_h1_ren["note"]["raw"].as_str().unwrap().contains("# Original Heading"));
+
+    // 5. Folder-only move of notebook preserves metadata.yi_console.title
+    let nb_moved = notes
+        .engine
+        .command(
+            "notes.rename",
+            json!({
+                "vaultId": "default",
+                "fromPath": "Q4 Analysis.ipynb",
+                "toPath": "Reports/Q4 Analysis.ipynb"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(nb_moved["note"]["meta"]["path"], "Reports/Q4 Analysis.ipynb");
+    assert_eq!(nb_moved["note"]["meta"]["title"], "Q4 Analysis");
+}

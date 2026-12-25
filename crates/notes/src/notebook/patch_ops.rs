@@ -343,6 +343,56 @@ pub fn apply_notebook_properties(
     Ok(serde_json::to_string_pretty(&root)?)
 }
 
+/// Sync `metadata.yi_console.title` on an nbformat v4 notebook during rename whenever an embedded
+/// title (`metadata.yi_console.title` or first Markdown H1) or explicit display title would
+/// otherwise disagree with the renamed title. Returns `Ok(None)` for unchanged, non-v4, or
+/// invalid JSON notebooks so renames never fail on legacy files.
+pub fn sync_notebook_title(
+    raw: &str,
+    new_title: &str,
+    fallback_stem: &str,
+) -> Result<Option<String>> {
+    let clean = new_title.trim();
+    if clean.is_empty() {
+        return Ok(None);
+    }
+    let Ok(root) = validate_notebook_json(raw) else {
+        return Ok(None);
+    };
+    let existing_prop_title = root
+        .get("metadata")
+        .and_then(Value::as_object)
+        .and_then(|m| m.get("yi_console"))
+        .and_then(Value::as_object)
+        .and_then(|yi| crate::markdown::prop_string(yi, "title"));
+    if existing_prop_title.as_deref() == Some(clean) {
+        return Ok(None);
+    }
+    let mut first_h1: Option<String> = None;
+    for (cell, is_v3) in super::parse_serialize::collect_read_cells(&root) {
+        let (cell_type, source) = super::parse_serialize::read_cell_type_and_source(cell, is_v3);
+        if cell_type == "markdown" {
+            if let Some(h) = crate::markdown::parse_outline(&source, 0)
+                .into_iter()
+                .find(|h| h.level == 1)
+            {
+                first_h1 = Some(h.text);
+                break;
+            }
+        }
+    }
+    let needs_patch = existing_prop_title.is_some()
+        || first_h1.as_deref().is_some_and(|h| h != clean)
+        || clean != fallback_stem;
+    if !needs_patch {
+        return Ok(None);
+    }
+    let mut patch = Map::new();
+    patch.insert("title".into(), json!(clean));
+    let updated = apply_notebook_properties(raw, &patch, false)?;
+    Ok(Some(updated))
+}
+
 fn resolve_cell_target_index(cells: &[Value], op_obj: &Value) -> Result<usize> {
     if let Some(idx) = op_obj
         .get("cellIndex")

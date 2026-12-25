@@ -425,3 +425,68 @@ export function replacePlainMentionInLine(line: string, targetTitle: string): st
 
   return null;
 }
+
+export type InlineRenamePlan =
+  | { kind: 'noop' }
+  | { kind: 'patchPropertyTitle'; title: string }
+  | { kind: 'rename'; toPath: string; syncTitle?: string };
+
+/**
+ * Compute how an inline title / breadcrumb edit should persist for a saved note:
+ * - Markdown notes with an explicit YAML frontmatter `title` patch `properties.title`.
+ * - Markdown notes without frontmatter `title`, HTML artifacts, and Jupyter notebooks rename the file;
+ *   HTML and Notebook also pass `syncTitle` so the backend synchronizes `<title>` / `metadata.yi_console.title`
+ *   even when the target filename already matches `curPath`.
+ */
+export function planInlineNoteRename(params: {
+  rawInput: string;
+  curPath: string;
+  curFolder: string;
+  curTitle: string;
+  docKind: 'markdown' | 'notebook' | 'html';
+  hasMarkdownFrontmatterTitle: boolean;
+}): InlineRenamePlan {
+  const { rawInput, curPath, curFolder, curTitle, docKind, hasMarkdownFrontmatterTitle } = params;
+  const clean = rawInput.replace(/\r?\n/g, ' ').trim();
+  if (!clean || clean === curTitle) return { kind: 'noop' };
+
+  if (docKind === 'markdown' && hasMarkdownFrontmatterTitle) {
+    return { kind: 'patchPropertyTitle', title: clean };
+  }
+
+  const stripped =
+    docKind === 'notebook'
+      ? clean.replace(/\.ipynb$/i, '').trim()
+      : docKind === 'html'
+        ? clean.replace(/\.html?$/i, '').trim()
+        : clean.replace(/\.md$/i, '').trim();
+  if (!stripped) return { kind: 'noop' };
+
+  const safeStem = stripped
+    .replace(/[\u0000-\u001f\\/:*?"<>|]+/g, '-')
+    .trim()
+    .slice(0, 120)
+    .replace(/^\.+|\.+$/g, '')
+    .trim();
+  if (!safeStem) return { kind: 'noop' };
+
+  const ext =
+    docKind === 'notebook'
+      ? '.ipynb'
+      : docKind === 'html'
+        ? /\.htm$/i.test(curPath)
+          ? '.htm'
+          : '.html'
+        : '.md';
+  const toPath = curFolder ? `${curFolder}/${safeStem}${ext}` : `${safeStem}${ext}`;
+
+  if (toPath === curPath && (docKind === 'markdown' || stripped === curTitle)) {
+    return { kind: 'noop' };
+  }
+
+  return {
+    kind: 'rename',
+    toPath,
+    ...(docKind === 'html' || docKind === 'notebook' ? { syncTitle: stripped } : {}),
+  };
+}

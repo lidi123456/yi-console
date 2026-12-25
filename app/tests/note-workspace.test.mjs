@@ -14,6 +14,7 @@ import {
   mapPathOnRename,
   measureTabStripOverflow,
   openNoteTab,
+  planInlineNoteRename,
   pruneClosedTabsOnDelete,
   pruneHistoryOnDelete,
   prunePersistedVaultTrash,
@@ -835,5 +836,136 @@ describe('Notes layout resizers stay draggable across sandboxed HTML iframes', (
     assert.match(viewSrc, /onPointerDown=\{startSplitRatioResize\}/);
     assert.match(viewSrc, /onPointerDown=\{\(e\)\s*=>\s*startPaneResize\(e,\s*'dock'/);
     assert.doesNotMatch(viewSrc, /onMouseDown=.*start(Pane|SplitRatio)Resize/);
+  });
+});
+
+describe('Inline breadcrumb / title rename planning & UI wiring', () => {
+  const appSrc = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../src');
+
+  it('renames HTML artifacts and syncs title even when target filename already matches curPath', () => {
+    const oldTitle = '\u672a\u547d\u540d HTML \u00b7 \u4ea4\u4e92\u5f0f\u5e7b\u706f\u7247';
+    const nextTitle = '\u672a\u547d\u540d HTML \u00b7 \u4ea4\u4e92\u5f0f\u5e7b\u706f';
+
+    // Exact regression: disk path already renamed while HTML <title> stayed stale
+    assert.deepEqual(
+      planInlineNoteRename({
+        rawInput: nextTitle,
+        curPath: `${nextTitle}.html`,
+        curFolder: '',
+        curTitle: oldTitle,
+        docKind: 'html',
+        hasMarkdownFrontmatterTitle: false,
+      }),
+      {
+        kind: 'rename',
+        toPath: `${nextTitle}.html`,
+        syncTitle: nextTitle,
+      },
+    );
+
+    // Normal HTML rename strips redundant .html extension and preserves folder
+    assert.deepEqual(
+      planInlineNoteRename({
+        rawInput: 'Latency Deck.html',
+        curPath: 'Demos/Old.html',
+        curFolder: 'Demos',
+        curTitle: 'Old Deck',
+        docKind: 'html',
+        hasMarkdownFrontmatterTitle: false,
+      }),
+      {
+        kind: 'rename',
+        toPath: 'Demos/Latency Deck.html',
+        syncTitle: 'Latency Deck',
+      },
+    );
+
+    // Preserves .htm extension and keeps unsanitized display title in syncTitle while sanitizing path
+    assert.deepEqual(
+      planInlineNoteRename({
+        rawInput: 'Q4: Perf / UI',
+        curPath: 'legacy.htm',
+        curFolder: '',
+        curTitle: 'Legacy',
+        docKind: 'html',
+        hasMarkdownFrontmatterTitle: false,
+      }),
+      {
+        kind: 'rename',
+        toPath: 'Q4- Perf - UI.htm',
+        syncTitle: 'Q4: Perf / UI',
+      },
+    );
+
+    // Bare extension or unchanged title returns noop
+    assert.deepEqual(
+      planInlineNoteRename({
+        rawInput: '.html',
+        curPath: 'Deck.html',
+        curFolder: '',
+        curTitle: 'Deck',
+        docKind: 'html',
+        hasMarkdownFrontmatterTitle: false,
+      }),
+      { kind: 'noop' },
+    );
+  });
+
+  it('renames Notebooks via notes.rename with syncTitle instead of skipping file rename', () => {
+    assert.deepEqual(
+      planInlineNoteRename({
+        rawInput: 'Q4 Analysis.ipynb',
+        curPath: 'Reports/Scratch.ipynb',
+        curFolder: 'Reports',
+        curTitle: 'Original Heading',
+        docKind: 'notebook',
+        hasMarkdownFrontmatterTitle: false,
+      }),
+      {
+        kind: 'rename',
+        toPath: 'Reports/Q4 Analysis.ipynb',
+        syncTitle: 'Q4 Analysis',
+      },
+    );
+  });
+
+  it('keeps Markdown frontmatter title patching and plain Markdown file renaming intact', () => {
+    assert.deepEqual(
+      planInlineNoteRename({
+        rawInput: 'Updated Spec Title',
+        curPath: 'Specs/spec.md',
+        curFolder: 'Specs',
+        curTitle: 'Old Spec Title',
+        docKind: 'markdown',
+        hasMarkdownFrontmatterTitle: true,
+      }),
+      { kind: 'patchPropertyTitle', title: 'Updated Spec Title' },
+    );
+
+    assert.deepEqual(
+      planInlineNoteRename({
+        rawInput: 'Renamed Note.md',
+        curPath: 'Notes/Old.md',
+        curFolder: 'Notes',
+        curTitle: 'Old',
+        docKind: 'markdown',
+        hasMarkdownFrontmatterTitle: false,
+      }),
+      { kind: 'rename', toPath: 'Notes/Renamed Note.md' },
+    );
+  });
+
+  it('wires syncTitle, Escape/blur guard, and immediate nextMeta propagation in Notes UI', () => {
+    const docPaneSrc = fs.readFileSync(path.join(appSrc, 'components/notes/NoteDocumentPane.tsx'), 'utf8');
+    const viewSrc = fs.readFileSync(path.join(appSrc, 'components/notes/NotesView.tsx'), 'utf8');
+
+    assert.match(docPaneSrc, /planInlineNoteRename\(/);
+    assert.match(docPaneSrc, /plan\.syncTitle\s*\?\s*\{\s*title:\s*plan\.syncTitle\s*\}\s*:\s*\{\}/);
+    assert.match(docPaneSrc, /crumbClosingRef\.current\s*=\s*'cancel'/);
+    assert.match(docPaneSrc, /if\s*\(crumbClosingRef\.current\)/);
+    assert.match(docPaneSrc, /titleCancellingRef\.current\s*=\s*true/);
+    assert.match(docPaneSrc, /if\s*\(titleCancellingRef\.current\)/);
+    assert.match(viewSrc, /nextMeta\?:\s*NoteMeta/);
+    assert.match(viewSrc, /if\s*\(!isFolder\s*&&\s*nextMeta\s*&&\s*n\.path\s*===\s*fromPath\)/);
   });
 });

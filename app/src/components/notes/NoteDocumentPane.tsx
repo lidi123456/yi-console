@@ -40,7 +40,7 @@ import {
   type NoteDraft,
 } from './noteDrafts';
 import { EMPTY_FIND_STATE, type NoteFindQuery, type NoteFindState } from './noteSearch';
-import { computeNoteStats } from './noteWorkspace';
+import { computeNoteStats, planInlineNoteRename } from './noteWorkspace';
 
 const NoteEditor = lazy(() => import('./NoteEditor').then((m) => ({ default: m.NoteEditor })));
 const NotebookView = lazy(() => import('../notebook/NotebookView').then((m) => ({ default: m.NotebookView })));
@@ -191,6 +191,7 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
   const [titleDraft, setTitleDraft] = useState('');
   const [editingCrumbTitle, setEditingCrumbTitle] = useState(false);
   const crumbInputRef = useRef<HTMLInputElement>(null);
+  const crumbClosingRef = useRef<'commit' | 'cancel' | null>(null);
   const [historyState, setHistoryState] = useState<{ canUndo: boolean; canRedo: boolean }>({
     canUndo: false,
     canRedo: false,
@@ -212,6 +213,7 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
 
   const docScrollRef = useRef<HTMLDivElement>(null);
   const titleRef = useRef<HTMLTextAreaElement>(null);
+  const titleCancellingRef = useRef(false);
   const editorRef = useRef<NoteEditorHandle>(null);
   const notebookRef = useRef<NotebookViewHandle>(null);
   const findBarRef = useRef<NoteFindBarHandle>(null);
@@ -501,6 +503,7 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
   // Focus & select breadcrumb rename input reliably once mounted
   useEffect(() => {
     if (!editingCrumbTitle) return;
+    crumbClosingRef.current = null;
     const el = crumbInputRef.current;
     if (el) {
       el.focus();
@@ -861,10 +864,11 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
     }
   };
 
-  const commitInlineTitle = async () => {
+  const commitInlineTitle = async (overrideValue?: string) => {
+    const rawTitleInput = overrideValue ?? titleDraft;
     const curDraftObj = draftRef.current;
     if (curDraftObj && onUpdateDraft) {
-      const clean = titleDraft.replace(/\r?\n/g, ' ').trim();
+      const clean = rawTitleInput.replace(/\r?\n/g, ' ').trim();
       if (clean !== titleDraft) setTitleDraft(clean);
       if (clean !== curDraftObj.title) {
         onUpdateDraft(curDraftObj.id, (cur) =>
@@ -875,40 +879,44 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
     }
     const curDetail = detailRef.current;
     if (!curDetail || titleCommitRef.current) return;
-    const clean = titleDraft.replace(/\r?\n/g, ' ').trim();
-    if (!clean || clean === curDetail.meta.title) {
-      setTitleDraft(curDetail.meta.title);
-      return;
-    }
-    titleCommitRef.current = true;
     const curPath = curDetail.meta.path;
     const curVault = curDetail.meta.vaultId;
     const oldTitle = curDetail.meta.title;
+    const curIsNotebook =
+      curDetail.meta.docKind === 'notebook' || curPath.toLowerCase().endsWith('.ipynb');
+    const curIsHtml =
+      !curIsNotebook && (curDetail.meta.docKind === 'html' || /\.html?$/i.test(curPath));
+    const curDocKind = curIsNotebook ? 'notebook' : curIsHtml ? 'html' : 'markdown';
+    const plan = planInlineNoteRename({
+      rawInput: rawTitleInput,
+      curPath,
+      curFolder: curDetail.meta.folder,
+      curTitle: oldTitle,
+      docKind: curDocKind,
+      hasMarkdownFrontmatterTitle: !curIsHtml && !curIsNotebook && typeof curDetail.properties.title === 'string',
+    });
+    if (plan.kind === 'noop') {
+      setTitleDraft(oldTitle);
+      return;
+    }
+    titleCommitRef.current = true;
     const startKey = `${src}::${curVault}::${curPath}`;
     try {
-      const curIsHtml =
-        curDetail.meta.docKind === 'html' || /\.html?$/i.test(curPath);
-      if (!curIsHtml && typeof curDetail.properties.title === 'string') {
-        await handlePatchProperties({ title: clean });
+      if (plan.kind === 'patchPropertyTitle') {
+        await handlePatchProperties({ title: plan.title });
         return;
       }
-      const safeStem = clean.replace(/[\\/:*?"<>|]+/g, '-').replace(/^\.+/, '').trim();
-      if (!safeStem) {
-        setTitleDraft(oldTitle);
-        return;
-      }
-      const ext = curPath.toLowerCase().endsWith('.ipynb')
-        ? '.ipynb'
-        : curIsHtml
-          ? '.html'
-          : '.md';
-      const toPath = curDetail.meta.folder ? `${curDetail.meta.folder}/${safeStem}${ext}` : `${safeStem}${ext}`;
-      if (toPath === curPath) {
-        setTitleDraft(oldTitle);
-        return;
+      if (curIsNotebook && notebookRef.current?.isDirty()) {
+        notebookRef.current.flush();
       }
       const pendingDraft = draftRawRef.current;
-      if (pendingDraft && pendingDraft.src === src && pendingDraft.vaultId === curVault && pendingDraft.path === curPath) {
+      const hasPending =
+        (pendingDraft &&
+          pendingDraft.src === src &&
+          pendingDraft.vaultId === curVault &&
+          pendingDraft.path === curPath) ||
+        inFlightSaveRef.current?.key === startKey;
+      if (hasPending) {
         const flushed = await flushPendingSaveAsync();
         if (!flushed) {
           if (activeKeyRef.current === startKey) setTitleDraft(oldTitle);
@@ -917,7 +925,13 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
       }
       const res = await notesCall<{ note: NoteDetail; updatedLinks: number }>(
         'notes.rename',
-        { vaultId: curVault, fromPath: curPath, toPath, updateLinks: true },
+        {
+          vaultId: curVault,
+          fromPath: curPath,
+          toPath: plan.toPath,
+          updateLinks: true,
+          ...(plan.syncTitle ? { title: plan.syncTitle } : {}),
+        },
         src,
       );
       clearDraftForNote(curPath, curVault, src);
@@ -1216,18 +1230,24 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
                       );
                     }
                   }}
-                  onBlur={() => {
+                  onBlur={(e) => {
+                    if (crumbClosingRef.current) {
+                      crumbClosingRef.current = null;
+                      return;
+                    }
                     setEditingCrumbTitle(false);
-                    void commitInlineTitle();
+                    void commitInlineTitle(e.currentTarget.value);
                   }}
                   onKeyDown={(e) => {
                     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                     if (e.key === 'Enter') {
                       e.preventDefault();
+                      crumbClosingRef.current = 'commit';
                       setEditingCrumbTitle(false);
-                      void commitInlineTitle();
+                      void commitInlineTitle(e.currentTarget.value);
                     } else if (e.key === 'Escape') {
                       e.preventDefault();
+                      crumbClosingRef.current = 'cancel';
                       if (!isDraft) setTitleDraft(activeDetail.meta.title);
                       setEditingCrumbTitle(false);
                     }
@@ -1240,6 +1260,8 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
                   title={isDraft ? displayCrumbTitle : activeDetail.meta.path}
                   onClick={() => {
                     if (isNotebook || isHtml) {
+                      crumbClosingRef.current = null;
+                      if (!isDraft) setTitleDraft(activeDetail.meta.title);
                       setEditingCrumbTitle(true);
                       window.requestAnimationFrame(() => {
                         crumbInputRef.current?.focus();
@@ -1688,19 +1710,27 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
                       );
                     }
                   }}
-                  onBlur={() => {
-                    if (!isReadOnlyMode) void commitInlineTitle();
+                  onFocus={() => {
+                    titleCancellingRef.current = false;
+                  }}
+                  onBlur={(e) => {
+                    if (titleCancellingRef.current) {
+                      titleCancellingRef.current = false;
+                      return;
+                    }
+                    if (!isReadOnlyMode) void commitInlineTitle(e.currentTarget.value);
                   }}
                   onKeyDown={(e) => {
                     if (isReadOnlyMode) return;
                     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                     if (e.key === 'Enter') {
                       e.preventDefault();
-                      void commitInlineTitle().then(() => {
+                      void commitInlineTitle(e.currentTarget.value).then(() => {
                         window.requestAnimationFrame(() => editorRef.current?.focusStart());
                       });
                     } else if (e.key === 'Escape') {
                       e.preventDefault();
+                      titleCancellingRef.current = true;
                       if (!isDraft) setTitleDraft(activeDetail.meta.title);
                       e.currentTarget.blur();
                     }

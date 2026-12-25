@@ -659,20 +659,25 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
   }, []);
 
   const propagatePathRename = useCallback(
-    (fromPath: string, toPath: string, isFolder: boolean) => {
+    (fromPath: string, toPath: string, isFolder: boolean, nextMeta?: NoteMeta) => {
       const gen = ++indexGenRef.current;
       lastLocalMutationGenRef.current = gen;
-      setTabs((cur) => rewriteTabsOnRename(cur, fromPath, toPath, isFolder));
-      setPrimaryPath((cur) => (cur ? mapPathOnRename(cur, fromPath, toPath, isFolder) : cur));
-      setSecondaryPath((cur) => (cur ? mapPathOnRename(cur, fromPath, toPath, isFolder) : cur));
-      setPrimaryHistory((cur) => rewriteHistoryOnRename(cur, fromPath, toPath, isFolder));
-      setSecondaryHistory((cur) => rewriteHistoryOnRename(cur, fromPath, toPath, isFolder));
+      if (fromPath !== toPath) {
+        setTabs((cur) => rewriteTabsOnRename(cur, fromPath, toPath, isFolder));
+        setPrimaryPath((cur) => (cur ? mapPathOnRename(cur, fromPath, toPath, isFolder) : cur));
+        setSecondaryPath((cur) => (cur ? mapPathOnRename(cur, fromPath, toPath, isFolder) : cur));
+        setPrimaryHistory((cur) => rewriteHistoryOnRename(cur, fromPath, toPath, isFolder));
+        setSecondaryHistory((cur) => rewriteHistoryOnRename(cur, fromPath, toPath, isFolder));
+      }
       setVaultIndex((cur) => {
         if (!cur || cur.src !== src || cur.vaultId !== vaultId) return cur;
         return {
           ...cur,
           gen,
           notes: cur.notes.map((n) => {
+            if (!isFolder && nextMeta && n.path === fromPath) {
+              return nextMeta;
+            }
             const nextPath = mapPathOnRename(n.path, fromPath, toPath, isFolder);
             if (nextPath === n.path) return n;
             const slash = nextPath.lastIndexOf('/');
@@ -1999,7 +2004,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
                       expandFolderPath(folder);
                       setScope({ kind: 'folder', folder });
                     }}
-                    onRenamedNote={(oldPath, nextNote) => propagatePathRename(oldPath, nextNote.meta.path, false)}
+                    onRenamedNote={(oldPath, nextNote) => propagatePathRename(oldPath, nextNote.meta.path, false, nextNote.meta)}
                     onExtractSelection={(sel, rep) => void handleExtractSelection(sel, rep, primaryDetail?.meta.folder)}
                     onAskAiSelection={(sel) => {
                       setActivePane('primary');
@@ -2089,7 +2094,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
                           expandFolderPath(folder);
                           setScope({ kind: 'folder', folder });
                         }}
-                        onRenamedNote={(oldPath, nextNote) => propagatePathRename(oldPath, nextNote.meta.path, false)}
+                        onRenamedNote={(oldPath, nextNote) => propagatePathRename(oldPath, nextNote.meta.path, false, nextNote.meta)}
                         onExtractSelection={(sel, rep) =>
                           void handleExtractSelection(sel, rep, secondaryDetail?.meta.folder)
                         }

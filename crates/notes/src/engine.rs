@@ -1988,11 +1988,16 @@ impl Engine {
         }
         let to_path = ensure_note_path(&to_path)?;
         let update_links = args["updateLinks"].as_bool().unwrap_or(true);
-        if from_path == to_path {
-            let sessions = self.store.links_for_note(&vault.id, &from_path)?;
-            let detail = self.get_detail_after_refresh(&vault, &from_path, sessions)?;
-            return Ok(json!({ "note": detail, "updatedLinks": 0 }));
-        }
+        let explicit_title = args["title"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let from_name = from_path.rsplit('/').next().unwrap_or(&from_path);
+        let to_name = to_path.rsplit('/').next().unwrap_or(&to_path);
+        let from_stem = strip_note_ext(from_name);
+        let to_stem = strip_note_ext(to_name);
+        let sync_title = explicit_title.or_else(|| (from_stem != to_stem).then_some(to_stem));
+
         let root = Path::new(&vault.root_path);
         let from_full = resolve_in_vault(root, &from_path, false)?;
         let to_full = resolve_in_vault(root, &to_path, false)?;
@@ -2002,6 +2007,27 @@ impl Engine {
                 "notes.notFound",
                 format!("Note not found: {from_path}"),
             ));
+        }
+
+        if from_path == to_path {
+            let mut content_updated = false;
+            if let Some(target_title) = sync_title {
+                content_updated =
+                    sync_embedded_title_on_disk(&to_full, from_kind, target_title, to_stem)?;
+            }
+            let sessions = self.store.links_for_note(&vault.id, &from_path)?;
+            let detail = if content_updated {
+                self.refresh_vault_paths(&vault, &[from_path.as_str()])?;
+                let idx_arc = self.indexes.read().unwrap().get(&vault.id).cloned();
+                let empty = VaultIndex::default();
+                let idx = idx_arc.as_deref().unwrap_or(&empty);
+                let det = idx.detail(&vault, &from_path, sessions)?;
+                self.emit_changed("note", Some(&vault.id), Some(&from_path));
+                det
+            } else {
+                self.get_detail_after_refresh(&vault, &from_path, sessions)?
+            };
+            return Ok(json!({ "note": detail, "updatedLinks": 0 }));
         }
         let case_only = from_path.eq_ignore_ascii_case(&to_path);
         let to_exists = std::fs::symlink_metadata(&to_full).is_ok();
@@ -2058,6 +2084,10 @@ impl Engine {
             std::fs::rename(&from_full, &to_full)?;
         }
         self.store.rename_note_links(&vault.id, &from_path, &to_path)?;
+
+        if let Some(target_title) = sync_title {
+            let _ = sync_embedded_title_on_disk(&to_full, from_kind, target_title, to_stem);
+        }
 
         let mut updated_links = 0usize;
         let mut rewritten_paths: Vec<String> = Vec::new();
@@ -3657,6 +3687,43 @@ impl Engine {
         let raw = std::fs::read_to_string(&full).ok()?;
         Some(index_note_from_raw(&vault.id, &clean, &raw, &md, false).meta)
     }
+}
+
+/// Synchronize the embedded title inside an `.html`/`.htm` (`<title>`) or `.ipynb`
+/// (`metadata.yi_console.title`) file after a rename so `NoteMeta.title` reflects the new name.
+/// Returns `Ok(true)` if the file on disk was updated.
+fn sync_embedded_title_on_disk(
+    path: &Path,
+    doc_kind: &str,
+    target_title: &str,
+    fallback_stem: &str,
+) -> Result<bool> {
+    let max_bytes = match doc_kind {
+        "html" => html::MAX_HTML_BYTES,
+        "notebook" => notebook::MAX_NOTEBOOK_BYTES,
+        _ => return Ok(false),
+    };
+    let md = std::fs::metadata(path)?;
+    if !md.is_file() || md.len() as usize > max_bytes {
+        return Ok(false);
+    }
+    let bytes = std::fs::read(path)?;
+    let Ok(raw) = std::str::from_utf8(&bytes) else {
+        return Ok(false);
+    };
+    let updated = match doc_kind {
+        "html" => html::set_html_title(raw, target_title, fallback_stem),
+        "notebook" => notebook::sync_notebook_title(raw, target_title, fallback_stem)?,
+        _ => None,
+    };
+    let Some(next_raw) = updated else {
+        return Ok(false);
+    };
+    if next_raw.len() > max_bytes {
+        return Ok(false);
+    }
+    atomic_write(path, next_raw.as_bytes())?;
+    Ok(true)
 }
 
 fn is_same_fs_entry(a: &Path, b: &Path) -> bool {
