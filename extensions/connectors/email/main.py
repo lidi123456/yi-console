@@ -1698,6 +1698,10 @@ class _HtmlToTextParser(HTMLParser):
 
     _SKIP_TAGS = frozenset({"script", "style", "head", "noscript", "title", "template"})
     _HEAD_IMPLICIT_CLOSE_TAGS = frozenset({"head", "title"})
+    # Newer html.parser (3.14, late 3.13.x) parses <title> as RCDATA, so a malformed unclosed <title>
+    # would swallow the whole body as title text. Keep tokenizing tags inside <title>; its text is
+    # skipped anyway and <body> implicitly closes it.
+    RCDATA_CONTENT_ELEMENTS = ("textarea",)
     _BLOCK_TAGS = frozenset(
         {"p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "hr", "pre", "section", "article"}
     )
@@ -2561,12 +2565,34 @@ class _IdleNotSupportedError(RuntimeError):
     """Raised when the IMAP server does not support or rejects the IDLE command."""
 
 
+# Python 3.14+ imaplib does its own sock.recv() buffering in `_readbuf` (already safe across socket
+# timeouts) and turned `IMAP4.file` into a read-only, warning-emitting property, so the unbuffered
+# `file` swap below only applies to older interpreters.
+_IMAPLIB_OWN_BUFFERING = isinstance(getattr(imaplib.IMAP4, "file", None), property)
+
+
+def _imaplib_buffers_reads(imap: Any) -> bool:
+    return _IMAPLIB_OWN_BUFFERING and isinstance(imap, imaplib.IMAP4)
+
+
+def _imap_has_buffered_bytes(imap: Any) -> bool:
+    """True when imaplib already holds unread bytes that select() on the socket cannot see."""
+    return _imaplib_buffers_reads(imap) and any(getattr(imap, "_readbuf", None) or ())
+
+
 class _UnbufferedImapReadMixin:
     """Guarantee exact-size literal reads on unbuffered RawIOBase (SocketIO) streams."""
 
     def read(self, size: int) -> bytes:
         if size <= 0:
             return b""
+        if _IMAPLIB_OWN_BUFFERING:
+            data = super().read(size)  # type: ignore[misc]
+            if len(data) < size:
+                raise self.abort(  # type: ignore[attr-defined]
+                    f"unexpected EOF while reading literal ({len(data)}/{size} bytes)"
+                )
+            return data
         buf = bytearray()
         while len(buf) < size:
             remaining = size - len(buf)
@@ -2583,6 +2609,8 @@ class _UnbufferedIMAP4(_UnbufferedImapReadMixin, imaplib.IMAP4):
     """IMAP4 client with unbuffered socket file so select() + readline() never desync during IDLE."""
 
     def open(self, host: str = "", port: int = imaplib.IMAP4_PORT, timeout: Optional[float] = None) -> None:
+        if _IMAPLIB_OWN_BUFFERING:
+            return super().open(host, port, timeout)
         self.host = host
         self.port = port
         self.sock = self._create_socket(timeout)
@@ -2590,6 +2618,8 @@ class _UnbufferedIMAP4(_UnbufferedImapReadMixin, imaplib.IMAP4):
 
     def starttls(self, ssl_context: Optional[ssl.SSLContext] = None) -> Tuple[str, List[Any]]:
         res = super().starttls(ssl_context=ssl_context)
+        if _IMAPLIB_OWN_BUFFERING:
+            return res
         old_file = self.file
         self.file = self.sock.makefile("rb", buffering=0)
         with contextlib.suppress(Exception):
@@ -2601,6 +2631,8 @@ class _UnbufferedIMAP4_SSL(_UnbufferedImapReadMixin, imaplib.IMAP4_SSL):
     """IMAP4_SSL client with unbuffered socket file so select() + SSL.pending() never desync during IDLE."""
 
     def open(self, host: str = "", port: int = imaplib.IMAP4_SSL_PORT, timeout: Optional[float] = None) -> None:
+        if _IMAPLIB_OWN_BUFFERING:
+            return super().open(host, port, timeout)
         self.host = host
         self.port = port
         self.sock = self._create_socket(timeout)
@@ -2864,7 +2896,7 @@ def imap_idle_wait(
         # so TLS 1.3 post-handshake frames (e.g. NewSessionTicket) continue the select loop
         # cleanly instead of stalling 20s and tearing down IDLE.
         can_nonblock_probe = (
-            isinstance(getattr(imap, "file", None), io.RawIOBase)
+            (_imaplib_buffers_reads(imap) or isinstance(getattr(imap, "file", None), io.RawIOBase))
             and callable(getattr(sock, "recv", None))
             and callable(getattr(sock, "setblocking", None))
         )
@@ -2878,14 +2910,16 @@ def imap_idle_wait(
             if remaining <= 0:
                 break
             pending_fn = getattr(sock, "pending", None)
-            has_pending = bool(pending_fn and pending_fn() > 0)
+            buffered = _imap_has_buffered_bytes(imap)
+            has_pending = buffered or bool(pending_fn and pending_fn() > 0)
             if not has_pending:
                 wait_slice = min(0.2, remaining)
                 readable, _, _ = select.select([sock], [], [], wait_slice)
                 if not readable:
                     continue
             first_byte = b""
-            if can_nonblock_probe:
+            # Probing the raw socket would skip bytes imaplib already buffered, so read them in order first
+            if can_nonblock_probe and not buffered:
                 try:
                     sock.setblocking(False)
                     first_byte = sock.recv(1)
