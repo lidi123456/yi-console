@@ -3,7 +3,7 @@ import { BrowserUsePanel } from './BrowserUsePanel';
 import { canUseComputer } from '../computerUse';
 import { resolveBrowserEngine } from '../browserEngine';
 import { canUseBrowser } from '../browserUse';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react';
 import { createPortal } from 'react-dom';
 import { useBack } from '../back';
 import { getT, useLang } from '../i18n';
@@ -13,7 +13,15 @@ import { rpc } from '../transport';
 import { countPendingApprovalSessions } from '../overview';
 import { agentCaps, isAiSession, normDirPath, resolveSessionBadge, sessionAgentId, sessionToolLabel, type QuestionAnswer } from '../types';
 import { hasAgentAuth, resolveAgentActiveAuthLabel } from '../agentAuthMenu';
-import { fmtUsage, isMobile, lsGet, lsSet, shortPath, STATUS_LABEL } from '../util';
+import { isMobile, lsGet, lsSet, shortPath, STATUS_LABEL } from '../util';
+import {
+  clearSessionStatusBar,
+  getGitChangedVersion,
+  getSessionGitChanged,
+  setSessionStatusBar,
+  subscribeGitChanged,
+  type SessionBrowserBarMeta,
+} from '../globalStatusBarState';
 import { cancelAgentAuthMenu, openAgentAuthMenu } from './AgentAuthMenu';
 import { openMenu } from './Overlay';
 import { writeClipboard } from '../clipboard';
@@ -24,6 +32,7 @@ import {
   NARROW_SPLIT_OVERLAY_PX,
   filePanelCwdKey,
   filePanelOpenKey,
+  filePanelViewKey,
   readFilePanelFull,
   resolveInitialPanelFull,
   resolvePanelFullOnOpen,
@@ -42,7 +51,8 @@ import { Composer, FILE_MAX, startReeditToComposer, uploadChunked } from './Comp
 import { extractDroppedEntries, hasExternalFiles, planChatDrop, resolveDroppedLocalPaths } from '../dropFiles';
 import { Icon, StatusSpinner, ToolBadge } from './Icon';
 import { PromptOutlinePanel, PromptOutlineSheet, PromptStickyBar, PromptTickRail, buildPromptEntries, type PromptEntry } from './PromptNav';
-import { TermTools, TerminalView } from './TerminalView';
+import { TerminalView } from './TerminalView';
+import { TermTools } from './TermTools';
 import { StatusLine } from './StatusLine';
 import { BgTasks } from './BgTasks';
 import { MobileSubagentDrawer } from './SubagentTab';
@@ -131,6 +141,7 @@ export function SessionView({
   if (connected) everConnectedKeyRef.current = key;
   const everConnected = everConnectedKeyRef.current === key;
   const hostKind = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.config.kind);
+  const hostName = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.config.name) || hostId;
   const agents = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status.hello?.agents);
   const hostTools = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status.hello?.tools);
   const acpAgents = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status.hello?.acpAgents);
@@ -304,7 +315,20 @@ export function SessionView({
     setPanelCwd(val);
     setTempPanelCwd('');
   };
-  const activeFileCwd = tempPanelCwd || panelCwd || info?.cwd || '';
+  const defaultPanelCwd = panelCwd || info?.cwd || '';
+  const activeFileCwd = tempPanelCwd || defaultPanelCwd;
+  const [changesViewOpen, setChangesViewOpen] = useState(false);
+  const [openFilesViewSeq, setOpenFilesViewSeq] = useState(0);
+  useEffect(() => {
+    setChangesViewOpen(false);
+    setOpenFilesViewSeq(0);
+  }, [hostId, sessionId]);
+  useEffect(() => {
+    if (!files) setChangesViewOpen(false);
+  }, [files]);
+  const gitChangedVersion = useSyncExternalStore(subscribeGitChanged, getGitChangedVersion, getGitChangedVersion);
+  void gitChangedVersion;
+  const passiveGitChanged = activeFileCwd ? getSessionGitChanged(hostId, activeFileCwd) : null;
   const toggleFiles = () => {
     if (files) closeFilesPanel();
     else openClosedFilesPanel();
@@ -316,7 +340,7 @@ export function SessionView({
       if (d.hostId !== hostId || d.sessionId !== sessionId) return;
       if (e.type === OPEN_CHANGES) {
         const oneShot = takeOpenChangesCwd(hostId, sessionId) ?? d.cwd ?? '';
-        setTempPanelCwd(oneShot && oneShot !== info?.cwd ? oneShot : '');
+        setTempPanelCwd(oneShot && oneShot !== defaultPanelCwd ? oneShot : '');
       } else {
         setTempPanelCwd('');
       }
@@ -338,7 +362,7 @@ export function SessionView({
       window.removeEventListener(OPEN_CHANGES, on);
       window.removeEventListener(OPEN_FILE, on);
     };
-  }, [hostId, sessionId, key, filesKey, standalonePanel, info?.cwd]);
+  }, [hostId, sessionId, key, filesKey, standalonePanel, defaultPanelCwd]);
   // Bottom terminal panel: toggle remembered per session, so opening it in one session doesn't pop up a terminal in others
   const termKey = `term-panel-${key}`;
   const [, bumpTerm] = useState(0);
@@ -434,6 +458,9 @@ export function SessionView({
 
   const [, lang] = useLang();
   const mobileViewport = useNarrowViewport();
+  useEffect(() => {
+    setWtMenuAnchor(null);
+  }, [mobileViewport]);
   const pinKey = `prompt-outline-pin-${key}`;
   const [outlinePinned, setOutlinePinned] = useState(() => lsGet(pinKey, false));
   useEffect(() => {
@@ -702,6 +729,159 @@ export function SessionView({
     [hostId, sessionId],
   );
 
+  const canSwitchAuth = !!info && hasAgentAuth(infoCaps);
+  const activeAccountLabel = useMemo(() => {
+    if (!info || !canSwitchAuth) return '';
+    return resolveAgentActiveAuthLabel({
+      caps: infoCaps,
+      agents,
+      tools: hostTools,
+      agentId: sessionAgentId(info) ?? info.tool,
+      legacyTool: info.tool,
+      sessionAccountLabel: info.accountLabel,
+      defaultLabel: t('defaultAccount'),
+    });
+  }, [info, canSwitchAuth, infoCaps, agents, hostTools, lang]);
+  const browserMeta = useMemo<SessionBrowserBarMeta | null>(() => {
+    if (!browserOnly || !info?.browser) return null;
+    const engine = resolveBrowserEngine(
+      NATIVE_WEB,
+      hostKind ? hostKind === 'local' : hostId === 'local',
+      info.browser.engine,
+    );
+    return {
+      profileName: info.browser.profileName,
+      color: info.browser.color,
+      engineLabel: engine === 'native' ? t('browserEngineNativeShort') : 'Chrome (CDP)',
+    };
+  }, [browserOnly, info?.browser, hostKind, hostId, lang]);
+  const cwdShort = useMemo(
+    () => (info ? shortPath(info.worktree?.repoRoot ?? info.cwd, home) : ''),
+    [info?.worktree?.repoRoot, info?.cwd, home],
+  );
+  const isTerminalMode = !!info && !filesOnly && !browserOnly && info.mode === 'terminal';
+
+  const statusBarRef = useRef({ info, infoCaps, connected, activeFileCwd });
+  statusBarRef.current = { info, infoCaps, connected, activeFileCwd };
+
+  const handleOpenAuthMenu = useCallback(
+    (anchor: { clientX: number; clientY: number }) => {
+      const cur = statusBarRef.current;
+      if (!cur.connected || !cur.info || !hasAgentAuth(cur.infoCaps)) return;
+      const agentId = sessionAgentId(cur.info) ?? cur.info.tool;
+      const snapHost = hostId;
+      const snapSession = sessionId;
+      void openAgentAuthMenu({
+        hostId: snapHost,
+        agentId,
+        legacyTool: cur.info.tool,
+        caps: cur.infoCaps,
+        anchor,
+        session: cur.info,
+        isValid: () =>
+          authCtxRef.current.mounted &&
+          authCtxRef.current.hostId === snapHost &&
+          authCtxRef.current.sessionId === snapSession,
+        manageLabel: t('manageAccounts'),
+      });
+    },
+    [hostId, sessionId],
+  );
+
+  const handleOpenWorktreeMenu = useCallback((anchorEl: HTMLElement) => {
+    setWtMenuAnchor((cur) => (cur === anchorEl ? null : anchorEl));
+  }, []);
+
+  const handleOpenUsage = useCallback(() => {
+    setUsage(true);
+  }, []);
+
+  const handleOpenChanges = useCallback(() => {
+    const cur = statusBarRef.current;
+    if (!cur.info) return;
+    showChanges(
+      hostId,
+      sessionId,
+      cur.activeFileCwd && cur.activeFileCwd !== cur.info.cwd ? cur.activeFileCwd : undefined,
+    );
+  }, [hostId, sessionId]);
+
+  const handleCopyPath = useCallback(() => {
+    const cwdToCopy = statusBarRef.current.info?.cwd;
+    if (!cwdToCopy) return;
+    void writeClipboard(cwdToCopy).then((ok) => {
+      if (ok) toast(t('pathCopied'));
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!info || (info.parentId && parentExists)) {
+      clearSessionStatusBar(hostId, sessionId);
+      return;
+    }
+    setSessionStatusBar({
+      hostId,
+      hostName,
+      hostConnected: connected,
+      sessionId,
+      info,
+      events: data.events,
+      home,
+      toolLabel: infoToolLabel,
+      agents,
+      acpAgents,
+      canSwitchAuth,
+      activeAccountLabel,
+      branch: info.worktree?.branch ?? null,
+      cwdShort,
+      isTerminalMode,
+      isFilesOnly: filesOnly,
+      isBrowserOnly: browserOnly,
+      browserMeta,
+      onOpenAuthMenu: canSwitchAuth ? handleOpenAuthMenu : undefined,
+      onOpenWorktreeMenu: info.worktree ? handleOpenWorktreeMenu : undefined,
+      onOpenUsage: !filesOnly && !browserOnly && info.tool !== 'shell' ? handleOpenUsage : undefined,
+      onOpenChanges:
+        !filesOnly && !browserOnly && info.tool !== 'shell' && info.bot?.role !== 'bot'
+          ? handleOpenChanges
+          : undefined,
+      onCopyPath: info.cwd ? handleCopyPath : undefined,
+    });
+  }, [
+    hostId,
+    hostName,
+    connected,
+    sessionId,
+    info,
+    parentExists,
+    data.events,
+    data.events.length,
+    streamVersion,
+    home,
+    infoToolLabel,
+    agents,
+    acpAgents,
+    canSwitchAuth,
+    activeAccountLabel,
+    cwdShort,
+    isTerminalMode,
+    filesOnly,
+    browserOnly,
+    browserMeta,
+    handleOpenAuthMenu,
+    handleOpenWorktreeMenu,
+    handleOpenUsage,
+    handleOpenChanges,
+    handleCopyPath,
+  ]);
+
+  useEffect(
+    () => () => {
+      clearSessionStatusBar(hostId, sessionId);
+    },
+    [hostId, sessionId],
+  );
+
   if (!info) {
     return (
       <div className="center-msg">
@@ -820,17 +1000,14 @@ export function SessionView({
             >
               {info.title || t('newSession')}
             </div>
-            {info.worktree && (
+            {mobileViewport && info.worktree && (
               <button
                 type="button"
                 className="wt-head-pill"
                 aria-expanded={!!wtMenuAnchor}
                 aria-haspopup="dialog"
                 title={t('worktreeHeadPillTip', { branch: info.worktree.branch, cwd: info.cwd })}
-                onClick={(e) => {
-                  const target = e.currentTarget;
-                  setWtMenuAnchor((cur) => (cur ? null : target));
-                }}
+                onClick={(e) => handleOpenWorktreeMenu(e.currentTarget)}
                 onContextMenu={(e) => {
                   e.preventDefault();
                   setWtMenuAnchor(null);
@@ -888,63 +1065,38 @@ export function SessionView({
             )}
             {!filesOnly && !browserOnly && <span className={`status-chip st-${info.status}`}>{STATUS_LABEL[info.status]}</span>}
           </div>
-          <div className="muted small truncate">
-            {infoToolLabel}
-            {hasAgentAuth(infoCaps) && (
-              <>
-                {' · '}
-                <button
-                  type="button"
-                  className="link-btn small acc-session-btn"
-                  disabled={!connected}
-                  title={t('switchAccountTitle')}
-                  onClick={(e) => {
-                    const agentId = sessionAgentId(info) ?? info.tool;
-                    const snapHost = hostId;
-                    const snapSession = sessionId;
-                    void openAgentAuthMenu({
-                      hostId: snapHost,
-                      agentId,
-                      legacyTool: info.tool,
-                      caps: infoCaps,
-                      anchor: { clientX: e.clientX, clientY: e.clientY },
-                      session: info,
-                      isValid: () =>
-                        authCtxRef.current.mounted &&
-                        authCtxRef.current.hostId === snapHost &&
-                        authCtxRef.current.sessionId === snapSession,
-                      manageLabel: t('manageAccounts'),
-                    });
-                  }}
-                >
-                  {resolveAgentActiveAuthLabel({
-                    caps: infoCaps,
-                    agents,
-                    tools: hostTools,
-                    agentId: sessionAgentId(info) ?? info.tool,
-                    legacyTool: info.tool,
-                    sessionAccountLabel: info.accountLabel,
-                    defaultLabel: t('defaultAccount'),
-                  })}
-                </button>
-              </>
-            )}
-            {info.mode === 'terminal' && info.model ? ` · ${info.model}` : ''}
-            {browserOnly && info.browser ? (
-              <>
-                {' · '}
-                <span className={`bs-dot bs-bg-${info.browser.color || 'blue'}`} aria-hidden="true" />{' '}
-                {info.browser.profileName}
-                {' · '}
-                {resolveBrowserEngine(NATIVE_WEB, hostKind ? hostKind === 'local' : hostId === 'local', info.browser.engine) === 'native'
-                  ? t('browserEngineNativeShort')
-                  : 'Chrome (CDP)'}
-              </>
-            ) : (
-              ` · ${shortPath(info.worktree?.repoRoot ?? info.cwd, home)}`
-            )}
-            {info.contextPercent != null && ` · ${t('context')} ${Math.round(info.contextPercent)}%`}
-          </div>
+          {mobileViewport && (
+            <div className="muted small truncate">
+              {infoToolLabel}
+              {canSwitchAuth && (
+                <>
+                  {' · '}
+                  <button
+                    type="button"
+                    className="link-btn small acc-session-btn"
+                    disabled={!connected}
+                    title={t('switchAccountTitle')}
+                    onClick={(e) => handleOpenAuthMenu({ clientX: e.clientX, clientY: e.clientY })}
+                  >
+                    {activeAccountLabel}
+                  </button>
+                </>
+              )}
+              {info.mode === 'terminal' && info.model ? ` · ${info.model}` : ''}
+              {browserMeta ? (
+                <>
+                  {' · '}
+                  <span className={`bs-dot bs-bg-${browserMeta.color || 'blue'}`} aria-hidden="true" />{' '}
+                  {browserMeta.profileName}
+                  {' · '}
+                  {browserMeta.engineLabel}
+                </>
+              ) : (
+                ` · ${cwdShort}`
+              )}
+              {info.contextPercent != null && ` · ${t('context')} ${Math.round(info.contextPercent)}%`}
+            </div>
+          )}
         </div>
         <div className="head-toolbar">
           {sideChats.length > 0 && isChatMode && (
@@ -983,18 +1135,9 @@ export function SessionView({
               )}
             </>
           )}
-          {info.tool !== 'shell' && !filesOnly && !browserOnly && (
-            <div className="head-group hide-mobile">
-              <button
-                type="button"
-                className="head-ghost-btn usage-btn"
-                onClick={() => setUsage(true)}
-                title={t('viewSessionUsageAndAccount')}
-              >
-                <Icon name="chart" size={14} />
-                <span className="narrow-hide">{fmtUsage(info.usage) || t('usage')}</span>
-              </button>
-              {isChatMode && !info.sideChat && info.bot?.role !== 'bot' && (
+          {info.tool !== 'shell' && !filesOnly && !browserOnly && isChatMode && !info.sideChat && info.bot?.role !== 'bot' && (
+            <>
+              <div className="head-group hide-mobile">
                 <button
                   type="button"
                   className="head-ghost-btn"
@@ -1015,12 +1158,12 @@ export function SessionView({
                   <Icon name="sideChatPlus" size={14} />
                   <span className="narrow-hide">{t('addSideChat')}</span>
                 </button>
-              )}
-            </div>
+              </div>
+              <span className="head-sep hide-mobile" aria-hidden="true" />
+            </>
           )}
-          {info.tool !== 'shell' && !filesOnly && !browserOnly && <span className="head-sep hide-mobile" aria-hidden="true" />}
           <div className="head-group head-layout-group">
-            {/* On mobile this spot holds "Usage" (the desktop ghost usage button is hidden), and the bottom terminal panel moves into "More" */}
+            {/* On mobile this spot holds "Usage" (desktop Usage lives in GlobalStatusBar), and the bottom terminal panel moves into "More" */}
             {info.tool !== 'shell' && !filesOnly && !browserOnly && (
               <button
                 type="button"
@@ -1030,6 +1173,31 @@ export function SessionView({
                 onClick={() => setUsage(true)}
               >
                 <Icon name="chart" size={16} />
+              </button>
+            )}
+            {!filesOnly && !browserOnly && info.tool !== 'shell' && info.bot?.role !== 'bot' && (
+              <button
+                type="button"
+                className={`head-toggle-btn head-diff-btn hide-mobile ${files && changesViewOpen ? 'active' : ''}`}
+                aria-pressed={files && changesViewOpen}
+                title={getT('sessionActions')('viewChanges')}
+                aria-label={getT('sessionActions')('viewChanges')}
+                onClick={() => {
+                  if (files && changesViewOpen) {
+                    toggleFiles();
+                  } else {
+                    showChanges(
+                      hostId,
+                      sessionId,
+                      activeFileCwd && activeFileCwd !== info.cwd ? activeFileCwd : undefined,
+                    );
+                  }
+                }}
+              >
+                <Icon name="diff" size={16} />
+                {passiveGitChanged != null && passiveGitChanged > 0 && (
+                  <span className="head-live-badge head-diff-badge">{passiveGitChanged > 99 ? '99+' : passiveGitChanged}</span>
+                )}
               </button>
             )}
             {info.tool !== 'shell' && info.bot?.role !== 'bot' && (
@@ -1059,11 +1227,22 @@ export function SessionView({
             {!filesOnly && !browserOnly && info.bot?.role !== 'bot' && (
               <button
                 type="button"
-                className={`head-toggle-btn ${files ? 'active' : ''}`}
-                aria-pressed={files}
+                className={`head-toggle-btn ${files && !changesViewOpen ? 'active' : ''}`}
+                aria-pressed={files && !changesViewOpen}
                 title={t('workspaceFiles')}
                 aria-label={t('workspaceFiles')}
-                onClick={toggleFiles}
+                onClick={() => {
+                  if (files && changesViewOpen) {
+                    setOpenFilesViewSeq((n) => n + 1);
+                  } else {
+                    if (!files) {
+                      const viewKey = filePanelViewKey(key);
+                      if (lsGet<string>(viewKey, 'all') === 'changes') lsSet(viewKey, 'all');
+                      setOpenFilesViewSeq((n) => n + 1);
+                    }
+                    toggleFiles();
+                  }
+                }}
               >
                 <Icon name="panelRight" size={16} />
                 {attnSideCount > 0 ? (
@@ -1130,6 +1309,7 @@ export function SessionView({
             hostId={hostId}
             cwd={activeFileCwd}
             baseCwd={info.cwd}
+            defaultCwd={defaultPanelCwd}
             onSwitchCwd={switchPanelCwd}
             sessionId={sessionId}
             status={info.status}
@@ -1144,10 +1324,12 @@ export function SessionView({
       ) : info.mode === 'terminal' ? (
         <>
           <TerminalView hostId={hostId} sessionId={sessionId} running={alive} />
-          <div className="term-status">
-            <StatusLine hostId={hostId} info={info} events={data.events} />
-            <TermTools />
-          </div>
+          {mobileViewport && (
+            <div className="term-status">
+              <StatusLine hostId={hostId} info={info} events={data.events} />
+              <TermTools />
+            </div>
+          )}
           {!alive && (
             <div className="term-restart">
               {t('processExited')}
@@ -1454,7 +1636,7 @@ export function SessionView({
                 onExport={() => exportSession(hostId, info, 'download')}
                 onRename={rename}
               />
-              <StatusLine hostId={hostId} info={info} events={data.events} reserveSpace />
+              {mobileViewport && <StatusLine hostId={hostId} info={info} events={data.events} reserveSpace />}
             </div>
           </div>
           {docked && (
@@ -1493,6 +1675,7 @@ export function SessionView({
           hostId={hostId}
           cwd={activeFileCwd}
           baseCwd={info.cwd}
+          defaultCwd={defaultPanelCwd}
           onSwitchCwd={switchPanelCwd}
           sessionId={sessionId}
           status={info.status}
@@ -1500,6 +1683,8 @@ export function SessionView({
           onFullscreen={() => setPanelFull(!full)}
           onClose={toggleFiles}
           onFileOpen={setFileOpen}
+          onChangesViewChange={setChangesViewOpen}
+          openFilesViewSeq={openFilesViewSeq}
         />
       )}
       {usage && <UsageDialog hostId={hostId} info={info} onClose={() => setUsage(false)} />}
@@ -1574,6 +1759,7 @@ function WorktreeHeadPopover({
   onClose: () => void;
 }) {
   useLang();
+  const popRef = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState<CSSProperties | null>(null);
 
   useEffect(() => {
@@ -1592,21 +1778,31 @@ function WorktreeHeadPopover({
       const ar = anchor.getBoundingClientRect();
       const width = Math.min(316, window.innerWidth - 16);
       const left = Math.max(8, Math.min(ar.left, window.innerWidth - width - 8));
-      const top = Math.min(ar.bottom + 6, Math.max(8, window.innerHeight - 210));
+      const popH = popRef.current?.offsetHeight || 210;
+      const top =
+        ar.bottom + popH + 10 > window.innerHeight
+          ? Math.max(8, ar.top - popH - 6)
+          : Math.min(ar.bottom + 6, Math.max(8, window.innerHeight - popH - 8));
       setPos({ left, top, width });
     };
     place();
     window.addEventListener('resize', place);
     return () => window.removeEventListener('resize', place);
-  }, [anchor]);
+  }, [anchor, baseBranch, temporaryBranch]);
+
+  const initialHiddenStyle: CSSProperties = {
+    visibility: 'hidden',
+    width: typeof window !== 'undefined' ? Math.min(316, window.innerWidth - 16) : 316,
+  };
 
   return createPortal(
     <div className="wp-bw-scrim" onMouseDown={onClose}>
       <div
+        ref={popRef}
         className="wt-head-pop"
         role="dialog"
         aria-label={t('wtPopoverAria')}
-        style={pos ?? { visibility: 'hidden' }}
+        style={pos ?? initialHiddenStyle}
         onMouseDown={(e) => e.stopPropagation()}
       >
         <div className="wt-head-pop-head">

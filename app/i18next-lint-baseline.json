@@ -45,7 +45,7 @@
     "hardcoded: Tokens": 1,
     "hardcoded: credits": 2
   },
-  "src/components/TerminalView.tsx": {
+  "src/components/TermTools.tsx": {
     "hardcoded: A+": 1,
     "hardcoded: A−": 1
   }

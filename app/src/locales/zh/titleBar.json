@@ -5,6 +5,10 @@
   "hideSidebar": "收起侧边栏（{{mod}}+B）",
   "maximize": "最大化",
   "minimize": "最小化",
+  "pendingApprovals_other": "{{count}} 待审批",
+  "pendingApprovalsTip_other": "跳转到待审批会话（{{count}}）",
   "restore": "还原",
+  "searchPaletteTip": "打开命令面板（{{mod}}+K）",
+  "searchPlaceholder": "搜索会话、文件、笔记、命令…",
   "showSidebar": "展开侧边栏（{{mod}}+B）"
 }

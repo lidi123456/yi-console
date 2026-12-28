@@ -117,5 +117,8 @@
   "reviewNext": "Review next →",
   "triageSummaryBoth": "{{attn}} waiting for approval · {{review}} to review",
   "triageSummaryAttn": "{{attn}} waiting for approval",
-  "triageSummaryReview": "{{review}} to review"
+  "triageSummaryReview": "{{review}} to review",
+  "triageDeckTitle": "Pending approvals & questions",
+  "triagePendingCount": "{{n}} pending",
+  "liveRunningTitle": "Active running sessions"
 }

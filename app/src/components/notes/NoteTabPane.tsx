@@ -64,6 +64,7 @@ export interface NoteTabPaneProps {
   anchor?: string | null;
   anchorSeq?: number;
   fullscreen?: boolean;
+  hidePanelActions?: boolean;
   onFullscreen?: () => void;
   onClose?: () => void;
   onRenamed?: (oldTabPath: string, nextTabPath: string) => void;
@@ -244,6 +245,7 @@ export function NoteTabPane({
   anchor = null,
   anchorSeq = 0,
   fullscreen = false,
+  hidePanelActions = false,
   onFullscreen,
   onClose,
   onRenamed,
@@ -1767,7 +1769,7 @@ export function NoteTabPane({
           <span className="hide-mobile">{t('openFullNote')}</span>
         </button>
 
-        {onFullscreen && (
+        {!hidePanelActions && onFullscreen && (
           <button
             type="button"
             className="icon-btn ntp-ic-btn hide-mobile"
@@ -1779,7 +1781,7 @@ export function NoteTabPane({
           </button>
         )}
 
-        {onClose && (
+        {!hidePanelActions && onClose && (
           <button
             type="button"
             className="icon-btn ntp-ic-btn"

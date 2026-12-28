@@ -12,13 +12,16 @@ import { getSession, getState, loadSession, notifySessionDetached, sessionInfo, 
 import { drainTermBacklog } from '../sessionStream';
 import { rpc } from '../transport';
 import { openUrl } from './PortsView';
-import { lsGet, lsSet, toB64 } from '../util';
+import { toB64 } from '../util';
 import { Icon } from './Icon';
 import { openMenu } from './Overlay';
 import { openFileInPanel } from './SessionActions';
+import { isTermDark, setTermPrefs, termPrefs, TermTools, useTermPrefs, type TermPrefs, type TermScheme } from './TermTools';
 import { filePath } from '../chatImages';
-import { isAppDark, onThemeChange, useTheme } from '../theme';
+import { onThemeChange, useTheme } from '../theme';
 import { termFontFamily, useFontPrefs } from '../fontPrefs';
+
+export { setTermPrefs, termPrefs, TermTools, useTermPrefs, type TermPrefs, type TermScheme };
 
 const t = getT('terminalView');
 
@@ -71,44 +74,6 @@ const LIGHT: ITheme = {
   brightWhite: '#fafafa',
 };
 
-export type TermScheme = 'auto' | 'dark' | 'light';
-export interface TermPrefs {
-  scheme: TermScheme;
-  fontSize: number;
-  macOptionIsMeta: boolean;
-}
-const PREFS_EVENT = 'ah:term-prefs';
-const mobile = () => window.matchMedia('(max-width: 760px)').matches;
-
-export function termPrefs(): TermPrefs {
-  return {
-    scheme: 'auto',
-    fontSize: mobile() ? 12 : 13,
-    macOptionIsMeta: true,
-    ...lsGet<Partial<TermPrefs>>('term-prefs', {}),
-  };
-}
-
-export function setTermPrefs(p: Partial<TermPrefs>) {
-  lsSet('term-prefs', { ...termPrefs(), ...p });
-  window.dispatchEvent(new Event(PREFS_EVENT));
-}
-
-export function useTermPrefs() {
-  const [p, setP] = useState(termPrefs);
-  useEffect(() => {
-    const f = () => setP(termPrefs());
-    window.addEventListener(PREFS_EVENT, f);
-    return () => window.removeEventListener(PREFS_EVENT, f);
-  }, []);
-  return p;
-}
-
-/** auto follows the UI theme (which may in turn follow the system) */
-function isDark(scheme: TermScheme) {
-  return scheme === 'dark' || (scheme === 'auto' && isAppDark());
-}
-
 // Phones have no Ctrl/Esc/arrow keys, so add a row of shortcut keys
 const KEYS: [string, string][] = [
   ['Esc', '\x1b'],
@@ -124,26 +89,6 @@ const KEYS: [string, string][] = [
   ['→', '\x1b[C'],
   ['Enter', '\r'],
 ];
-
-/** Terminal color scheme and font size buttons, on the right of the status bar under the terminal */
-export function TermTools() {
-  const prefs = useTermPrefs();
-  useTheme();
-  const dark = isDark(prefs.scheme);
-  return (
-    <div className="term-tools">
-      <button title={dark ? t('switchToLightTheme') : t('switchToDarkTheme')} onClick={() => setTermPrefs({ scheme: dark ? 'light' : 'dark' })}>
-        {dark ? t('light') : t('dark')}
-      </button>
-      <button title={t('decreaseFontSize')} onClick={() => setTermPrefs({ fontSize: Math.max(10, prefs.fontSize - 1) })}>
-        A−
-      </button>
-      <button title={t('increaseFontSize')} onClick={() => setTermPrefs({ fontSize: Math.min(24, prefs.fontSize + 1) })}>
-        A+
-      </button>
-    </div>
-  );
-}
 
 export interface TerminalApi {
   getRecentOutput: (maxLines?: number) => string;
@@ -189,7 +134,7 @@ export function TerminalView({
   const prefs = useTermPrefs();
   const { termFont } = useFontPrefs();
   useTheme();
-  const dark = isDark(prefs.scheme);
+  const dark = isTermDark(prefs.scheme);
   const fitRef = useRef<() => void>(() => {});
   const [hasSel, setHasSel] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -283,7 +228,7 @@ export function TerminalView({
       cursorStyle: 'bar',
       cursorWidth: 2,
       scrollback: 10000,
-      theme: isDark(p.scheme) ? DARK : LIGHT,
+      theme: isTermDark(p.scheme) ? DARK : LIGHT,
       allowProposedApi: true,
       macOptionIsMeta: p.macOptionIsMeta,
       rightClickSelectsWord: false,
@@ -564,7 +509,7 @@ export function TerminalView({
     ro.observe(el.current!);
     setTimeout(doFit, 30);
     const sub = term.onData((data) => send(data));
-    const offTheme = onThemeChange(() => (term.options.theme = isDark(termPrefs().scheme) ? DARK : LIGHT));
+    const offTheme = onThemeChange(() => (term.options.theme = isTermDark(termPrefs().scheme) ? DARK : LIGHT));
     term.focus();
     return () => {
       sub.dispose();

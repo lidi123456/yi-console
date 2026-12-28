@@ -1,0 +1,413 @@
+/* Overview Fleet: actionable triage deck and live running-session monitor cards without duplicating the Inbox drawer. */
+
+.ov-head {
+  align-items: center;
+}
+
+.ov-head-right {
+  padding-top: 0;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* ---- Fleet command-center sections ---- */
+
+.ov-fleet-sec {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-bottom: 16px;
+  min-width: 0;
+}
+
+.ov-fleet-hd {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 0 2px;
+}
+
+.ov-fleet-title {
+  margin: 0;
+  font-size: var(--ts-ui);
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--text);
+  letter-spacing: -0.005em;
+}
+
+.ov-fleet-cnt {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--r-pill);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+.ov-fleet-cnt.is-attn {
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+
+.ov-fleet-cnt.is-run {
+  background: var(--info-bg);
+  color: var(--link);
+}
+
+.ov-live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--unread);
+  flex: none;
+  animation: pulse 1.6s ease-in-out infinite;
+}
+
+/* ---- Actionable Triage Deck ---- */
+
+.ov-triage-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 12px;
+  align-items: stretch;
+  min-width: 0;
+}
+
+.ov-triage-card {
+  min-width: 0;
+  padding: 12px 12px 11px 15px;
+  border: 1px solid var(--hairline);
+  background: var(--panel);
+  box-shadow: var(--card-shadow);
+  transition:
+    border-color 150ms var(--ease-out),
+    background 150ms var(--ease-out),
+    box-shadow 150ms var(--ease-out);
+}
+
+.ov-triage-card.ov-e-attn {
+  border-color: color-mix(in srgb, var(--brand-amber) 28%, var(--hairline-strong));
+}
+
+.ov-triage-card.ov-e-err {
+  border-color: color-mix(in srgb, var(--err) 28%, var(--hairline-strong));
+}
+
+.ov-triage-card:hover {
+  border-color: var(--border-2);
+  background: var(--elevated);
+}
+
+.ov-triage-card.ov-e-attn:hover {
+  border-color: color-mix(in srgb, var(--brand-amber) 50%, var(--border-2));
+}
+
+.ov-triage-card.ov-e-err:hover {
+  border-color: color-mix(in srgb, var(--err) 50%, var(--border-2));
+}
+
+.ov-card-title-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ov-card-title-line .ov-card-title {
+  flex: 1;
+  min-width: 0;
+}
+
+.ov-card-age {
+  flex: none;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  padding-top: 2px;
+}
+
+.ov-fleet-branch {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  max-width: 132px;
+  min-width: 0;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 5px;
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1;
+  flex: 0 1 auto;
+}
+
+.ov-triage-card .ov-ask {
+  gap: 5px;
+  padding: 8px 10px;
+  border-radius: var(--r-md);
+  background: var(--code-bg);
+  border: 1px solid var(--hairline);
+}
+
+.ov-triage-card .ov-ask.is-question {
+  background: var(--surface);
+  border-color: color-mix(in srgb, var(--brand-amber) 24%, var(--hairline));
+}
+
+.ov-ask-hd {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+
+.ov-ask-hd .icon {
+  color: var(--warn);
+}
+
+.ov-ask-tool {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  line-height: 1.3;
+}
+
+.ov-ask-more {
+  margin-left: auto;
+  flex: none;
+  padding: 1px 6px;
+  border-radius: var(--r-pill);
+  background: var(--warn-bg);
+  color: var(--warn);
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.3;
+}
+
+.ov-acts.ov-triage-card-acts {
+  width: 100%;
+  margin-left: 0;
+  margin-top: auto;
+  padding-top: 2px;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.ov-acts.ov-triage-card-acts .btn,
+.ov-acts.ov-triage-card-acts .btn.primary,
+.ov-acts.ov-triage-card-acts .ov-allow-btn,
+.ov-acts.ov-triage-card-acts .btn:last-child {
+  margin-left: 0;
+}
+
+.ov-triage-acts-end {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-left: auto;
+}
+
+/* ---- Compact Live Running Monitor ---- */
+
+.ov-run-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 10px;
+  align-items: stretch;
+  min-width: 0;
+}
+
+.ov-run-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  width: 100%;
+  padding: 10px 12px 10px 14px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-lg);
+  background: var(--panel);
+  box-shadow: var(--card-shadow);
+  text-align: left;
+  overflow: hidden;
+  transition:
+    border-color 150ms var(--ease-out),
+    background 150ms var(--ease-out);
+}
+
+.ov-run-card::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  background: var(--brand-accent);
+}
+
+.ov-run-card.is-limit::before {
+  background: var(--brand-amber);
+}
+
+.ov-run-card:hover {
+  border-color: var(--border-2);
+  background: var(--surface);
+}
+
+.ov-run-card:focus-visible {
+  outline: 2px solid var(--brand-accent);
+  outline-offset: 1px;
+}
+
+.ov-run-top {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  width: 100%;
+}
+
+.ov-run-title {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--ts-ui);
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--text);
+}
+
+.ov-run-spin {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--unread);
+}
+
+.ov-run-card.is-limit .ov-run-spin {
+  color: var(--warn);
+}
+
+.ov-run-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  width: 100%;
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+
+.ov-run-proj {
+  font-weight: 500;
+  color: var(--text-2);
+  min-width: 0;
+}
+
+.ov-run-model {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-3);
+  min-width: 0;
+}
+
+.ov-run-age {
+  margin-left: auto;
+  flex: none;
+  font-size: 11px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.ov-run-hint {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  width: 100%;
+  padding-top: 4px;
+  border-top: 1px solid var(--hairline);
+  font-size: 11.5px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.ov-run-hint code {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-2);
+}
+
+.ov-run-act-k {
+  flex: none;
+  color: var(--link);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.ov-run-act-k.is-limit {
+  color: var(--warn);
+}
+
+.ov-run-hint.is-limit .ov-timer {
+  margin-left: auto;
+  flex: none;
+}
+
+/* ---- Responsive collapse & reduced motion ---- */
+
+@container (max-width: 640px) {
+  .ov-triage-grid,
+  .ov-run-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 760px) {
+  .ov-triage-grid,
+  .ov-run-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .ov-fleet-sec {
+    margin-bottom: 14px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ov-live-dot {
+    animation: none;
+  }
+}

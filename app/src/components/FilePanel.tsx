@@ -37,6 +37,7 @@ import { CsvView, ImageView, MdPreview, PdfView } from './FilePreview';
 import { ChatMediaCard } from './ChatMediaCard';
 import type { QuickMode } from './QuickOpen';
 import { OPEN_CHANGES, OPEN_FILE, takeOpenChanges, takeOpenFiles, takeOpenTurn } from './SessionActions';
+import { setSessionGitChanged } from '../globalStatusBarState';
 import { DRAG_REF, isOtherSessionUpload } from '../dropFiles';
 import {
   cleanupClosedWebTab,
@@ -205,6 +206,7 @@ export function FilePanel({
   hostId,
   cwd,
   baseCwd,
+  defaultCwd,
   onSwitchCwd,
   sessionId,
   status,
@@ -213,11 +215,14 @@ export function FilePanel({
   onFullscreen,
   onClose,
   onFileOpen,
+  onChangesViewChange,
+  openFilesViewSeq,
   standalone,
 }: {
   hostId: string;
   cwd: string;
   baseCwd?: string;
+  defaultCwd?: string;
   onSwitchCwd?: (nextPath: string) => void;
   sessionId: string;
   status: string;
@@ -226,6 +231,8 @@ export function FilePanel({
   onFullscreen: () => void;
   onClose: () => void;
   onFileOpen?: (open: boolean) => void;
+  onChangesViewChange?: (active: boolean) => void;
+  openFilesViewSeq?: number;
   standalone?: boolean;
 }) {
   const isOtherWorktree = !!baseCwd && norm(cwd) !== norm(baseCwd);
@@ -402,7 +409,36 @@ export function FilePanel({
     refreshConflictStatus();
   }, [refreshConflictStatus, git?.head, git?.files.size]);
 
+  // Passively feed observed git changed-file counts into the shared cache (zero extra RPC polling).
+  useEffect(() => {
+    if (!gitReady) return;
+    setSessionGitChanged(hostId, cwd, git ? (git.total ?? git.files.size) : null);
+  }, [hostId, cwd, gitReady, git]);
+
   const [view, setView] = useState<'all' | 'changes' | 'search'>(() => lsGet(viewKey, 'all'));
+  const viewRef = useRef(view);
+  viewRef.current = view;
+  const onChangesViewChangeRef = useRef(onChangesViewChange);
+  onChangesViewChangeRef.current = onChangesViewChange;
+  useEffect(() => {
+    onChangesViewChangeRef.current?.(visible && (view === 'changes' || combinedDiffOpen));
+  }, [visible, view, combinedDiffOpen]);
+  useEffect(
+    () => () => {
+      onChangesViewChangeRef.current?.(false);
+    },
+    [],
+  );
+  const lastOpenFilesViewSeqRef = useRef(openFilesViewSeq ?? 0);
+  useEffect(() => {
+    const seq = openFilesViewSeq ?? 0;
+    if (seq === lastOpenFilesViewSeqRef.current) return;
+    lastOpenFilesViewSeqRef.current = seq;
+    if (seq > 0) {
+      setCombinedDiffOpen(false);
+      if (viewRef.current === 'changes') pickViewRef.current('all');
+    }
+  }, [openFilesViewSeq, setCombinedDiffOpen]);
   const [diffLayout, setDiffLayout] = useState<'split' | 'unified'>(() => lsGet('wp-diff-mode', 'unified'));
   const [diffCollapse, setDiffCollapse] = useState(() => lsGet('wp-diff-fold', false));
   const mergeRef = useRef<MergeDiffHandle>(null);
@@ -2530,12 +2566,15 @@ export function FilePanel({
     };
     take();
     const on = (e: Event) => {
-      const d = (e as CustomEvent<{ hostId: string; sessionId: string; turn?: number }>).detail;
-      if (d.hostId === hostId && d.sessionId === sessionId) take();
+      const d = (e as CustomEvent<{ hostId: string; sessionId: string; cwd?: string; turn?: number }>).detail;
+      if (d.hostId !== hostId || d.sessionId !== sessionId) return;
+      const targetCwd = d.cwd || defaultCwd || baseCwd;
+      if (targetCwd && norm(targetCwd) !== norm(cwd)) return;
+      take();
     };
     window.addEventListener(OPEN_CHANGES, on);
     return () => window.removeEventListener(OPEN_CHANGES, on);
-  }, [hostId, sessionId, loadGit]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [hostId, sessionId, cwd, defaultCwd, baseCwd, loadGit]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     if (autoOpenTurnRef.current == null || diffScope !== 'turn' || !activeTurnCkpt || activeTurnCkpt.turn !== autoOpenTurnRef.current) return;
     if (!turnDiff || turnDiff.endRef !== activeTurnCkpt.endRef || !turnDiff.files.size) return;
@@ -3020,6 +3059,7 @@ export function FilePanel({
         sessionId={sessionId}
         tabPath={file.path}
         fullscreen={fullscreen}
+        hidePanelActions
         anchor={noteAnchors[file.path]?.anchor ?? null}
         anchorSeq={noteAnchors[file.path]?.seq ?? 0}
         onClose={() => void closeTab(file.path)}

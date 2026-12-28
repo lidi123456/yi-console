@@ -7,6 +7,8 @@
   "yiConsoleIsAvailable": "Yi Console {{version}} is available",
   "download": "Download",
   "downloadUpdate": "Download Update",
+  "updateShort": "Update",
+  "installShort": "Install",
   "installNow": "Install Now",
   "later": "Later",
   "installAgain": "Install Again",

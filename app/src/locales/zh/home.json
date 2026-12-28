@@ -114,5 +114,8 @@
   "reviewNext": "查看下一条 →",
   "triageSummaryBoth": "{{attn}} 个会话等待审批 · {{review}} 条待查收",
   "triageSummaryAttn": "{{attn}} 个会话等待审批",
-  "triageSummaryReview": "{{review}} 条待查收"
+  "triageSummaryReview": "{{review}} 条待查收",
+  "triageDeckTitle": "待处理审批与确认",
+  "triagePendingCount": "{{n}} 项待处理",
+  "liveRunningTitle": "实时运行监控"
 }

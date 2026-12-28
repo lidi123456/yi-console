@@ -26,5 +26,13 @@
   "fieldAccountName": "Account",
   "fieldAccountDesc": "Active account label for the session",
   "fieldQuotaName": "Account Quota",
-  "fieldQuotaDesc": "Tightest quota window usage % (not available for Cursor)"
+  "fieldQuotaDesc": "Tightest quota window usage % (not available for Cursor)",
+  "globalBarAria": "Workspace status bar",
+  "hostsOnline": "{{connected}}/{{total}} hosts online",
+  "keepAwakeMode": "Keep-Awake: {{mode}}",
+  "filesWorkspace": "Files workspace",
+  "shellSession": "Shell terminal",
+  "notesWorkspace": "Notes",
+  "settingsWorkspace": "Settings",
+  "newSessionWorkspace": "New Session"
 }

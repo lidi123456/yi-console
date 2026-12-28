@@ -1,12 +1,17 @@
 import { useEffect, useState } from 'react';
-import { getT } from '../i18n';
-import { goBack, goForward, toggleSidebar, useStore } from '../store';
+import { getT, useLang } from '../i18n';
+import { goBack, goForward, navigate, setState, toggleSidebar, useStore } from '../store';
 import { isTauri } from '../transport';
+import { shouldShowTitleBarBrand } from '../titleBarHelpers';
 import { Icon } from './Icon';
 import { MOD } from './Palette';
 import { TitleBarStatus } from './TitleBarStatus';
 
+export { shouldShowTitleBarBrand };
+
 const t = getT('titleBar');
+const tx = getT('sidebar');
+const APP_NAME = 'Yi Console';
 
 const ua = navigator.userAgent;
 const isMobileOS = /Android|iPhone|iPad/.test(ua);
@@ -30,25 +35,32 @@ function WindowButtons() {
   }, []);
   return (
     <div className="win-btns">
-      <button title={t('minimize')} onClick={() => win().then((w) => w.minimize())}>
+      <button type="button" title={t('minimize')} onClick={() => win().then((w) => w.minimize())}>
         <Icon name="win-min" size={14} />
       </button>
-      <button title={max ? t('restore') : t('maximize')} onClick={() => win().then((w) => w.toggleMaximize())}>
+      <button
+        type="button"
+        title={max ? t('restore') : t('maximize')}
+        onClick={() => win().then((w) => w.toggleMaximize())}
+      >
         <Icon name={max ? 'win-restore' : 'win-max'} size={12} />
       </button>
-      <button className="win-close" title={t('close')} onClick={() => win().then((w) => w.close())}>
+      <button type="button" className="win-close" title={t('close')} onClick={() => win().then((w) => w.close())}>
         <Icon name="x" size={14} />
       </button>
     </div>
   );
 }
 
-/** Top row: collapse sidebar, back, forward; empty space drags the window, double-click maximizes */
+/** Top row: symmetric 3-column desktop bar with rail-aligned brand, nav controls, centered palette search, status cluster, and window controls */
 export function TitleBar() {
+  useLang();
   const canBack = useStore((s) => s.canBack);
   const canForward = useStore((s) => s.canForward);
   const hidden = useStore((s) => s.sidebarHidden);
+  const transport = useStore((s) => s.transport);
   const [macFullscreen, setMacFullscreen] = useState(false);
+
   useEffect(() => {
     if (!customFrame || !isMac) return;
     let cancelled = false;
@@ -79,29 +91,86 @@ export function TitleBar() {
       off?.();
     };
   }, []);
+
+  const showTitleBarBrand = shouldShowTitleBarBrand(customFrame, isMac, macFullscreen);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    root.dataset.tbBrand = showTitleBarBrand ? '1' : '0';
+    return () => {
+      delete root.dataset.tbBrand;
+    };
+  }, [showTitleBarBrand]);
+
   const drag = customFrame ? { 'data-tauri-drag-region': true } : {};
+
   return (
     <div
-      className={`titlebar ${customFrame && isMac ? 'mac' : ''} ${macFullscreen ? 'fullscreen' : ''} ${customFrame ? 'framed' : ''}`}
+      className={`titlebar ${customFrame && isMac ? 'mac' : ''} ${macFullscreen ? 'fullscreen' : ''} ${customFrame ? 'framed' : ''} ${showTitleBarBrand ? 'has-brand' : ''}`}
       {...drag}
     >
-      <div className="tb-nav">
+      <div className="tb-left" {...drag}>
+        {showTitleBarBrand && (
+          <button
+            type="button"
+            className="tb-brand-btn"
+            aria-label={APP_NAME}
+            title={transport === 'closed' ? `${APP_NAME} · ${tx('offline')}` : APP_NAME}
+            onClick={() => navigate({ kind: 'home' })}
+          >
+            <span className="tb-brand-mark">
+              <img src="/icon.svg" alt="" width={20} height={20} />
+              {transport === 'closed' && <span className="rail-offline-dot" />}
+            </span>
+          </button>
+        )}
+        <div className="tb-nav">
+          <button
+            type="button"
+            title={hidden ? t('showSidebar', { mod: MOD }) : t('hideSidebar', { mod: MOD })}
+            onClick={toggleSidebar}
+          >
+            <Icon name="sidebar" size={16} />
+          </button>
+          <button
+            type="button"
+            title={t('backAlt', { key: isMac ? '⌘[' : 'Alt+←' })}
+            disabled={!canBack}
+            onClick={goBack}
+          >
+            <Icon name="back" size={16} />
+          </button>
+          <button
+            type="button"
+            title={t('forwardAlt', { key: isMac ? '⌘]' : 'Alt+→' })}
+            disabled={!canForward}
+            onClick={goForward}
+          >
+            <Icon name="forward" size={16} />
+          </button>
+        </div>
+        <div className="tb-drag-spacer" {...drag} />
+      </div>
+
+      <div className="tb-center">
         <button
-          title={hidden ? t('showSidebar', { mod: MOD }) : t('hideSidebar', { mod: MOD })}
-          onClick={toggleSidebar}
+          type="button"
+          className="tb-search-btn"
+          title={t('searchPaletteTip', { mod: MOD })}
+          aria-label={t('searchPaletteTip', { mod: MOD })}
+          onClick={() => setState({ palette: true })}
         >
-          <Icon name="sidebar" size={16} />
-        </button>
-        <button title={t('backAlt', { key: isMac ? '⌘[' : 'Alt+←' })} disabled={!canBack} onClick={goBack}>
-          <Icon name="back" size={16} />
-        </button>
-        <button title={t('forwardAlt', { key: isMac ? '⌘]' : 'Alt+→' })} disabled={!canForward} onClick={goForward}>
-          <Icon name="forward" size={16} />
+          <Icon name="search" size={13} />
+          <span className="tb-search-text truncate">{t('searchPlaceholder')}</span>
+          <kbd className="tb-search-kbd">{`${MOD}+K`}</kbd>
         </button>
       </div>
-      <div className="grow" {...drag} />
-      <TitleBarStatus />
-      {customFrame && !isMac && <WindowButtons />}
+
+      <div className="tb-right" {...drag}>
+        <div className="tb-drag-spacer" {...drag} />
+        <TitleBarStatus />
+        {customFrame && !isMac && <WindowButtons />}
+      </div>
     </div>
   );
 }

@@ -9,7 +9,10 @@ import {
   triggerHostUpgrade,
   useStore,
 } from '../store';
+import { hasDaemonUpgradePill } from '../titleBarHelpers';
 import { StatusPopover } from './StatusPopover';
+
+export { hasDaemonUpgradePill };
 
 const t = getT('upgrade');
 
@@ -96,11 +99,13 @@ export function DaemonUpgradePill({
   onToggle,
   onClose,
   mobile,
+  compact,
 }: {
   open: boolean;
   onToggle: () => void;
   onClose: () => void;
   mobile?: boolean;
+  compact?: boolean;
 }) {
   const upgrades = useStore((s) => s.upgrades);
   const hosts = useStore((s) => s.hosts);
@@ -131,6 +136,9 @@ export function DaemonUpgradePill({
   const hasActive = activeItems.length > 0;
   const allWaiting = !hasError && !hasActive;
 
+  const short = Boolean(mobile || compact);
+  const isCompact = Boolean(compact && !mobile);
+
   let pillClass = 'tb-pill';
   let dotClass: 'warn' | 'err' | null = null;
   let label = '';
@@ -141,10 +149,10 @@ export function DaemonUpgradePill({
     dotClass = 'err';
     label =
       errorItems.length === 1
-        ? mobile
+        ? short
           ? t('pillErrorShort')
           : t('pillHostError', { name: name(errorItems[0][0]) })
-        : mobile
+        : short
           ? t('pillMultiErrorShort', { count: errorItems.length })
           : t('pillMultiError', { count: errorItems.length });
   } else if (hasActive) {
@@ -154,13 +162,13 @@ export function DaemonUpgradePill({
     singleActivePct = singleActive && activeU.progress != null ? Math.round(activeU.progress * 100) : null;
     label = singleActive
       ? singleActivePct != null
-        ? mobile
+        ? short
           ? t('pillUpgradingPctShort', { p: singleActivePct })
           : t('pillHostUpgradingPct', { name: name(activeId), p: singleActivePct })
-        : mobile
+        : short
           ? t('pillUpgradingShort')
           : t('pillHostUpgrading', { name: name(activeId) })
-      : mobile
+      : short
         ? t('pillMultiUpgradingShort', { count: activeItems.length })
         : t('pillMultiUpgrading', { count: activeItems.length });
   } else {
@@ -168,10 +176,10 @@ export function DaemonUpgradePill({
     dotClass = 'warn';
     label =
       items.length === 1
-        ? mobile
+        ? short
           ? t('pillWaitingShort')
           : t('pillHostWaiting', { name: name(items[0][0]) })
-        : mobile
+        : short
           ? t('pillMultiWaitingShort', { count: items.length })
           : t('pillMultiWaiting', { count: items.length });
   }
@@ -182,7 +190,7 @@ export function DaemonUpgradePill({
     <div ref={anchorRef} className="tb-pill-wrap">
       <button
         type="button"
-        className={`${pillClass} ${open ? 'open' : ''}`}
+        className={`${pillClass} ${isCompact ? 'is-compact' : ''} ${open ? 'open' : ''}`}
         role="status"
         aria-expanded={open}
         title={tip}

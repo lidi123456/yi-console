@@ -271,15 +271,20 @@ try {
     await ovPage.locator('.modal.acc2 .acc2-head .icon-btn').last().click();
     await ovPage.waitForTimeout(100);
 
-    // Persistent sidebar check: entering & leaving Settings via rail gear preserves rail brand position (0px shift) & filter state
-    const brandBefore = await ovPage.locator('.nav-rail-brand').boundingBox();
+    // Persistent brand check: entering & leaving Settings via rail gear preserves active brand button position (0px shift) & filter state
+    const brandSel = await ovPage.evaluate(() =>
+      document.documentElement.dataset.tbBrand === '1' ? '.tb-brand-btn' : '.nav-rail-brand',
+    );
+    const brandBefore = await ovPage.locator(brandSel).boundingBox();
+    assert.ok(brandBefore, `expected visible brand button (${brandSel})`);
     await ovPage.locator('.side-pane-main .side-search input').fill('keep-filter');
     await ovPage.locator('.nav-rail-settings').click();
     await ovPage.waitForSelector('.ss-sidebar');
     await ovPage.waitForTimeout(220);
-    const brandInSettings = await ovPage.locator('.nav-rail-brand').boundingBox();
-    assert.equal(Math.round(brandBefore.x), Math.round(brandInSettings.x), 'rail brand X must not shift when entering Settings');
-    assert.equal(Math.round(brandBefore.y), Math.round(brandInSettings.y), 'rail brand Y must not shift when entering Settings');
+    const brandInSettings = await ovPage.locator(brandSel).boundingBox();
+    assert.ok(brandInSettings, `expected visible brand button in Settings (${brandSel})`);
+    assert.equal(Math.round(brandBefore.x), Math.round(brandInSettings.x), 'brand X must not shift when entering Settings');
+    assert.equal(Math.round(brandBefore.y), Math.round(brandInSettings.y), 'brand Y must not shift when entering Settings');
     // Nav labels must truncate cleanly with ellipsis in narrow sidebars
     const navEllipsis = await ovPage
       .locator('.ss-nav-btn .nav-label')

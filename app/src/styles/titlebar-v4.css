@@ -1,0 +1,475 @@
+/* ======================================================================
+   TitleBar v4: symmetric 3-column grid (0px search drift), pending approvals indicator,
+   upgrade pill compaction, de-nested desktop workbench framing, and 42px unified Row 2 baseline.
+   Uses tokens.css custom properties exclusively so light & dark themes stay in parity.
+   ====================================================================== */
+
+/* ---- TitleBar v4 sub-elements (applies to framed desktop windows at all widths; leaves mobile-bar untouched) ---- */
+
+.tb-left,
+.tb-right {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  height: 100%;
+}
+
+.tb-left {
+  flex: 0 0 auto;
+}
+
+.tb-right {
+  flex: 0 1 auto;
+  justify-content: flex-end;
+  overflow: hidden;
+}
+
+.tb-center {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  flex: 1 1 auto;
+  padding: 0 6px;
+}
+
+.tb-drag-spacer {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 100%;
+  align-self: stretch;
+}
+
+.tb-brand-btn {
+  display: none;
+  flex: none;
+  width: var(--rail-w, 52px);
+  height: 100%;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  color: var(--text);
+}
+
+.tb-brand-btn:focus-visible {
+  outline: 2px solid var(--brand-accent);
+  outline-offset: -3px;
+}
+
+.tb-brand-mark {
+  position: relative;
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 140ms var(--ease-out);
+}
+
+.tb-brand-btn:hover .tb-brand-mark {
+  background: var(--side-hover);
+}
+
+.tb-brand-btn img {
+  display: block;
+  border-radius: 5px;
+}
+
+.tb-brand-btn .rail-offline-dot {
+  right: 1px;
+  bottom: 1px;
+  box-shadow: 0 0 0 1.5px var(--shell-top, var(--shell-bg));
+}
+
+.tb-search-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 26px;
+  width: 100%;
+  max-width: 320px;
+  min-width: 0;
+  padding: 0 7px 0 9px;
+  border-radius: 7px;
+  background: var(--side-search-bg);
+  border: 1px solid var(--side-search-border);
+  color: var(--shell-muted);
+  font-size: 12px;
+  line-height: 1;
+  transition: background 140ms var(--ease-out), border-color 140ms var(--ease-out), color 140ms var(--ease-out);
+}
+
+.tb-search-btn:hover {
+  background: var(--side-search-focus-bg);
+  border-color: var(--side-search-focus-border);
+  color: var(--text-2);
+}
+
+.tb-search-btn:focus-visible {
+  outline: 2px solid var(--brand-accent);
+  outline-offset: 1px;
+}
+
+.tb-search-text {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  font-weight: 400;
+}
+
+.tb-search-kbd {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 4px;
+  border: 1px solid var(--side-search-border);
+  background: var(--side-hover);
+  font: 500 10px/1 var(--mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--shell-muted);
+  white-space: nowrap;
+}
+
+/* Pending approvals button (intentionally separate from .tb-pill / .tb-pill-wrap) */
+.tb-attn-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: var(--r-pill);
+  border: 1px solid color-mix(in srgb, var(--brand-amber) 36%, var(--hairline-strong));
+  background: var(--warn-bg);
+  color: var(--warn);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  flex: none;
+  transition: background 140ms var(--ease-out), border-color 140ms var(--ease-out);
+}
+
+.tb-attn-btn:hover {
+  background: color-mix(in srgb, var(--brand-amber) 22%, transparent);
+  border-color: color-mix(in srgb, var(--brand-amber) 54%, var(--hairline-strong));
+}
+
+.tb-attn-btn:focus-visible {
+  outline: 2px solid var(--brand-accent);
+  outline-offset: 1px;
+}
+
+.tb-attn-btn.compact {
+  gap: 4px;
+  padding: 0 7px;
+}
+
+.tb-attn-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--brand-amber);
+  flex: none;
+}
+
+.tb-attn-label {
+  line-height: 1;
+}
+
+/* Right-side status cluster and compact upgrade pills stay active even when a frameless desktop window shrinks <= 760px */
+.tb-right > .tb-status {
+  flex: 0 1 auto;
+  min-width: 0;
+  gap: 5px;
+  margin-right: 6px;
+}
+
+.tb-right > .tb-status:last-child {
+  margin-right: 10px;
+}
+
+.tb-right .win-btns {
+  flex: none;
+}
+
+.titlebar .tb-pill-wrap {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.titlebar .tb-pill {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.titlebar .tb-pill-main {
+  min-width: 0;
+}
+
+.titlebar .tb-pill.is-compact {
+  padding: 0 7px;
+  gap: 5px;
+  max-width: 118px;
+}
+
+.titlebar .tb-pill.tb-pill-split.is-compact {
+  padding: 0 3px 0 0;
+  gap: 3px;
+  max-width: none;
+}
+
+.titlebar .tb-pill.is-compact .tb-pill-main {
+  padding: 0 3px 0 7px;
+  gap: 4px;
+}
+
+.titlebar .tb-pill.is-compact .tb-pill-ver {
+  max-width: 52px;
+}
+
+.titlebar .tb-pill.is-compact .tb-pill-cta {
+  padding: 0 6px;
+}
+
+.titlebar .tb-pill.is-compact .tb-pill-bar {
+  display: none;
+}
+
+@media (max-width: 760px) {
+  .titlebar .tb-search-kbd {
+    display: none;
+  }
+}
+
+/* ---- Desktop-only layout (>= 761px): symmetric 3-column TopBar, flush framing, and 42px Row 2 baseline ---- */
+
+@media (min-width: 761px) {
+  .titlebar {
+    height: 36px;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+    align-items: center;
+    column-gap: 8px;
+    padding: 0;
+  }
+
+  .titlebar.mac,
+  .titlebar.mac.fullscreen {
+    padding: 0;
+  }
+
+  /* Keep macOS traffic-light clearance inside .tb-left so .tb-center remains locked at exact window center */
+  .titlebar.mac:not(.fullscreen) .tb-left {
+    padding-left: calc(78px / var(--app-zoom, 1));
+  }
+
+  .tb-left,
+  .tb-right {
+    flex: initial;
+  }
+
+  .tb-center {
+    flex: initial;
+    padding: 0;
+  }
+
+  .tb-brand-btn {
+    display: inline-flex;
+  }
+
+  .titlebar.has-brand .tb-nav {
+    margin-left: 6px;
+  }
+
+  .tb-nav button {
+    width: 28px;
+    height: 26px;
+  }
+
+  .tb-search-btn {
+    width: clamp(190px, 24vw, 320px);
+  }
+
+  /* Hide duplicate brand icon in the rail only when TitleBar actively renders .tb-brand-btn */
+  :root[data-tb-brand='1'] .nav-rail-brand {
+    display: none;
+  }
+
+  :root[data-tb-brand='1'] .nav-rail {
+    padding-top: 3px;
+  }
+
+  /* De-nested flush desktop framing with crisp 1px hairlines and zero double borders */
+  .sidebar {
+    border-top: 1px solid var(--hairline);
+  }
+
+  .sidebar.is-rail-only .nav-rail {
+    border-right: none;
+  }
+
+  .main {
+    margin: 0;
+    border-radius: 0;
+    box-shadow: none;
+    border-top: 1px solid var(--hairline);
+    border-left: 1px solid var(--hairline);
+  }
+
+  .app.side-hidden .main {
+    margin-left: 0;
+    border-left: none;
+  }
+
+  /* Unified 42px Row 2 baseline across Sidebar, Session, Overview, Notes, and FilePanel */
+  .scope-head,
+  .host-head:not(.ss-host-head),
+  .side-pane-settings > .side-top {
+    height: 42px;
+    min-height: 42px;
+    padding: 0 8px 0 12px;
+    display: flex;
+    align-items: center;
+    border-bottom: 1px solid var(--hairline);
+  }
+
+  .side-pane-settings > .side-top {
+    padding: 0 8px;
+  }
+
+  .side-pane-settings > .side-top > .nav-item {
+    margin: 0;
+    width: 100%;
+  }
+
+  .scope-head-main {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 1px;
+    min-width: 0;
+  }
+
+  .scope-title {
+    font-size: 13px;
+    line-height: 1.2;
+  }
+
+  .scope-sub {
+    font-size: 11px;
+    line-height: 1.2;
+  }
+
+  .scope-head + .side-search,
+  .side-pane-settings > .side-search {
+    margin-top: 8px;
+  }
+
+  .session-head {
+    height: 42px;
+    min-height: 42px;
+    padding: 0 14px 0 16px;
+    border-bottom: 1px solid var(--hairline);
+  }
+
+  .session-head .session-meta {
+    gap: 1px;
+  }
+
+  .session-head .session-name {
+    font-size: 13.5px;
+    line-height: 1.25;
+  }
+
+  .session-head .session-meta > .muted.small {
+    font-size: 11px;
+    line-height: 1.2;
+  }
+
+  .wp-top,
+  .wp-tabs {
+    height: 42px;
+    min-height: 42px;
+    border-bottom: 1px solid var(--hairline);
+  }
+
+  .ov-page {
+    padding: 0 0 44px;
+  }
+
+  .ov-page > :not(.ov-head) {
+    margin-left: max(24px, calc((100% - 1340px) / 2));
+    margin-right: max(24px, calc((100% - 1340px) / 2));
+  }
+
+  .ov-head {
+    min-height: 42px;
+    align-items: center;
+    padding: 5px 20px;
+    margin-bottom: 18px;
+    border-bottom: 1px solid var(--hairline);
+  }
+
+  .ov-head-left {
+    flex: 1 1 auto;
+    gap: 0;
+  }
+
+  .ov-head h1,
+  .ov-head h2 {
+    font-size: var(--ts-title);
+    line-height: 1.25;
+  }
+
+  .ov-head-right {
+    padding-top: 0;
+  }
+
+  .nl-top,
+  .ne-tabs-bar,
+  .nrd-tabs,
+  .ne-toolbar,
+  .ne-empty-bar {
+    height: 42px;
+    min-height: 42px;
+    border-bottom: 1px solid var(--hairline);
+  }
+
+  .nl-top + .nl-vault-meta,
+  .nl-top + .nl-search-wrap {
+    padding-top: 8px;
+  }
+}
+
+/* Narrow desktop degradation: preserve full right-side controls without clipping */
+@media (min-width: 761px) and (max-width: 1119px) {
+  .titlebar {
+    grid-template-columns: auto minmax(160px, 1fr) auto;
+  }
+
+  .tb-center {
+    width: 100%;
+  }
+
+  .tb-search-btn {
+    width: 100%;
+    max-width: 320px;
+  }
+}
+
+/* Tight desktop band: lower center track floor and hide shortcut badge so worst-case dual pills + window buttons fit at 761px */
+@media (min-width: 761px) and (max-width: 959px) {
+  .titlebar {
+    grid-template-columns: auto minmax(100px, 1fr) auto;
+  }
+
+  .tb-search-kbd {
+    display: none;
+  }
+}

@@ -7,6 +7,8 @@
   "yiConsoleIsAvailable": "Yi Console {{version}} 可以更新了",
   "download": "去下载",
   "downloadUpdate": "下载更新",
+  "updateShort": "更新",
+  "installShort": "安装",
   "installNow": "立即安装",
   "later": "稍后",
   "installAgain": "重新安装",

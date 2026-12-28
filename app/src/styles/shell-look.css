@@ -1,8 +1,7 @@
 /* ======================================================================
    Shell look: subtle cool-neutral vertical gradient painted once on .app (--shell-gradient),
-   transparent title bar and sidebar over it, the main panel as an inset
-   rounded card with a faint edge. Placed last so it wins
-   over the scattered settings above; sidebar-only rules stay in the "Sidebar" section
+   transparent title bar and sidebar over it, with flush desktop framing handled in titlebar-v4.css.
+   Sidebar-only rules stay in sidebar.css.
    ====================================================================== */
 
 .app {
@@ -18,10 +17,6 @@
 .tb-nav button,
 .win-btns button {
   color: var(--shell-muted);
-}
-
-.main {
-  border-radius: var(--radius);
 }
 
 /* ---- Dialogs, menus, toasts ---- */
@@ -53,4 +48,3 @@
 .prefs-toc button.active {
   background: var(--side-active);
 }
-

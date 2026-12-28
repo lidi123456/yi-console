@@ -9,6 +9,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { useBack } from '../../back';
 import { unmapHost } from '../../bots';
 import { addContextRefToChat } from '../../contextRefs';
+import { clearNotesStatusBar, setNotesStatusBar } from '../../globalStatusBarState';
 import { getT, useLang } from '../../i18n';
 import { isImeComposing, isMacPlatform, isPrimaryMod } from '../../keyboard';
 import {
@@ -1320,6 +1321,61 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
 
   const activeVault = vaults.find((v) => v.id === vaultId) ?? vaults[0];
   const trashCount = listData?.counts.trash ?? 0;
+
+  const notesBarOwnerKey = `${src || 'local'}:${vaultId}`;
+  const notesBootstrapped = Boolean(bootstrap);
+  const activeVaultName = activeVault?.name ?? '';
+  const matchedActiveDetailPath =
+    displayMode === 'notes' && activeDetail && activeDetail.meta.path === activePath ? activeDetail.meta.path : '';
+  const matchedActiveDetailKind =
+    displayMode === 'notes' && activeDetail && activeDetail.meta.path === activePath ? activeDetail.meta.docKind : undefined;
+  const activeDraftDocKind = activePath ? draftById.get(activePath)?.docKind : undefined;
+
+  useEffect(() => {
+    if (!notesBootstrapped) {
+      clearNotesStatusBar(notesBarOwnerKey);
+      return;
+    }
+    const rawPath = displayMode === 'notes' ? (matchedActiveDetailPath || activePath || '') : '';
+    const relPath = rawPath && !isDraftNotePath(rawPath) ? rawPath : '';
+    const lowerRel = relPath.toLowerCase();
+    const kind =
+      displayMode === 'notes'
+        ? (matchedActiveDetailKind ??
+          activeDraftDocKind ??
+          (lowerRel.endsWith('.ipynb')
+            ? 'notebook'
+            : lowerRel.endsWith('.html') || lowerRel.endsWith('.htm')
+              ? 'html'
+              : relPath
+                ? 'markdown'
+                : undefined))
+        : undefined;
+    const metaText =
+      kind === 'html'
+        ? 'HTML'
+        : kind === 'notebook'
+          ? 'Notebook'
+          : kind === 'markdown'
+            ? 'Markdown'
+            : undefined;
+    if (activeVaultName || relPath) {
+      setNotesStatusBar({ ownerKey: notesBarOwnerKey, vaultName: activeVaultName, relPath, metaText });
+    } else {
+      clearNotesStatusBar(notesBarOwnerKey);
+    }
+  }, [
+    notesBootstrapped,
+    notesBarOwnerKey,
+    activeVaultName,
+    displayMode,
+    activePath,
+    matchedActiveDetailPath,
+    matchedActiveDetailKind,
+    activeDraftDocKind,
+  ]);
+
+  useEffect(() => () => clearNotesStatusBar(notesBarOwnerKey), [notesBarOwnerKey]);
 
   const {
     historyOpen,

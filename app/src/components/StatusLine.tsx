@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { parseAnsi, stripAnsi } from '../ansi';
+import { filterDedupedStatusLineItems, setSessionGitChanged, type GlobalStatusBarPinnedFlags } from '../globalStatusBarState';
 import { getT, trErr, trKey, useLang } from '../i18n';
 import { agentCapsOf, useStore } from '../store';
 import { rpc } from '../transport';
@@ -158,6 +159,8 @@ export function StatusLine({
   events,
   compact = false,
   reserveSpace = false,
+  slotMode = false,
+  pinnedFlags,
   onClick,
 }: {
   hostId: string;
@@ -165,6 +168,8 @@ export function StatusLine({
   events: HubEvent[];
   compact?: boolean;
   reserveSpace?: boolean;
+  slotMode?: boolean;
+  pinnedFlags?: GlobalStatusBarPinnedFlags;
   onClick?: () => void;
 }) {
   useLang();
@@ -214,7 +219,13 @@ export function StatusLine({
   }, [info.updatedAt, info.status, needPoll]);
 
   useEffect(() => {
-    if (!cfg || (!wantGit && !wantCmd)) return;
+    if (!cfg) return;
+    if (!wantGit) setGit(null);
+    if (!wantCmd) {
+      setCmd(null);
+      setErrState(null);
+    }
+    if (!wantGit && !wantCmd) return;
     if (wantGit && info.worktree?.branch) {
       const wb = info.worktree.branch;
       setGit((g) => (g && g.branch !== wb ? { ...g, branch: wb } : g));
@@ -226,9 +237,12 @@ export function StatusLine({
     })
       .then((r) => {
         if (!alive) return;
-        setGit(r.git ?? null);
-        setCmd(r.command ?? null);
-        setErrState(r.error || r.errorDetail ? { message: r.error ?? '', detail: r.errorDetail } : null);
+        setGit(wantGit ? (r.git ?? null) : null);
+        if (wantGit) {
+          setSessionGitChanged(hostId, info.cwd, r.git ? r.git.changed : null);
+        }
+        setCmd(wantCmd ? (r.command ?? null) : null);
+        setErrState(wantCmd && (r.error || r.errorDetail) ? { message: r.error ?? '', detail: r.errorDetail } : null);
       })
       .catch(() => {});
     return () => {
@@ -253,7 +267,10 @@ export function StatusLine({
 
   if (!cfg) return null;
   if (compact && !hasConfiguredFields) return null;
-  const v = values(info, events, git, quota, cmd?.text ?? '', home, hello?.acpAgents, hello?.agents);
+  const activeGit = wantGit ? git : null;
+  const activeCmd = wantCmd ? cmd : null;
+  const activeErrState = wantCmd ? errState : null;
+  const v = values(info, events, activeGit, quota, activeCmd?.text ?? '', home, hello?.acpAgents, hello?.agents);
   let builtin = '';
   if (compact) {
     const fromTemplate = cfg.template.trim()
@@ -272,35 +289,36 @@ export function StatusLine({
   } else if (cfg.template.trim()) {
     builtin = cfg.template.replace(/\{(\w+)\}/g, (_, k: string) => v[k] ?? `{${k}}`);
   } else {
-    builtin = cfg.items
-      .map((id) => itemText(id, v, git))
+    const activeItems = slotMode && pinnedFlags ? filterDedupedStatusLineItems(cfg, pinnedFlags) : cfg.items;
+    builtin = activeItems
+      .map((id) => itemText(id, v, activeGit))
       .filter(Boolean)
       .join('  ·  ');
   }
   // If the template references {command}, don't show the command output separately
-  const err = errState ? trErr(errState.message, errState.detail) : '';
-  const showCmd = !compact && !!cmd?.text && !cfg.template.includes('{command}');
-  const showErr = !compact && !!err && !showCmd;
+  const err = activeErrState ? trErr(activeErrState.message, activeErrState.detail) : '';
+  const showCmd = !compact && wantCmd && !!activeCmd?.text && !cfg.template.includes('{command}');
+  const showErr = !compact && wantCmd && !!err && !showCmd;
   if (!builtin.trim() && !showCmd && !showErr) {
-    if ((reserveSpace || compact) && hasConfiguredFields) {
+    if (!slotMode && (reserveSpace || compact) && hasConfiguredFields) {
       return <div className="status-line status-line-empty" aria-hidden="true" />;
     }
     return null;
   }
   const titleParts: string[] = [];
   if (builtin.trim()) titleParts.push(!compact && cfg.template.includes('{command}') ? stripAnsi(builtin).trim() : builtin.trim());
-  if (showCmd) titleParts.push(stripAnsi(cmd!.text).trim());
+  if (showCmd) titleParts.push(stripAnsi(activeCmd!.text).trim());
   if (showErr) titleParts.push(err.trim());
   const fullTitle = titleParts.filter(Boolean).join('  ·  ');
   const title =
-    !compact && cmd?.source === 'claude'
+    !compact && wantCmd && activeCmd?.source === 'claude'
       ? fullTitle
         ? `${fullTitle}\n${t('rightSideFromStatuslineCommand')}`
         : t('rightSideFromStatuslineCommand')
       : fullTitle || undefined;
   return (
     <div
-      className={`status-line${onClick ? ' status-line-clickable' : ''}`}
+      className={`status-line${slotMode ? ' status-line-slot' : ''}${onClick ? ' status-line-clickable' : ''}`}
       title={title}
       role={onClick ? 'button' : undefined}
       tabIndex={onClick ? 0 : undefined}
@@ -321,7 +339,7 @@ export function StatusLine({
           {!compact && cfg.template.includes('{command}') ? <Ansi text={builtin} /> : builtin}
         </span>
       )}
-      {showCmd && <Ansi text={cmd!.text} />}
+      {showCmd && <Ansi text={activeCmd!.text} />}
       {showErr && <span className="sl-err">{err}</span>}
     </div>
   );

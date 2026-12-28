@@ -26,5 +26,13 @@
   "fieldAccountName": "账号",
   "fieldAccountDesc": "当前会话使用的账号配置",
   "fieldQuotaName": "账号额度",
-  "fieldQuotaDesc": "最紧的额度窗口已用百分比（Cursor 没有）"
+  "fieldQuotaDesc": "最紧的额度窗口已用百分比（Cursor 没有）",
+  "globalBarAria": "工作区状态栏",
+  "hostsOnline": "{{connected}}/{{total}} 台主机在线",
+  "keepAwakeMode": "防休眠：{{mode}}",
+  "filesWorkspace": "文件工作区",
+  "shellSession": "终端会话",
+  "notesWorkspace": "笔记",
+  "settingsWorkspace": "设置",
+  "newSessionWorkspace": "新建会话"
 }

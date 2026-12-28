@@ -72,15 +72,23 @@ try {
       });
     });
 
-    // Both pills visible in titlebar; zero overlap with bottom-right send button
+    // Both pills visible in titlebar (compacted when coexisting); zero overlap with bottom-right send button
     const daemonPill = page.locator('.titlebar .tb-pill-warn');
     const appSplitPill = page.locator('.titlebar .tb-pill-split');
     await daemonPill.waitFor({ state: 'visible' });
     await appSplitPill.waitFor({ state: 'visible' });
-    assert.match(await daemonPill.innerText(), /2 台主机待升级/);
+    assert.match(await daemonPill.innerText(), /2 待升级/);
+    assert.equal(await daemonPill.evaluate((el) => el.classList.contains('is-compact')), true, 'daemon pill should compact when coexisting');
+    assert.equal(await appSplitPill.evaluate((el) => el.classList.contains('is-compact')), true, 'app split pill should compact when coexisting');
     assert.match(await appSplitPill.innerText(), /v1\.4\.2/);
-    assert.match(await appSplitPill.innerText(), /下载更新/);
+    assert.equal((await appSplitPill.locator('.tb-pill-cta').innerText()).trim(), '更新');
     assert.equal(await page.locator('.upgrade-toast').count(), 0);
+
+    // Center Ctrl+K search trigger remains locked at exact horizontal center despite dual upgrade pills
+    const searchBoxBoth = await page.locator('.titlebar .tb-search-btn').boundingBox();
+    assert.ok(searchBoxBoth, 'TitleBar search trigger must be visible');
+    const centerDelta = Math.abs(searchBoxBoth.x + searchBoxBoth.width / 2 - 640);
+    assert.ok(centerDelta <= 1, `Center search button drifted ${centerDelta}px with dual upgrade pills`);
 
     // Verify send button at bottom-right is unobstructed
     const sendBox = await page.getByTestId('send-btn').boundingBox();
@@ -125,7 +133,8 @@ try {
     });
     const dlPill = page.locator('.titlebar .tb-pill-dl');
     await dlPill.waitFor({ state: 'visible' });
-    assert.match(await dlPill.innerText(), /下载中 48%/);
+    assert.equal(await dlPill.evaluate((el) => el.classList.contains('is-compact')), true, 'downloading pill should compact while daemon pill coexists');
+    assert.equal((await dlPill.locator('.tb-pill-text').innerText()).trim(), '48%');
     assert.deepEqual(
       await page.evaluate(() => window.__UPGRADE_TEST__.updateCalls.filter((c) => c !== 'update_check')),
       ['update_download'],
@@ -151,8 +160,9 @@ try {
     });
     const readyPill = page.locator('.titlebar .tb-pill-ready');
     await readyPill.waitFor({ state: 'visible' });
+    assert.equal(await readyPill.evaluate((el) => el.classList.contains('is-compact')), true, 'ready pill should compact while daemon pill coexists');
     assert.match(await readyPill.innerText(), /v1\.4\.2/);
-    assert.match(await readyPill.innerText(), /立即安装/);
+    assert.equal((await readyPill.locator('.tb-pill-cta').innerText()).trim(), '安装');
     assert.equal(await readyPill.locator('.tb-pill-x').count(), 0, 'Ready pill must not have dismiss X button');
     await page.locator('.tb-app-pop').waitFor({ state: 'visible' });
     assert.match(await page.locator('.tb-app-pop').innerText(), /更新已下载就绪/);

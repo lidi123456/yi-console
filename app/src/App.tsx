@@ -18,6 +18,7 @@ import { countPendingApprovalSessions, unseenTurn, useSeenVersion } from './over
 import { isTauri } from './transport';
 import { isHostSession } from './types';
 import { Overlays, useContextMenu } from './components/Overlay';
+import { GlobalStatusBar } from './components/GlobalStatusBar';
 import { customFrame, TitleBar } from './components/TitleBar';
 import { TitleBarStatus } from './components/TitleBarStatus';
 import { Lightbox } from './components/Lightbox';
@@ -244,6 +245,7 @@ export function App() {
         </div>
       </main>
       </div>
+      <GlobalStatusBar />
       <AccountManagerHost />
       <QuotaDialogHost />
       <BrowserProfileModalHost />

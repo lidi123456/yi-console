@@ -5,6 +5,12 @@
   "hideSidebar": "Hide Sidebar ({{mod}}+B)",
   "maximize": "Maximize",
   "minimize": "Minimize",
+  "pendingApprovals_one": "{{count}} approval",
+  "pendingApprovals_other": "{{count}} approvals",
+  "pendingApprovalsTip_one": "Jump to session waiting for approval ({{count}})",
+  "pendingApprovalsTip_other": "Jump to sessions waiting for approval ({{count}})",
   "restore": "Restore",
+  "searchPaletteTip": "Open command palette ({{mod}}+K)",
+  "searchPlaceholder": "Search sessions, files, notes, commands…",
   "showSidebar": "Show Sidebar ({{mod}}+B)"
 }

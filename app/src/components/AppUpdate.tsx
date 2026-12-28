@@ -15,9 +15,12 @@ import {
   type UpdateState,
 } from '../update';
 import { fmtSize } from '../util';
+import { isAppUpdatePillVisible } from '../titleBarHelpers';
 import { useEffect, useRef, useState } from 'react';
 import { Icon } from './Icon';
 import { StatusPopover } from './StatusPopover';
+
+export { isAppUpdatePillVisible };
 
 const t = getT('appUpdate');
 
@@ -38,9 +41,9 @@ function progressText(u: UpdateState): string {
   return p != null ? t('downloadingUpdate', { p }) : t('downloadingUpdate2', { v: fmtSize(u.got ?? 0) });
 }
 
-function pillProgressText(u: UpdateState, mobile?: boolean): string {
+function pillProgressText(u: UpdateState, compactText?: boolean): string {
   const p = percent(u);
-  if (mobile) return p != null ? `${p}%` : fmtSize(u.got ?? 0);
+  if (compactText) return p != null ? `${p}%` : fmtSize(u.got ?? 0);
   return p != null ? t('pillDownloadingPct', { p }) : t('pillDownloadingSize', { v: fmtSize(u.got ?? 0) });
 }
 
@@ -74,28 +77,36 @@ export function AppUpdatePill({
   onToggle,
   onClose,
   mobile,
+  compact,
+  closedIn: controlledClosedIn,
+  onClosedInChange,
 }: {
   open: boolean;
   onOpen: () => void;
   onToggle: () => void;
   onClose: () => void;
   mobile?: boolean;
+  compact?: boolean;
+  closedIn?: string | null;
+  onClosedInChange?: (phase: string | null) => void;
 }) {
   useLang();
   const u = useUpdate();
   const anchorRef = useRef<HTMLDivElement | null>(null);
   // "Close" hides the pill for the phase it was closed in (Android installer / permission, or error)
-  const [closedIn, setClosedIn] = useState<string | null>(null);
+  const [localClosedIn, setLocalClosedIn] = useState<string | null>(null);
+  const closedIn = controlledClosedIn !== undefined ? controlledClosedIn : localClosedIn;
+  const setClosedIn = onClosedInChange ?? setLocalClosedIn;
 
   useEffect(() => {
     if (closedIn && closedIn !== u.phase) setClosedIn(null);
-  }, [closedIn, u.phase]);
+  }, [closedIn, u.phase, setClosedIn]);
 
-  const show =
-    updateSupported &&
-    closedIn !== u.phase &&
-    ((u.phase === 'available' && !isDismissed(u.version)) ||
-      ['downloading', 'ready', 'installing', 'permission', 'error'].includes(u.phase));
+  const show = isAppUpdatePillVisible(u, {
+    supported: updateSupported,
+    dismissed: isDismissed(u.version),
+    closedIn,
+  });
 
   useEffect(() => {
     if (!show && open) onClose();
@@ -116,7 +127,11 @@ export function AppUpdatePill({
 
   const ver = fmtVer(u.version);
   const p = percent(u);
+  const isCompact = Boolean(compact && !mobile);
+  const compactCls = isCompact ? 'is-compact' : '';
   const downloadLabel = u.installable === false ? t('download') : t('downloadUpdate');
+  const pillCtaLabel = isCompact ? t('updateShort') : downloadLabel;
+  const installLabel = isCompact ? t('installShort') : t('installNow');
   const sizeSummary =
     u.phase === 'downloading'
       ? u.total
@@ -153,7 +168,7 @@ export function AppUpdatePill({
     <div ref={anchorRef} className="tb-pill-wrap">
       {u.phase === 'available' && (
         <div
-          className={`tb-pill tb-pill-ok tb-pill-split ${open ? 'open' : ''}`}
+          className={`tb-pill tb-pill-ok tb-pill-split ${compactCls} ${open ? 'open' : ''}`}
           role="status"
           title={t('yiConsoleIsAvailable', { version: u.version ?? '' })}
         >
@@ -167,7 +182,7 @@ export function AppUpdatePill({
             <span className="tb-pill-ver">{ver}</span>
           </button>
           <button type="button" className="tb-pill-cta" onClick={handleDownload}>
-            {downloadLabel}
+            {pillCtaLabel}
           </button>
           <button type="button" className="tb-pill-x" title={t('later')} aria-label={t('later')} onClick={handleDismiss}>
             <Icon name="x" size={11} />
@@ -178,7 +193,7 @@ export function AppUpdatePill({
       {u.phase === 'downloading' && (
         <button
           type="button"
-          className={`tb-pill tb-pill-dl ${open ? 'open' : ''}`}
+          className={`tb-pill tb-pill-dl ${compactCls} ${open ? 'open' : ''}`}
           role="status"
           aria-expanded={open}
           title={progressText(u)}
@@ -187,7 +202,7 @@ export function AppUpdatePill({
           <span className="tb-pill-ico ok">
             <Icon name="arrow-down" size={12} />
           </span>
-          <span className="tb-pill-text">{pillProgressText(u, mobile)}</span>
+          <span className="tb-pill-text">{pillProgressText(u, Boolean(mobile || isCompact))}</span>
           {!mobile && (
             <span className="tb-pill-bar">
               <span
@@ -201,7 +216,7 @@ export function AppUpdatePill({
 
       {u.phase === 'ready' && (
         <div
-          className={`tb-pill tb-pill-ok tb-pill-split tb-pill-ready ${open ? 'open' : ''}`}
+          className={`tb-pill tb-pill-ok tb-pill-split tb-pill-ready ${compactCls} ${open ? 'open' : ''}`}
           role="status"
           title={t('updateReadyToInstall', { version: u.version ?? '' })}
         >
@@ -215,7 +230,7 @@ export function AppUpdatePill({
             <span className="tb-pill-ver">{ver}</span>
           </button>
           <button type="button" className="tb-pill-cta" onClick={handleInstall}>
-            {t('installNow')}
+            {installLabel}
           </button>
         </div>
       )}
@@ -223,7 +238,7 @@ export function AppUpdatePill({
       {u.phase === 'installing' && (
         <button
           type="button"
-          className={`tb-pill ${open ? 'open' : ''}`}
+          className={`tb-pill ${compactCls} ${open ? 'open' : ''}`}
           role="status"
           aria-expanded={open}
           title={installingText()}
@@ -237,7 +252,7 @@ export function AppUpdatePill({
       {u.phase === 'permission' && (
         <button
           type="button"
-          className={`tb-pill tb-pill-warn ${open ? 'open' : ''}`}
+          className={`tb-pill tb-pill-warn ${compactCls} ${open ? 'open' : ''}`}
           role="status"
           aria-expanded={open}
           title={PERMISSION_TEXT()}
@@ -251,7 +266,7 @@ export function AppUpdatePill({
       {u.phase === 'error' && (
         <button
           type="button"
-          className={`tb-pill tb-pill-err ${open ? 'open' : ''}`}
+          className={`tb-pill tb-pill-err ${compactCls} ${open ? 'open' : ''}`}
           role="status"
           aria-expanded={open}
           title={u.error || t('pillError')}

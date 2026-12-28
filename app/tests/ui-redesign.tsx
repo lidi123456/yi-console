@@ -521,6 +521,10 @@ const clientSettings = {
 };
 
 class FixtureSocket {
+  static CONNECTING = 0;
+  static OPEN = 1;
+  static CLOSING = 2;
+  static CLOSED = 3;
   readyState = 0;
   onopen?: () => void;
   onmessage?: (event: { data: string }) => void;
@@ -630,6 +634,13 @@ class FixtureSocket {
         };
       } else if (method === 'settings.get') {
         result = defaultSettings;
+      } else if (method === 'session.statusLine') {
+        result = {
+          git: { branch: 'yi/ui-tokens', ahead: 2, behind: 0, changed: 3 },
+          command: { text: '\x1b[36mcustom-cli\x1b[0m · 142ms', source: 'custom' },
+        };
+      } else if (method === 'session.permission') {
+        result = { ok: true };
       } else if (method === 'agents.quotas' || method === 'tools.quotas' || method === 'clients.list' || method === 'settings.uiLang') {
         result = method === 'agents.quotas' || method === 'tools.quotas' ? { tools: [] } : [];
       }
