@@ -3,7 +3,8 @@ import { createRoot } from 'react-dom/client';
 import '@fontsource-variable/inter';
 import { App } from '../src/App';
 import { setLangPref } from '../src/i18n';
-import { navigate, openNewSession, openSettings, setState, type HostEntry } from '../src/store';
+import { sideTabPath } from '../src/sideChat';
+import { navigate, openFileInPanel, openNewSession, openSettings, setState, type HostEntry } from '../src/store';
 import { setTheme } from '../src/theme';
 import type { DaemonSettings, HubEvent, SessionInfo, ToolInfo } from '../src/types';
 import '../src/styles.css';
@@ -366,6 +367,105 @@ const chatEvents: HubEvent[] = [
   },
 ];
 
+const sideReviewEvents: HubEvent[] = [
+  { seq: 1, ts: now - 3 * min, kind: 'user_message', text: '审阅当前未提交改动中的主题 Token 与状态栏样式调整。' },
+  {
+    seq: 2,
+    ts: now - 2 * min,
+    kind: 'assistant_text',
+    id: 'rev-1',
+    text: [
+      '已完成 3 个改动文件的静态与交互审阅：',
+      '',
+      '```yi-review-json',
+      JSON.stringify([
+        {
+          severity: 'medium',
+          title: '窄屏旁路顶栏按钮宽度需防截断',
+          file: 'app/src/styles/review-git.css',
+          line: 2626,
+          summary: '组合展示用量与上下文百分比（如 228.0M · 36%）时可能超过 108px 上限。',
+          suggestion: '为 .wp-side-usage-btn 放宽 max-width 至 148px。',
+        },
+        {
+          severity: 'low',
+          title: '桌面端旁路输入框与主对话底线对齐',
+          file: 'app/src/components/ReviewTab.tsx',
+          line: 2566,
+          summary: '移除桌面端冗余内联 StatusLine 后左右输入框底边完全齐平。',
+          suggestion: '保持移动端继续挂载 compact StatusLine。',
+        },
+      ]),
+      '```',
+    ].join('\n'),
+  },
+  { seq: 3, ts: now - 2 * min + 500, kind: 'turn_end', model: 'gemini-3-pro' },
+];
+
+const sideChatEvents: HubEvent[] = [
+  { seq: 1, ts: now - 4 * min, kind: 'user_message', text: '帮我核对一下桌面端旁路输入框与主对话输入框的底部边距是否完全一致？' },
+  {
+    seq: 2,
+    ts: now - 3 * min,
+    kind: 'assistant_text',
+    id: 'sc-1',
+    text: '已核对：`chat.css` 与 `review-git.css` 底部 `padding-bottom` 均为 `16px`，`textarea` 最小高度均为 `42px`。去掉桌面端旁路底部的 `<StatusLine compact />` 并将上下文百分比收口到顶栏后，左右两个输入框严格 `0px` 齐平。',
+  },
+  { seq: 3, ts: now - 3 * min + 500, kind: 'turn_end', model: 'claude-sonnet-4-6' },
+];
+
+const sideDemoSessions: SessionInfo[] = [
+  {
+    id: 's-side-review',
+    tool: 'antigravity',
+    mode: 'structured',
+    cwd: '/Users/dev/worktrees/yi-console/ui-tokens',
+    title: 'Antigravity 审阅 · 未提交',
+    status: 'idle',
+    externalId: null,
+    createdAt: now - 10 * min,
+    updatedAt: now - 2 * min,
+    lastSeq: 3,
+    pendingPermissions: 0,
+    parentId: 's-chat-demo',
+    sideChat: true,
+    model: 'gemini-3-pro',
+    effort: 'high',
+    contextPercent: 18,
+    accountLabel: 'dev@example.com',
+    usage: { inputTokens: 9800, outputTokens: 2500, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: 0.04, credits: 0 },
+    review: {
+      scope: 'uncommitted',
+      scopeLabel: '未提交',
+      includedFiles: ['app/src/styles/tokens.css', 'app/src/styles/sidebar.css', 'app/src/styles/overview.css'],
+      totalFilesCount: 3,
+    },
+  },
+  {
+    id: 's-side-chat',
+    tool: 'claude',
+    mode: 'structured',
+    cwd: '/Users/dev/worktrees/yi-console/ui-tokens',
+    title: '核对旁路上下文收口与对齐细节',
+    status: 'idle',
+    externalId: null,
+    createdAt: now - 12 * min,
+    updatedAt: now - 3 * min,
+    lastSeq: 3,
+    pendingPermissions: 0,
+    parentId: 's-chat-demo',
+    sideChat: true,
+    model: 'claude-sonnet-4-6',
+    effort: 'high',
+    contextPercent: 24,
+    accountLabel: 'work@company.com',
+    usage: { inputTokens: 11200, outputTokens: 1600, cacheReadTokens: 4200, cacheWriteTokens: 0, costUsd: 0.06, credits: 0 },
+  },
+];
+
+const sideParam = query.get('side');
+const activeLocalSessions: SessionInfo[] = sideParam ? [...localSessions, ...sideDemoSessions] : localSessions;
+
 const OLD_TOKENS_SAMPLE = `:root[data-theme='dark'] {
   --bg: #1a1a1a;
   --bg-2: #202020;
@@ -540,10 +640,14 @@ class FixtureSocket {
     let result: unknown = null;
     if (cmd === 'rpc') {
       const { hostId, method, params } = req.args;
-      if (method === 'session.list') result = hostId === 'gcp' ? gcpSessions : localSessions;
+      if (method === 'session.list') result = hostId === 'gcp' ? gcpSessions : activeLocalSessions;
       else if (method === 'session.subscribe') {
-        const s = localSessions.find((x) => x.id === params?.sessionId) ?? localSessions[0];
-        result = { info: s, events: chatEvents, hasMore: false, live: {}, liveThinking: {} };
+        const sid = String(params?.sessionId ?? '');
+        const s = activeLocalSessions.find((x) => x.id === sid) ?? activeLocalSessions[0];
+        const evs = sid === 's-side-review' ? sideReviewEvents : sid === 's-side-chat' ? sideChatEvents : chatEvents;
+        result = { info: s, events: evs, hasMore: false, live: {}, liveThinking: {} };
+      } else if (method === 'review.state') {
+        result = { dispositions: {} };
       } else if (method === 'session.userMessages') {
         result = { items: [{ seq: 1, ts: chatEvents[0].ts, text: (chatEvents[0] as { text: string }).text }] };
       } else if (method === 'stats.usage') {
@@ -673,9 +777,10 @@ localStorage.setItem(
   }),
 );
 
-// Optionally pre-open the split file panel on the chat demo session
-if (query.get('split') === '1') {
+// Optionally pre-open the split file panel or a specific side-chat / review tab on the chat demo session
+if (query.get('split') === '1' || sideParam) {
   localStorage.setItem('file-panel-local::s-chat-demo', JSON.stringify(true));
+  if (sideParam) localStorage.setItem('wp-tree-local::s-chat-demo', JSON.stringify(false));
 } else {
   localStorage.removeItem('file-panel-local::s-chat-demo');
 }
@@ -686,7 +791,7 @@ setTheme(query.get('theme') === 'dark' ? 'dark' : 'light');
 setState({
   hosts,
   hostsLoaded: true,
-  sessions: { local: localSessions, gcp: gcpSessions },
+  sessions: { local: activeLocalSessions, gcp: gcpSessions },
   client: clientSettings,
   transport: 'open',
 });
@@ -696,6 +801,11 @@ if (viewParam === 'home') {
   navigate({ kind: 'home' });
 } else if (viewParam === 'chat') {
   navigate({ kind: 'session', hostId: 'local', sessionId: 's-chat-demo' });
+  if (sideParam === 'review') {
+    openFileInPanel('local', 's-chat-demo', sideTabPath('s-side-review'));
+  } else if (sideParam === 'chat') {
+    openFileInPanel('local', 's-chat-demo', sideTabPath('s-side-chat'));
+  }
 } else if (viewParam === 'settings') {
   openSettings({ section: 'appearance', hostId: 'local' });
 } else {
