@@ -682,6 +682,8 @@ function RegularSideChatPane({
     loading: data.loading,
     hydrating: data.hydrating,
     syncing: data.syncing,
+    hasMore: data.hasMore,
+    loadingOlder: data.loadingOlder,
     syncError: data.syncError,
     subscribed: data.subscribed,
     contiguousSeq: data.contiguousSeq,

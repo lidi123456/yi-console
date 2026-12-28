@@ -80,6 +80,7 @@ import {
   isSessionActive,
   lastCatch,
   persistTimers,
+  olderGen,
   persistedFingerprints,
   reconcileActiveStreamWithInfo,
   sessionData,
@@ -109,6 +110,7 @@ export function evictSession(hostId: string, sid: string) {
   lastCatch.delete(key);
   catching.delete(key);
   syncGen.delete(key);
+  olderGen.delete(key);
   staleBackoff.delete(key);
   inFlightUnsub.delete(key);
   persistedFingerprints.delete(key);
@@ -142,6 +144,7 @@ function evictHost(hostId: string) {
     if (key.startsWith(prefix)) catching.delete(key);
   }
   syncGen.deleteHost(hostId);
+  olderGen.deleteHost(hostId);
   for (const key of [...staleBackoff.keys()]) {
     if (key.startsWith(prefix)) staleBackoff.delete(key);
   }

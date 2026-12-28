@@ -319,6 +319,152 @@ try {
       `cold load fade-out must keep "加载中…" without flashing "同步中…" (saw: ${JSON.stringify(leavingSamples)})`,
     );
 
+    // 12. Scrolling up to load older history shows the exact same viewport-centered frosted loading pill with 0px shift
+    await page.setViewportSize({ width: 1120, height: 760 });
+    await page.evaluate(() => {
+      window.__fixture.setTheme('light');
+      window.__fixture.setLang('zh');
+      window.__fixture.enterScrollOlderSession();
+    });
+    await page.locator('.msg-user:has-text("Recent turn 1:")').waitFor();
+    await page.waitForTimeout(80);
+    assert.equal(await page.locator('.chat-sync-badge').count(), 0, 'caught-up session must not show sync pill before scrolling up');
+
+    // Scroll partway up first (as a user scrolling up from bottom), then reach top (<40px) to trigger onLoadOlder
+    await page.locator('.chat').evaluate((el) => {
+      el.scrollTop = 120;
+      el.dispatchEvent(new Event('scroll'));
+    });
+    await page.locator('.jump-bottom').waitFor({ state: 'visible', timeout: 2000 });
+
+    const olderBeforeMetrics = await page.evaluate(() => {
+      const chat = document.querySelector('.chat');
+      chat.scrollTop = 0;
+      chat.dispatchEvent(new Event('scroll'));
+      const firstMsg = document.querySelector('[data-key="e101"]');
+      return {
+        scrollTop: chat.scrollTop,
+        scrollHeight: chat.scrollHeight,
+        firstMsgTop: firstMsg ? Math.round(firstMsg.getBoundingClientRect().top) : -1,
+        loadOlderCalls: window.__fixture.getState().loadOlderCalls,
+        loadingOlder: window.__fixture.getState().loadingOlder,
+      };
+    });
+    assert.equal(olderBeforeMetrics.loadOlderCalls, 1, 'scrolling to top must trigger onLoadOlder');
+    assert.equal(olderBeforeMetrics.loadingOlder, true, 'scrolling to top must enter loadingOlder state');
+
+    await badge.waitFor({ state: 'visible', timeout: 2000 });
+    await page.waitForTimeout(200);
+    assert.equal(await page.locator('.chat-inner .chat-sync-badge').count(), 0, 'older-loading badge must sit outside .chat-inner');
+    assert.equal((await badge.innerText()).trim(), '加载中…', 'older-loading pill must match session-open zh loading copy');
+    assert.equal(await badge.getAttribute('aria-label'), '正在加载更早的消息…', 'older-loading pill must expose zh aria-label');
+    assert.equal(await badge.locator('.status-spin').count(), 1, 'older-loading pill must render StatusSpinner');
+    await assertCenteredInChat(page, 'loading-older-top-light');
+
+    const olderDuringMetrics = await page.evaluate(() => {
+      const chat = document.querySelector('.chat');
+      const firstMsg = document.querySelector('[data-key="e101"]');
+      return {
+        scrollHeight: chat.scrollHeight,
+        firstMsgTop: firstMsg ? Math.round(firstMsg.getBoundingClientRect().top) : -1,
+      };
+    });
+    assert.equal(olderDuringMetrics.scrollHeight, olderBeforeMetrics.scrollHeight, 'older-loading pill must cause 0px scrollHeight shift');
+    assert.equal(olderDuringMetrics.firstMsgTop, olderBeforeMetrics.firstMsgTop, 'older-loading pill must not shift top message');
+    await saveShot(page, 'sync-float-08-older-light.png');
+
+    // Verify dark mode and English label for older-history loading pill
+    await page.evaluate(() => {
+      window.__fixture.setTheme('dark');
+    });
+    await page.waitForTimeout(60);
+    await assertCenteredInChat(page, 'loading-older-top-dark');
+    await saveShot(page, 'sync-float-09-older-dark.png');
+
+    await page.evaluate(() => {
+      window.__fixture.setLang('en');
+    });
+    await page.waitForTimeout(50);
+    assert.equal((await badge.innerText()).trim(), 'Loading…', 'older-loading pill must match session-open en loading copy');
+    assert.equal(await badge.getAttribute('aria-label'), 'Loading earlier messages…', 'older-loading pill must expose en aria-label');
+    await page.evaluate(() => {
+      window.__fixture.setLang('zh');
+      window.__fixture.setTheme('light');
+    });
+    await page.waitForTimeout(40);
+
+    // Completing loadOlder prepends history, preserves top message viewport position via keepFrom, and fades out keeping "加载中…"
+    await page.evaluate(() => {
+      const seen = [];
+      const record = () => {
+        for (const el of document.querySelectorAll('.chat-sync-badge')) {
+          seen.push({ text: el.innerText.trim(), leaving: el.classList.contains('is-leaving') });
+        }
+      };
+      const obs = new MutationObserver(record);
+      obs.observe(document.querySelector('.chat'), {
+        childList: true,
+        subtree: true,
+        characterData: true,
+        attributes: true,
+        attributeFilter: ['class'],
+      });
+      window.__olderLeavingCheck = { seen, stop: () => obs.disconnect() };
+      window.__fixture.completeLoadOlderWithHistory(true);
+    });
+    await page.locator('.msg-user:has-text("Older turn 1:")').waitFor();
+    await page.waitForFunction(() => document.querySelectorAll('.chat-sync-badge').length === 0, null, { timeout: 1500 });
+    const olderAfter = await page.evaluate(() => {
+      window.__olderLeavingCheck.stop();
+      const firstMsg = document.querySelector('[data-key="e101"]');
+      return {
+        seen: window.__olderLeavingCheck.seen,
+        firstMsgTop: firstMsg ? Math.round(firstMsg.getBoundingClientRect().top) : -1,
+      };
+    });
+    assert.ok(olderAfter.seen.some((s) => s.leaving), 'older load completion must enter leaving fade-out state');
+    assert.ok(
+      olderAfter.seen.every((s) => s.text === '加载中…'),
+      `older load fade-out must keep "加载中…" without flashing "同步中…" (saw: ${JSON.stringify(olderAfter.seen)})`,
+    );
+    assert.ok(
+      Math.abs(olderAfter.firstMsgTop - olderBeforeMetrics.firstMsgTop) <= 4,
+      `prepending older messages must preserve anchor message Y (before=${olderBeforeMetrics.firstMsgTop}, after=${olderAfter.firstMsgTop})`,
+    );
+
+    // 13. Fast local loadOlder (<120ms) must not flash the floating pill
+    const fastFlashCount = await page.evaluate(async () => {
+      let sawBadge = 0;
+      const obs = new MutationObserver(() => {
+        if (document.querySelector('.chat-sync-badge')) sawBadge++;
+      });
+      obs.observe(document.querySelector('.chat'), { childList: true, subtree: true });
+      window.__fixture.setState({ loadingOlder: true });
+      await new Promise((r) => setTimeout(r, 35));
+      window.__fixture.setState({ loadingOlder: false });
+      await new Promise((r) => setTimeout(r, 220));
+      obs.disconnect();
+      return sawBadge;
+    });
+    assert.equal(fastFlashCount, 0, 'fast local loadOlder (<120ms) must not flash the floating loading pill');
+
+    // 14. Stale loadingOlder with hasMore=false on a cleared empty session must stay silent (no loading pill, empty state visible)
+    await page.evaluate(() => {
+      window.__fixture.setState({
+        events: [],
+        hasMore: false,
+        loadingOlder: true,
+        loaded: true,
+        loading: false,
+        hydrating: false,
+        syncing: false,
+        subscribed: true,
+      });
+    });
+    await page.waitForTimeout(220);
+    assert.equal(await page.locator('.chat-sync-badge').count(), 0, 'stale loadingOlder with hasMore=false must not show loading pill');
+    assert.equal(await page.locator('.empty').count(), 1, 'cleared empty session must keep empty state visible');
+
     assert.deepEqual(errors, [], `Unexpected page errors: ${errors.join('; ')}`);
     await fs.writeFile(path.join(OUT_DIR, 'manifest.json'), JSON.stringify(manifest, null, 2));
     console.log('ALL CENTERED SYNC PILL E2E ASSERTIONS PASSED:', manifest.map((m) => m.name).join(', '));

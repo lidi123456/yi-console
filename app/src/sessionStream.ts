@@ -89,7 +89,7 @@ export function shouldApplySessionInfoSnapshot(
 export const SYNC_DELAY_KNOWN_BEHIND_MS = 120;
 export const SYNC_DELAY_UNCERTAIN_MS = 200;
 
-export type ChatSyncPhase = 'none' | 'connecting' | 'syncing' | 'error';
+export type ChatSyncPhase = 'none' | 'connecting' | 'syncing' | 'loading_older' | 'error';
 
 export interface ChatSyncState {
   phase: ChatSyncPhase;
@@ -1045,6 +1045,7 @@ export function applyEventsToStream(
       }
       prunePendingDeltas(d, (pd) => clearedAt <= 0 || pd.afterSeq < clearedAt);
       if (!isHistoricalClear) {
+        d.loadingOlder = false;
         d.syncError = null;
         opts?.onClear?.();
       }
@@ -1114,6 +1115,7 @@ export function applyEventsToStream(
       }
       if (anyLiveDropped || incomingLiveRewind) {
         d.resetEpoch++;
+        d.loadingOlder = false;
         opts?.onRewind?.();
       }
     }
@@ -1193,6 +1195,7 @@ export function applySnapshotToStream(
     d.maxSeq = d.clearSeq;
     d.contiguousSeq = d.clearSeq;
     clearAllLive(d);
+    d.loadingOlder = false;
     d.resetEpoch++;
     d.diffVersion++;
     changed = true;
@@ -1420,6 +1423,8 @@ export function applySnapshotToStream(
  * - Connecting hosts show `'connecting'` whenever cached content is displayed or `infoLastSeq > 0`.
  * - Active loads/syncs show `'syncing'` with 0ms delay on cold empty loads, 120ms when known behind,
  *   and 200ms when lag is uncertain (e.g. background wakeup before `info.lastSeq` refreshes).
+ * - Paging back for older history (`loadingOlder`) shows `'loading_older'` with 120ms anti-flicker
+ *   delay when messages are visible (0ms when empty, e.g. auto-loading after a rewind).
  * - Sync failures show `'error'` immediately (`0ms`) while the stream still needs synchronization.
  */
 export function resolveChatSyncState(params: {
@@ -1428,6 +1433,8 @@ export function resolveChatSyncState(params: {
   loading?: boolean;
   hydrating?: boolean;
   syncing?: boolean;
+  hasMore?: boolean;
+  loadingOlder?: boolean;
   syncError?: string | null;
   subscribed?: boolean;
   contiguousSeq?: number;
@@ -1441,6 +1448,7 @@ export function resolveChatSyncState(params: {
     params.loading !== undefined ||
     params.hydrating !== undefined ||
     params.syncing !== undefined ||
+    params.loadingOlder !== undefined ||
     params.subscribed !== undefined ||
     params.syncError !== undefined;
   if (!hasStreamTracking) {
@@ -1456,6 +1464,7 @@ export function resolveChatSyncState(params: {
   const loading = !!params.loading;
   const hydrating = !!params.hydrating;
   const syncing = !!params.syncing;
+  const loadingOlder = !!params.loadingOlder && params.hasMore !== false;
   const subscribed = !!params.subscribed;
   const contiguousSeq = params.contiguousSeq ?? 0;
   const maxSeq = params.maxSeq ?? 0;
@@ -1465,7 +1474,7 @@ export function resolveChatSyncState(params: {
   const knownBehind = infoLastSeq > contiguousSeq || maxSeq > contiguousSeq;
 
   if (hostStatus === 'connecting') {
-    if (!hasVisibleContent && infoLastSeq <= 0 && !loading && !syncing) {
+    if (!hasVisibleContent && infoLastSeq <= 0 && !loading && !syncing && !loadingOlder) {
       return { phase: 'none', delayMs: 0 };
     }
     if (!hasVisibleContent && infoLastSeq > 0) {
@@ -1473,7 +1482,7 @@ export function resolveChatSyncState(params: {
     }
     return {
       phase: 'connecting',
-      delayMs: knownBehind ? SYNC_DELAY_KNOWN_BEHIND_MS : SYNC_DELAY_UNCERTAIN_MS,
+      delayMs: knownBehind || loadingOlder ? SYNC_DELAY_KNOWN_BEHIND_MS : SYNC_DELAY_UNCERTAIN_MS,
     };
   }
 
@@ -1487,6 +1496,13 @@ export function resolveChatSyncState(params: {
     return {
       phase: 'syncing',
       delayMs: loading || knownBehind ? SYNC_DELAY_KNOWN_BEHIND_MS : SYNC_DELAY_UNCERTAIN_MS,
+    };
+  }
+
+  if (loadingOlder) {
+    return {
+      phase: 'loading_older',
+      delayMs: hasVisibleContent ? SYNC_DELAY_KNOWN_BEHIND_MS : 0,
     };
   }
 

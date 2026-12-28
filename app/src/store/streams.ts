@@ -342,6 +342,7 @@ function pruneInactiveSessions() {
     lastCatch.delete(key);
     catching.delete(key);
     syncGen.delete(key);
+    olderGen.delete(key);
     staleBackoff.delete(key);
     persistedFingerprints.delete(key);
     inFlightHydrate.delete(key);
@@ -863,15 +864,19 @@ export async function loadUserMessages(hostId: string, sid: string, force = fals
   }
 }
 
+export const olderGen = createSessionSyncFence();
+
 /** Page back: fetch historyTail() events (or enough to reach targetSeq in one call) before the current earliest one */
 export async function loadOlder(hostId: string, sid: string, targetSeq?: number) {
   const key = skey(hostId, sid);
   const d = getSession(key);
   if (!d.hasMore || d.loadingOlder) return;
+  const myGen = olderGen.next(key);
   d.loadingOlder = true;
   bump(key);
   const clearBefore = d.clearSeq;
   const epochBefore = d.resetEpoch;
+  let committed = false;
   try {
     const first = d.events.find((e) => e.seq > 0)?.seq;
     const limit =
@@ -879,12 +884,25 @@ export async function loadOlder(hostId: string, sid: string, targetSeq?: number)
         ? Math.min(20000, Math.max(historyTail(), first - targetSeq + 80))
         : historyTail();
     const r = await rpc(hostId, 'session.history', { sessionId: sid, beforeSeq: first, limit });
-    if (sessionData.get(key) !== d || isStaleHistoryResponse(d, clearBefore, epochBefore)) return;
+    if (
+      sessionData.get(key) !== d ||
+      !olderGen.isCurrent(key, myGen) ||
+      isStaleHistoryResponse(d, clearBefore, epochBefore)
+    ) {
+      return;
+    }
+    committed = true;
     d.hasMore = !!r.hasMore;
     addEvents(key, r.events, { historical: true });
   } finally {
-    d.loadingOlder = false;
-    if (sessionData.get(key) === d) bump(key);
+    if (
+      olderGen.isCurrent(key, myGen) &&
+      sessionData.get(key) === d &&
+      (committed || !isStaleHistoryResponse(d, clearBefore, epochBefore))
+    ) {
+      d.loadingOlder = false;
+      bump(key);
+    }
   }
 }
 

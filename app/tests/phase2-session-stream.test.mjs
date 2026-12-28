@@ -905,6 +905,107 @@ describe('sessionStream', () => {
       { phase: 'none', delayMs: 0 },
     );
 
+    // Paging back for older history shows 'loading_older' (120ms over visible messages, 0ms when empty after rewind)
+    assert.deepEqual(
+      resolveChatSyncState({
+        hostStatus: 'connected',
+        loaded: true,
+        subscribed: true,
+        loadingOlder: true,
+        contiguousSeq: 95,
+        infoLastSeq: 95,
+        hasVisibleContent: true,
+      }),
+      { phase: 'loading_older', delayMs: SYNC_DELAY_KNOWN_BEHIND_MS },
+    );
+    assert.deepEqual(
+      resolveChatSyncState({
+        hostStatus: 'connected',
+        loaded: true,
+        subscribed: true,
+        loadingOlder: true,
+        contiguousSeq: 95,
+        infoLastSeq: 95,
+        hasVisibleContent: false,
+      }),
+      { phase: 'loading_older', delayMs: 0 },
+    );
+    // Disconnected or error host stays silent even if loadingOlder is set; connecting takes priority
+    assert.deepEqual(
+      resolveChatSyncState({
+        hostStatus: 'disconnected',
+        loaded: true,
+        loadingOlder: true,
+        hasVisibleContent: true,
+      }),
+      { phase: 'none', delayMs: 0 },
+    );
+    assert.deepEqual(
+      resolveChatSyncState({
+        hostStatus: 'connecting',
+        loaded: true,
+        loadingOlder: true,
+        contiguousSeq: 95,
+        infoLastSeq: 95,
+        hasVisibleContent: true,
+      }),
+      { phase: 'connecting', delayMs: SYNC_DELAY_KNOWN_BEHIND_MS },
+    );
+    // Active initial/catch-up sync takes precedence over loadingOlder, while loadingOlder overrides stale syncError while in flight
+    assert.deepEqual(
+      resolveChatSyncState({
+        hostStatus: 'connected',
+        loaded: true,
+        syncing: true,
+        loadingOlder: true,
+        contiguousSeq: 40,
+        infoLastSeq: 95,
+        hasVisibleContent: true,
+      }),
+      { phase: 'syncing', delayMs: SYNC_DELAY_KNOWN_BEHIND_MS },
+    );
+    assert.deepEqual(
+      resolveChatSyncState({
+        hostStatus: 'connected',
+        loaded: true,
+        subscribed: false,
+        hasMore: true,
+        loadingOlder: true,
+        syncError: 'RPC timeout',
+        contiguousSeq: 40,
+        infoLastSeq: 95,
+        hasVisibleContent: true,
+      }),
+      { phase: 'loading_older', delayMs: SYNC_DELAY_KNOWN_BEHIND_MS },
+    );
+    // Stale loadingOlder with hasMore=false (e.g. right after /clear or reset reload) never triggers loading pill
+    assert.deepEqual(
+      resolveChatSyncState({
+        hostStatus: 'connected',
+        loaded: true,
+        subscribed: true,
+        hasMore: false,
+        loadingOlder: true,
+        contiguousSeq: 95,
+        infoLastSeq: 95,
+        hasVisibleContent: false,
+      }),
+      { phase: 'none', delayMs: 0 },
+    );
+    assert.deepEqual(
+      resolveChatSyncState({
+        hostStatus: 'connected',
+        loaded: true,
+        subscribed: true,
+        hasMore: false,
+        loadingOlder: true,
+        contiguousSeq: 95,
+        infoLastSeq: 95,
+        hasVisibleContent: true,
+      }),
+      { phase: 'none', delayMs: 0 },
+    );
+
     // Sync error shows immediately (0ms) when still behind or unsubscribed, and clears on authoritative snapshot / clear / inactive release
     assert.deepEqual(
       resolveChatSyncState({

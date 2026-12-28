@@ -84,6 +84,7 @@ import {
   loadClientSettings,
   loadUserMessages,
   maybeUnsubscribeOrphan,
+  olderGen,
   reconcileActiveStreamWithInfo,
   recordHostServerNow,
   releaseInactiveStream,
@@ -245,6 +246,7 @@ export function startEventLoop() {
             if (key.startsWith(prefix)) catching.delete(key);
           }
           syncGen.invalidateHost(hostId, sessionData.keys());
+          olderGen.invalidateHost(hostId, sessionData.keys());
           for (const [key, d] of sessionData) {
             if (!key.startsWith(prefix)) continue;
             let dirty = false;
@@ -255,6 +257,10 @@ export function startEventLoop() {
             }
             if (d.syncing) {
               d.syncing = false;
+              dirty = true;
+            }
+            if (d.loadingOlder) {
+              d.loadingOlder = false;
               dirty = true;
             }
             if (d.subscribed) {

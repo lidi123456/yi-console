@@ -22,6 +22,9 @@ interface FixtureState {
   events: HubEvent[];
   info: SessionInfo;
   hostStatus: HostStatus['status'];
+  hasMore: boolean;
+  loadingOlder: boolean;
+  loadOlderCalls: number;
   loaded: boolean;
   loading: boolean;
   hydrating: boolean;
@@ -33,24 +36,24 @@ interface FixtureState {
   retryCount: number;
 }
 
-function buildCachedEvents(): HubEvent[] {
+function buildTurns(startSeq: number, count: number, prefix: string): HubEvent[] {
   const out: HubEvent[] = [];
-  let seq = 1;
-  const baseTs = 1732068000000;
-  for (let i = 1; i <= 5; i++) {
+  let seq = startSeq;
+  const baseTs = 1732068000000 + startSeq * 1000;
+  for (let i = 1; i <= count; i++) {
     out.push({
       seq: seq++,
       ts: baseTs + i * 60_000,
       kind: 'user_message',
-      text: `Turn ${i}: Check the background sync path and confirm cached history stays completely still while fetching.`,
+      text: `${prefix} ${i}: Check the background sync path and confirm cached history stays completely still while fetching.`,
     });
     out.push({
       seq: seq++,
       ts: baseTs + i * 60_000 + 2_000,
       kind: 'assistant_text',
-      id: `a-${i}`,
+      id: `${prefix.toLowerCase().replace(/\s+/g, '-')}-a-${startSeq + i}`,
       text: [
-        `Turn ${i} analysis: Verified incremental catch-up watermarks and session cache hydration in \`store.ts\`.`,
+        `${prefix} ${i} analysis: Verified incremental catch-up watermarks and session cache hydration in \`store.ts\`.`,
         '',
         `- Checked \`contiguousSeq\` advancement across out-of-order live batches`,
         `- Confirmed disk-cached snapshots hydrate before incremental \`session.subscribe\``,
@@ -68,7 +71,9 @@ function buildCachedEvents(): HubEvent[] {
   return out;
 }
 
-const CACHED_EVENTS = buildCachedEvents();
+const CACHED_EVENTS = buildTurns(1, 5, 'Turn');
+const RECENT_PAGE_EVENTS = buildTurns(101, 7, 'Recent turn');
+const OLDER_PAGE_EVENTS = buildTurns(80, 7, 'Older turn');
 
 const BASE_INFO: SessionInfo = {
   id: 'sess-sync-1',
@@ -101,6 +106,9 @@ let currentState: FixtureState = {
   events: CACHED_EVENTS,
   info: { ...BASE_INFO, lastSeq: 42 },
   hostStatus: 'connected',
+  hasMore: false,
+  loadingOlder: false,
+  loadOlderCalls: 0,
   loaded: true,
   loading: false,
   hydrating: false,
@@ -194,6 +202,34 @@ function updateFixture(patch: Partial<FixtureState>) {
       syncError: null,
     });
   },
+  enterScrollOlderSession: () => {
+    const lastSeq = RECENT_PAGE_EVENTS[RECENT_PAGE_EVENTS.length - 1].seq;
+    updateFixture({
+      readOnlyMode: false,
+      sessionId: 'sess-older',
+      events: RECENT_PAGE_EVENTS,
+      info: { ...BASE_INFO, id: 'sess-older', title: 'Scroll history loading', lastSeq },
+      hostStatus: 'connected',
+      hasMore: true,
+      loadingOlder: false,
+      loadOlderCalls: 0,
+      loaded: true,
+      loading: false,
+      hydrating: false,
+      syncing: false,
+      subscribed: true,
+      contiguousSeq: lastSeq,
+      maxSeq: lastSeq,
+      syncError: null,
+    });
+  },
+  completeLoadOlderWithHistory: (hasMore = true) => {
+    updateFixture({
+      events: [...OLDER_PAGE_EVENTS, ...RECENT_PAGE_EVENTS],
+      hasMore,
+      loadingOlder: false,
+    });
+  },
 };
 
 function FixtureApp() {
@@ -239,6 +275,8 @@ function FixtureApp() {
                           info={s.info}
                           hostId="h-remote"
                           onAnswer={() => {}}
+                          hasMore={s.hasMore}
+                          loadingOlder={s.loadingOlder}
                           loading={s.loading}
                           loaded={s.loaded}
                           hydrating={s.hydrating}
@@ -248,6 +286,13 @@ function FixtureApp() {
                           maxSeq={s.maxSeq}
                           syncError={s.syncError}
                           hostStatus={s.hostStatus}
+                          onLoadOlder={() => {
+                            if (currentState.loadingOlder || !currentState.hasMore) return;
+                            updateFixture({
+                              loadingOlder: true,
+                              loadOlderCalls: currentState.loadOlderCalls + 1,
+                            });
+                          }}
                           onRetrySync={() => {
                             updateFixture({
                               retryCount: currentState.retryCount + 1,

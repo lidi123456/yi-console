@@ -518,9 +518,89 @@ describe('FS-14: historical Cleared and Rewound pages never wipe active live str
     assert.equal(dRw.live.size, 0);
   });
 
-  test('store.ts loadOlder marks history pagination as historical', () => {
+  test('live Cleared, live Rewound, and reset snapshots clear stale loadingOlder while historical pages preserve it', () => {
+    // 1. Live /clear clears loadingOlder immediately alongside resetEpoch++ and hasMore=false
+    const dClear = createSessionStream();
+    dClear.loaded = true;
+    dClear.hasMore = true;
+    dClear.loadingOlder = true;
+    applyEventsToStream(dClear, [userEv(10, 'old', 1000)], { authoritative: true, sinceSeq: 0, reset: true });
+    applyEventsToStream(dClear, [{ kind: 'cleared', seq: 11, ts: 2000 }]);
+    assert.equal(dClear.hasMore, false);
+    assert.equal(dClear.loadingOlder, false);
+
+    // 2. Historical cleared inside loadOlder leaves loadingOlder for loadOlder's own finally
+    const dHistClear = createSessionStream();
+    dHistClear.loaded = true;
+    dHistClear.hasMore = true;
+    dHistClear.loadingOlder = true;
+    applyEventsToStream(dHistClear, [userEv(20, 'newer', 2000)], { authoritative: true, sinceSeq: 0, reset: true });
+    applyEventsToStream(dHistClear, [{ kind: 'cleared', seq: 15, ts: 1500 }], { historical: true });
+    assert.equal(dHistClear.loadingOlder, true);
+
+    // 3. Live rewind clears stale loadingOlder; historical rewind preserves it
+    const dRw = createSessionStream();
+    dRw.loaded = true;
+    dRw.hasMore = true;
+    dRw.loadingOlder = true;
+    applyEventsToStream(dRw, [userEv(10, 't1', 1000), userEv(11, 't2', 1100)], { authoritative: true, sinceSeq: 0, reset: true });
+    applyEventsToStream(dRw, [{ kind: 'rewound', seq: 12, ts: 1200, toSeq: 11, turn: 1, filesRestored: false }]);
+    assert.equal(dRw.loadingOlder, false);
+
+    const dHistRw = createSessionStream();
+    dHistRw.loaded = true;
+    dHistRw.hasMore = true;
+    dHistRw.loadingOlder = true;
+    applyEventsToStream(dHistRw, [userEv(20, 't2', 2000)], { authoritative: true, sinceSeq: 0, reset: true });
+    applyEventsToStream(
+      dHistRw,
+      [{ kind: 'rewound', seq: 15, ts: 1500, toSeq: 12, turn: 1, filesRestored: false }],
+      { historical: true },
+    );
+    assert.equal(dHistRw.loadingOlder, true);
+
+    // 4. Resetting snapshot (clearHistoryBeforeApply) clears stale loadingOlder
+    const dSnap = createSessionStream();
+    dSnap.loaded = true;
+    dSnap.hasMore = true;
+    dSnap.loadingOlder = true;
+    applyEventsToStream(dSnap, [userEv(10, 'old', 1000)], { authoritative: true, sinceSeq: 0, reset: true });
+    applySnapshotToStream(dSnap, [userEv(50, 'fresh', 5000)], {
+      sinceSeq: 0,
+      reset: true,
+      authoritative: true,
+      clearHistoryBeforeApply: true,
+    });
+    assert.equal(dSnap.loadingOlder, false);
+  });
+
+  test('store.ts loadOlder marks history pagination as historical and fences stale responses/finally via olderGen', () => {
+    const storeSrc = fs.readFileSync(path.join(APP_SRC, 'store.ts'), 'utf8');
     const streamsSrc = fs.readFileSync(path.join(APP_SRC, 'store/streams.ts'), 'utf8');
-    assert.match(streamsSrc, /addEvents\(key,\s*r\.events,\s*\{\s*historical:\s*true\s*\}\)/);
+    const hostsSrc = fs.readFileSync(path.join(APP_SRC, 'store/hosts.ts'), 'utf8');
+    assert.match(streamsSrc, /export const olderGen = createSessionSyncFence\(\);/);
+    assert.match(streamsSrc, /olderGen\.delete\(key\);/);
+    assert.match(hostsSrc, /olderGen\.delete\(key\);/);
+    assert.match(hostsSrc, /olderGen\.deleteHost\(hostId\);/);
+
+    const hostStatusBlock = storeSrc.slice(
+      storeSrc.indexOf("case 'host.status':"),
+      storeSrc.indexOf("case 'hosts.changed':"),
+    );
+    assert.match(hostStatusBlock, /olderGen\.invalidateHost\(hostId,\s*sessionData\.keys\(\)\)/);
+    assert.match(hostStatusBlock, /if \(d\.loadingOlder\)\s*\{\s*d\.loadingOlder = false;/);
+
+    const loadOlderBlock = streamsSrc.slice(
+      streamsSrc.indexOf('export async function loadOlder('),
+      streamsSrc.indexOf('export async function loadSession('),
+    );
+    assert.match(loadOlderBlock, /const myGen = olderGen\.next\(key\);/);
+    assert.match(loadOlderBlock, /!olderGen\.isCurrent\(key,\s*myGen\)/);
+    assert.match(loadOlderBlock, /addEvents\(key,\s*r\.events,\s*\{\s*historical:\s*true\s*\}\)/);
+    assert.match(
+      loadOlderBlock,
+      /finally\s*\{\s*if\s*\(\s*olderGen\.isCurrent\(key,\s*myGen\)\s*&&\s*sessionData\.get\(key\) === d\s*&&\s*\(committed \|\| !isStaleHistoryResponse\(d,\s*clearBefore,\s*epochBefore\)\)\s*\)\s*\{\s*d\.loadingOlder = false;\s*bump\(key\);\s*\}/,
+    );
   });
 });
 

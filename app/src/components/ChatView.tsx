@@ -697,6 +697,8 @@ export const ChatView = memo(function ChatView({
     loading,
     hydrating,
     syncing,
+    hasMore,
+    loadingOlder,
     syncError,
     subscribed,
     contiguousSeq,
@@ -1110,9 +1112,11 @@ export const ChatView = memo(function ChatView({
         : t('syncFailed')
       : syncFloat.phase === 'connecting'
         ? t('syncBadgeConnecting')
-        : syncFloat.hasVisibleContent
-          ? t('syncBadgeSyncing')
-          : t('syncBadgeLoading')
+        : syncFloat.phase === 'loading_older'
+          ? t('syncBadgeLoading')
+          : syncFloat.hasVisibleContent
+            ? t('syncBadgeSyncing')
+            : t('syncBadgeLoading')
     : '';
   const syncBadgeLabel = syncFloat
     ? syncFloat.phase === 'error'
@@ -1121,9 +1125,11 @@ export const ChatView = memo(function ChatView({
         : t('syncFailed')
       : syncFloat.phase === 'connecting'
         ? t('connectingToHostToSync')
-        : syncFloat.hasVisibleContent
-          ? t('syncingLatestMessages')
-          : t('fetchingMessagesFromHost')
+        : syncFloat.phase === 'loading_older'
+          ? t('loadingEarlierMessages')
+          : syncFloat.hasVisibleContent
+            ? t('syncingLatestMessages')
+            : t('fetchingMessagesFromHost')
     : '';
   const syncBadgeTitle =
     syncFloat?.phase === 'error' && syncFloat.error

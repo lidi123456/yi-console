@@ -110,12 +110,8 @@ export function useDelayedSyncState(raw: ChatSyncState, resetKey: string | null)
     if (!activeSinceRef.current || activeSinceRef.current.key !== resetKey) {
       activeSinceRef.current = { key: resetKey, at: now };
     }
-    // Keep feedback continuous when handing off between `connecting`, `syncing`, and `error` (e.g. clicking Retry).
-    if (
-      shownPhaseRef.current === 'connecting' ||
-      shownPhaseRef.current === 'syncing' ||
-      shownPhaseRef.current === 'error'
-    ) {
+    // Keep feedback continuous when handing off between active phases (e.g. connecting -> syncing, retrying error, or syncing -> loading_older).
+    if (shownPhaseRef.current !== 'none') {
       setShown((prev) =>
         prev.key === resetKey && prev.state.phase === raw.phase && prev.state.error === raw.error
           ? prev
@@ -145,7 +141,7 @@ export function useDelayedSyncState(raw: ChatSyncState, resetKey: string | null)
 
   if (raw.phase === 'none') return NONE_SYNC_STATE;
   if (raw.delayMs === 0) return raw;
-  if (shownForKey.phase === 'error' || shownForKey.phase === 'connecting' || shownForKey.phase === 'syncing') {
+  if (shownForKey.phase !== 'none') {
     return raw;
   }
   return shownForKey;
