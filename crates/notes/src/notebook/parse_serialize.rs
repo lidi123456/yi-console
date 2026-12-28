@@ -377,6 +377,26 @@ pub fn index_notebook_from_raw(
     )
 }
 
+/// Extract `(cell_type, source_text, plain_outputs_prefix)` for every nbformat v3/v4 cell
+/// using the exact same plain-text output filter as `index_notebook_from_raw` (never base64 or HTML blobs).
+pub fn extract_notebook_search_cells(raw: &str) -> Vec<(String, String, String)> {
+    let Ok(root) = serde_json::from_str::<Value>(raw) else {
+        return Vec::new();
+    };
+    let cells = collect_read_cells(&root);
+    let mut out = Vec::with_capacity(cells.len());
+    for (cell, is_v3) in cells {
+        let (cell_type, source) = read_cell_type_and_source(cell, is_v3);
+        let plain_out = if cell_type == "code" {
+            extract_cell_plain_outputs(cell, is_v3, MAX_CELL_OUTPUT_INDEX_BYTES)
+        } else {
+            String::new()
+        };
+        out.push((cell_type.to_string(), source, plain_out));
+    }
+    out
+}
+
 /// Synthetic/direct variant of [`index_notebook_from_raw`] usable without an on-disk `Metadata`.
 pub fn index_notebook_from_raw_with_times(
     vault_id: &str,
@@ -410,6 +430,7 @@ pub fn index_notebook_from_raw_with_times(
             due: None,
             pinned: false,
             tags: Vec::new(),
+            aliases: Vec::new(),
             checks_done: 0,
             checks_total: 0,
             created_at,
@@ -427,10 +448,15 @@ pub fn index_notebook_from_raw_with_times(
             meta,
             properties: Map::new(),
             outline: Vec::new(),
+            blocks: Vec::new(),
             outlinks: Vec::new(),
+            outlink_contexts: Vec::new(),
+            external_links: Vec::new(),
+            attachments: Vec::new(),
             frontmatter_lines: 0,
             body_lower: String::new(),
             title_lower: nfc_lower(&title),
+            aliases_lower: Vec::new(),
             raw_len: size_bytes,
             mtime_ms: updated_at,
         };
@@ -545,6 +571,7 @@ pub fn index_notebook_from_raw_with_times(
         due,
         pinned,
         tags,
+        aliases: crate::markdown::prop_aliases(&yi_props),
         checks_done,
         checks_total,
         created_at,
@@ -559,14 +586,24 @@ pub fn index_notebook_from_raw_with_times(
         artifact_type,
     };
 
+    let aliases_lower = meta.aliases.iter().map(|a| nfc_lower(a)).collect();
+    let outlink_contexts = outlinks
+        .iter()
+        .map(|l| (l.raw.clone(), l.raw.clone()))
+        .collect();
     IndexedNote {
         meta,
         properties: yi_props,
         outline,
+        blocks: Vec::new(),
         outlinks,
+        outlink_contexts,
+        external_links: Vec::new(),
+        attachments: Vec::new(),
         frontmatter_lines: 0,
         body_lower: nfc_lower(&body_buf),
         title_lower: nfc_lower(&title),
+        aliases_lower,
         raw_len: size_bytes,
         mtime_ms: updated_at,
     }

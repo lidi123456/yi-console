@@ -219,6 +219,7 @@ export const NoteTagHighlight = Extension.create({
           decorations(state) {
             const decos: Decoration[] = [];
             const tagRe = /(^|[\s(\uff08])(#[A-Za-z0-9_\-/\u4e00-\u9fff]+)/g;
+            const blockIdRe = /(^|[\s\t])(\^[A-Za-z0-9][A-Za-z0-9_-]{0,63})\s*$/;
             state.doc.descendants((node, pos) => {
               if (node.type.name === 'codeBlock') return false;
               if (!node.isText || !node.text) return;
@@ -230,8 +231,115 @@ export const NoteTagHighlight = Extension.create({
                 const end = start + m[2].length;
                 decos.push(Decoration.inline(start, end, { class: 'cm-lp-tag' }));
               }
+              const bm = blockIdRe.exec(node.text);
+              if (bm) {
+                const $end = state.doc.resolve(pos + node.nodeSize);
+                if ($end.parent.isTextblock && $end.parentOffset === $end.parent.content.size) {
+                  const bStart = pos + bm.index + bm[1].length;
+                  const bEnd = bStart + bm[2].length;
+                  decos.push(
+                    Decoration.inline(bStart, bEnd, {
+                      class: 'nw-block-id',
+                      'data-block-id': bm[2].slice(1),
+                    }),
+                  );
+                }
+              }
             });
             return DecorationSet.create(state.doc, decos);
+          },
+        },
+      }),
+    ];
+  },
+});
+
+const SOURCE_LINE_NODE_TYPES = [
+  'paragraph',
+  'heading',
+  'blockquote',
+  'codeBlock',
+  'bulletList',
+  'orderedList',
+  'taskList',
+  'listItem',
+  'taskItem',
+  'table',
+  'horizontalRule',
+  'noteCallout',
+  'noteImage',
+  'noteWhiteboard',
+  'noteMermaid',
+  'noteMath',
+  'noteQuery',
+  'noteEmbed',
+  'noteMediaEmbed',
+];
+
+/** Attach transient 1-based Markdown source line spans to ProseMirror blocks (never serialized back to Markdown). */
+export const NoteSourceLineAttrs = Extension.create({
+  name: 'noteSourceLineAttrs',
+  addGlobalAttributes() {
+    return [
+      {
+        types: SOURCE_LINE_NODE_TYPES,
+        attributes: {
+          srcLineStart: {
+            default: null,
+            parseHTML: (el) => {
+              const v = el.getAttribute('data-src-line-start');
+              return v ? Number(v) || null : null;
+            },
+            renderHTML: (attrs) =>
+              typeof attrs.srcLineStart === 'number' && attrs.srcLineStart > 0
+                ? { 'data-src-line-start': String(attrs.srcLineStart) }
+                : {},
+          },
+          srcLineEnd: {
+            default: null,
+            parseHTML: (el) => {
+              const v = el.getAttribute('data-src-line-end');
+              return v ? Number(v) || null : null;
+            },
+            renderHTML: (attrs) =>
+              typeof attrs.srcLineEnd === 'number' && attrs.srcLineEnd > 0
+                ? { 'data-src-line-end': String(attrs.srcLineEnd) }
+                : {},
+          },
+        },
+      },
+    ];
+  },
+});
+
+export const jumpFlashPluginKey = new PluginKey<DecorationSet>('noteJumpFlash');
+
+export type JumpFlashAction = { from: number; to: number } | null;
+
+/** Transient pulse highlight decoration applied when jumping to a heading, line, or `^block-id`. */
+export const NoteJumpFlash = Extension.create({
+  name: 'noteJumpFlash',
+  addProseMirrorPlugins() {
+    return [
+      new Plugin<DecorationSet>({
+        key: jumpFlashPluginKey,
+        state: {
+          init: () => DecorationSet.empty,
+          apply(tr, prev, _oldState, newState) {
+            const meta = tr.getMeta(jumpFlashPluginKey) as JumpFlashAction | undefined;
+            if (meta === null) return DecorationSet.empty;
+            if (meta && meta.from >= 0 && meta.to <= newState.doc.content.size && meta.to > meta.from) {
+              return DecorationSet.create(newState.doc, [
+                Decoration.node(meta.from, meta.to, { class: 'nw-jump-flash', 'data-jump-flash': '1' }),
+              ]);
+            }
+            if (tr.docChanged) return prev.map(tr.mapping, tr.doc);
+            return prev;
+          },
+        },
+        props: {
+          decorations(state) {
+            return jumpFlashPluginKey.getState(state) ?? DecorationSet.empty;
           },
         },
       }),

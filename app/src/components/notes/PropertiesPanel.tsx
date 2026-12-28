@@ -8,16 +8,31 @@ import { getT, useLang } from '../../i18n';
 import { isImeComposing } from '../../keyboard';
 import type { NoteMeta, NotePriority, NoteStatus, TagCount } from '../../notes';
 import { Icon } from '../Icon';
+import { formatWikilinkDisplay } from './noteLinks';
 
 const t = getT('notes');
 
-const BUILTIN_KEYS = new Set(['status', 'priority', 'project', 'due', 'pinned', 'tags', 'tag', 'title', 'created', 'updated']);
+const BUILTIN_KEYS = new Set([
+  'status',
+  'priority',
+  'project',
+  'due',
+  'pinned',
+  'tags',
+  'tag',
+  'aliases',
+  'alias',
+  'title',
+  'created',
+  'updated',
+]);
 
 export interface PropertiesPanelProps {
   meta: NoteMeta;
   properties: Record<string, unknown>;
   allTags?: TagCount[];
   readOnly?: boolean;
+  onOpenWikilink?: (target: string, opts?: { newTab?: boolean }) => void;
   onPatch: (patch: Record<string, unknown>) => void;
 }
 
@@ -79,12 +94,87 @@ function extractFrontmatterTags(properties: Record<string, unknown>): string[] {
   return out;
 }
 
-export function PropertiesPanel({ meta, properties, allTags = [], readOnly = false, onPatch }: PropertiesPanelProps) {
+function extractFrontmatterAliases(properties: Record<string, unknown>): string[] {
+  const out: string[] = [];
+  const push = (s: string) => {
+    const clean = s.trim();
+    if (clean && !out.some((x) => x.toLowerCase() === clean.toLowerCase())) out.push(clean);
+  };
+  for (const raw of [properties.aliases, properties.alias]) {
+    if (Array.isArray(raw)) {
+      for (const v of raw) {
+        if (typeof v === 'string') push(v);
+      }
+    } else if (typeof raw === 'string') {
+      for (const part of raw.split(/[,;]/)) push(part);
+    }
+  }
+  return out;
+}
+
+function stripOuterQuotes(s: string): string {
+  const trimmed = s.trim();
+  if ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'"))) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
+
+function parseCustomLinkTokens(raw: string): Array<
+  | { kind: 'text'; text: string }
+  | { kind: 'wikilink'; target: string; alias?: string; label: string }
+  | { kind: 'url'; href: string; label: string }
+> {
+  const text = stripOuterQuotes(raw);
+  const tokens: Array<
+    | { kind: 'text'; text: string }
+    | { kind: 'wikilink'; target: string; alias?: string; label: string }
+    | { kind: 'url'; href: string; label: string }
+  > = [];
+  const re = /\[\[([^\]|]+)(?:\|([^\]]+))?\]\]|(https?:\/\/[^\s,<>)"']+)/g;
+  let last = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    if (m.index > last) tokens.push({ kind: 'text', text: text.slice(last, m.index) });
+    if (m[1]) {
+      const target = m[1].trim();
+      const alias = m[2]?.trim();
+      tokens.push({ kind: 'wikilink', target, alias, label: formatWikilinkDisplay(target, alias) });
+    } else if (m[3]) {
+      tokens.push({ kind: 'url', href: m[3], label: m[3] });
+    }
+    last = m.index + m[0].length;
+  }
+  if (last < text.length) tokens.push({ kind: 'text', text: text.slice(last) });
+  return tokens;
+}
+
+function formatCustomSummaryValue(v: unknown): string {
+  const items = Array.isArray(v) ? v.map((x) => String(x ?? '')) : [String(v ?? '')];
+  return items
+    .map((s) =>
+      stripOuterQuotes(s).replace(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, (_m, tgt: string, al?: string) =>
+        formatWikilinkDisplay(tgt, al),
+      ),
+    )
+    .join(', ');
+}
+
+export function PropertiesPanel({
+  meta,
+  properties,
+  allTags = [],
+  readOnly = false,
+  onOpenWikilink,
+  onPatch,
+}: PropertiesPanelProps) {
   useLang();
   const [expanded, setExpanded] = useState(false);
   const [tagDraft, setTagDraft] = useState('');
   const [addingTag, setAddingTag] = useState(false);
   const [tagSugIdx, setTagSugIdx] = useState(0);
+  const [aliasDraft, setAliasDraft] = useState('');
+  const [addingAlias, setAddingAlias] = useState(false);
   const [projectDraft, setProjectDraft] = useState<string | null>(null);
   const [editingCustomKey, setEditingCustomKey] = useState<string | null>(null);
   const [editingCustomVal, setEditingCustomVal] = useState('');
@@ -100,6 +190,8 @@ export function PropertiesPanel({ meta, properties, allTags = [], readOnly = fal
     setTagDraft('');
     setAddingTag(false);
     setTagSugIdx(0);
+    setAliasDraft('');
+    setAddingAlias(false);
     setEditingCustomKey(null);
     setEditingCustomVal('');
     setEditingCustomOrig('');
@@ -109,6 +201,7 @@ export function PropertiesPanel({ meta, properties, allTags = [], readOnly = fal
   }, [meta.vaultId, meta.path]);
 
   const fmTags = useMemo(() => extractFrontmatterTags(properties), [properties]);
+  const fmAliases = useMemo(() => extractFrontmatterAliases(properties), [properties]);
   const inlineTags = useMemo(() => {
     const fmSet = new Set(fmTags);
     return meta.tags.filter((tg) => !fmSet.has(tg));
@@ -148,6 +241,25 @@ export function PropertiesPanel({ meta, properties, allTags = [], readOnly = fal
     onPatch(patch);
   };
 
+  const commitAlias = () => {
+    const clean = aliasDraft.trim();
+    setAliasDraft('');
+    setAddingAlias(false);
+    if (!clean) return;
+    if (fmAliases.some((x) => x.toLowerCase() === clean.toLowerCase())) return;
+    const next = [...fmAliases, clean];
+    const patch: Record<string, unknown> = { aliases: next };
+    if ('alias' in properties) patch.alias = null;
+    onPatch(patch);
+  };
+
+  const removeAlias = (alias: string) => {
+    const next = fmAliases.filter((x) => x !== alias);
+    const patch: Record<string, unknown> = { aliases: next.length ? next : null };
+    if ('alias' in properties) patch.alias = null;
+    onPatch(patch);
+  };
+
   const commitCustomEdit = (key: string) => {
     const trimmed = editingCustomVal.trim();
     const unchanged = trimmed === editingCustomOrig.trim();
@@ -155,6 +267,15 @@ export function PropertiesPanel({ meta, properties, allTags = [], readOnly = fal
     setEditingCustomVal('');
     setEditingCustomOrig('');
     if (unchanged) return;
+    // If original was an array or user entered comma-separated wikilinks, keep list shape when appropriate
+    if (Array.isArray(properties[key]) && trimmed.includes(',')) {
+      const items = trimmed
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      onPatch({ [key]: items.length ? items : null });
+      return;
+    }
     onPatch({ [key]: trimmed || null });
   };
 
@@ -171,7 +292,13 @@ export function PropertiesPanel({ meta, properties, allTags = [], readOnly = fal
   const statusDotCls = meta.status ? STATUS_DOT[meta.status] ?? 'dot-todo' : 'dot-none';
   const allSummaryTags = useMemo(() => [...fmTags, ...inlineTags], [fmTags, inlineTags]);
   const hasAnyFilled = Boolean(
-    meta.status || meta.priority || meta.project || meta.due || allSummaryTags.length > 0 || customEntries.length > 0,
+    meta.status ||
+      meta.priority ||
+      meta.project ||
+      meta.due ||
+      fmAliases.length > 0 ||
+      allSummaryTags.length > 0 ||
+      customEntries.length > 0,
   );
 
   const showExpanded = !readOnly && expanded;
@@ -233,13 +360,25 @@ export function PropertiesPanel({ meta, properties, allTags = [], readOnly = fal
           )}
           {allSummaryTags.length > 5 &&
             renderPill('tag-more', 'np-sum-pill np-sum-tag', `+${allSummaryTags.length - 5}`)}
+          {fmAliases.slice(0, 3).map((al) =>
+            renderPill(
+              `alias-${al}`,
+              'np-sum-pill np-sum-alias',
+              <>
+                <Icon name="link" size={10} />
+                <span>{al}</span>
+              </>,
+            ),
+          )}
+          {fmAliases.length > 3 &&
+            renderPill('alias-more', 'np-sum-pill np-sum-alias', `+${fmAliases.length - 3}`)}
           {customEntries.slice(0, 2).map(([k, v]) =>
             renderPill(
               `custom-${k}`,
               'np-sum-pill',
               <>
                 <span className="np-sum-k">{`${k}:`}</span>
-                <span>{Array.isArray(v) ? v.join(', ') : String(v ?? '')}</span>
+                <span>{formatCustomSummaryValue(v)}</span>
               </>,
             ),
           )}
@@ -441,9 +580,61 @@ export function PropertiesPanel({ meta, properties, allTags = [], readOnly = fal
             </div>
           </div>
 
+          <div className="np-row">
+            <div className="np-key">
+              <Icon name="link" size={13} />
+              <span>{t('propAliases')}</span>
+            </div>
+            <div className="np-val np-tags-val">
+              {fmAliases.map((al) => (
+                <span key={`al-${al}`} className="np-plain-tag np-alias-chip">
+                  <span>{al}</span>
+                  <button
+                    type="button"
+                    className="np-tag-x"
+                    onClick={() => removeAlias(al)}
+                    aria-label={t('close')}
+                  >
+                    <Icon name="x" size={10} />
+                  </button>
+                </span>
+              ))}
+              {addingAlias ? (
+                <input
+                  autoFocus
+                  className="np-tag-in"
+                  value={aliasDraft}
+                  placeholder={t('addAliasPlaceholder')}
+                  onChange={(e) => setAliasDraft(e.target.value)}
+                  onBlur={commitAlias}
+                  onKeyDown={(e) => {
+                    if (isImeComposing(e)) return;
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      commitAlias();
+                    } else if (e.key === 'Escape') {
+                      setAliasDraft('');
+                      setAddingAlias(false);
+                    }
+                  }}
+                />
+              ) : (
+                <button
+                  type="button"
+                  className="np-inline-add"
+                  onClick={() => setAddingAlias(true)}
+                >
+                  {fmAliases.length === 0 ? t('addAliasPlaceholder') : '+'}
+                </button>
+              )}
+            </div>
+          </div>
+
           {customEntries.map(([k, v]) => {
-            const curStr = Array.isArray(v) ? v.join(', ') : String(v ?? '');
+            const rawItems = Array.isArray(v) ? v.map((x) => stripOuterQuotes(String(x ?? ''))) : [stripOuterQuotes(String(v ?? ''))];
+            const curStr = rawItems.join(', ');
             const isEditing = editingCustomKey === k;
+            const hasRichLinks = rawItems.some((item) => /\[\[[^\]]+\]\]|https?:\/\//.test(item));
             return (
               <div className="np-row np-custom-row" key={k}>
                 <div className="np-key">
@@ -471,6 +662,70 @@ export function PropertiesPanel({ meta, properties, allTags = [], readOnly = fal
                         }
                       }}
                     />
+                  ) : hasRichLinks ? (
+                    <>
+                      <div className="np-custom-rich">
+                        {rawItems.map((item, idx) => (
+                          <span key={idx} className="np-custom-rich-item">
+                            {idx > 0 && <span className="np-custom-sep">, </span>}
+                            {parseCustomLinkTokens(item).map((tok, ti) => {
+                              if (tok.kind === 'wikilink') {
+                                return (
+                                  <button
+                                    key={ti}
+                                    type="button"
+                                    className="np-prop-wikilink"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onOpenWikilink?.(tok.target, { newTab: e.metaKey || e.ctrlKey });
+                                    }}
+                                  >
+                                    {tok.label}
+                                  </button>
+                                );
+                              }
+                              if (tok.kind === 'url') {
+                                return (
+                                  <a
+                                    key={ti}
+                                    className="np-prop-extlink"
+                                    href={tok.href}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                  >
+                                    <span>{tok.label}</span>
+                                    <span className="np-ext-arrow" aria-hidden="true">↗</span>
+                                  </a>
+                                );
+                              }
+                              return <span key={ti}>{tok.text}</span>;
+                            })}
+                          </span>
+                        ))}
+                      </div>
+                      <button
+                        type="button"
+                        className="np-custom-del"
+                        title={t('editProperty')}
+                        aria-label={t('editProperty')}
+                        onClick={() => {
+                          setEditingCustomKey(k);
+                          setEditingCustomVal(curStr);
+                          setEditingCustomOrig(curStr);
+                        }}
+                      >
+                        <Icon name="edit" size={11} />
+                      </button>
+                      <button
+                        type="button"
+                        className="np-custom-del"
+                        title={t('removeProperty')}
+                        aria-label={t('removeProperty')}
+                        onClick={() => onPatch({ [k]: null })}
+                      >
+                        <Icon name="x" size={11} />
+                      </button>
+                    </>
                   ) : (
                     <>
                       <button

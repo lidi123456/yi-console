@@ -4,16 +4,22 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  GRAPH_TAB_PATH,
+  PDF_TAB_PREFIX,
   closeNoteTab,
   closeOtherNoteTabs,
   closeRightNoteTabs,
   computeActiveTabScrollLeft,
   computeNoteStats,
   emptyHistory,
+  isPdfVirtualTab,
   isTrashNotePath,
+  isVirtualNoteTab,
+  makePdfTabPath,
   mapPathOnRename,
   measureTabStripOverflow,
   openNoteTab,
+  parsePdfTabPath,
   planInlineNoteRename,
   pruneClosedTabsOnDelete,
   pruneHistoryOnDelete,
@@ -28,6 +34,26 @@ import {
   togglePinNoteTab,
 } from '../src/components/notes/noteWorkspace.ts';
 import {
+  buildPdfFragment,
+  formatPdfQuoteCallout,
+  formatPdfWikiRef,
+  parsePdfFragment,
+  parsePdfTarget,
+} from '../src/components/notes/pdf/pdfFragment.ts';
+import {
+  buildBezierEdgePath,
+  chooseBestSides,
+  computeFitViewTransform,
+  createDefaultCanvasRaw,
+  findNodesInsideGroup,
+  getNodeAnchorPoint,
+  isDirectCanvasCycle,
+  isNodeVisibleInViewport,
+  parseCanvasJson,
+  resolveCanvasColor,
+  serializeCanvasJson,
+} from '../src/components/canvas/canvasModel.ts';
+import {
   BUILTIN_TEMPLATES,
   discoverVaultTemplates,
   expandTemplateVars,
@@ -38,6 +64,7 @@ import {
 } from '../src/components/notes/noteMarkdown.ts';
 import { highlightSearchMatches } from '../src/components/notes/noteSearch.ts';
 import {
+  buildDefaultCanvasDraftRaw,
   buildDefaultHtmlDraftRaw,
   buildDefaultNotebookDraftRaw,
   buildVirtualDraftDetail,
@@ -967,5 +994,205 @@ describe('Inline breadcrumb / title rename planning & UI wiring', () => {
     assert.match(docPaneSrc, /if\s*\(titleCancellingRef\.current\)/);
     assert.match(viewSrc, /nextMeta\?:\s*NoteMeta/);
     assert.match(viewSrc, /if\s*\(!isFolder\s*&&\s*nextMeta\s*&&\s*n\.path\s*===\s*fromPath\)/);
+  });
+
+  it('protects virtual __graph__ tab from overwrite, eviction, and closedStack pollution', () => {
+    assert.equal(isVirtualNoteTab(GRAPH_TAB_PATH), true);
+    assert.equal(isVirtualNoteTab('Notes/A.md'), false);
+
+    // Opening a note with inNewTab=false while on __graph__ appends instead of overwriting __graph__
+    let tabs = openNoteTab([], GRAPH_TAB_PATH, { inNewTab: true });
+    tabs = openNoteTab(tabs, 'Notes/A.md', { currentPath: GRAPH_TAB_PATH, inNewTab: false });
+    assert.deepEqual(
+      tabs.map((tb) => tb.path),
+      [GRAPH_TAB_PATH, 'Notes/A.md'],
+    );
+
+    // Filling beyond MAX_TABS (24) never evicts __graph__
+    for (let i = 0; i < 30; i++) {
+      tabs = openNoteTab(tabs, `Notes/N${i}.md`, { inNewTab: true });
+    }
+    assert.ok(tabs.some((tb) => tb.path === GRAPH_TAB_PATH));
+
+    // Closing __graph__ does not push it onto closedStack
+    const closed = closeNoteTab(tabs, GRAPH_TAB_PATH, GRAPH_TAB_PATH, ['Notes/Old.md']);
+    assert.ok(!closed.tabs.some((tb) => tb.path === GRAPH_TAB_PATH));
+    assert.deepEqual(closed.closedStack, ['Notes/Old.md']);
+  });
+
+  it('parses Obsidian PDF fragments, formats embed/quote anchors, and protects __pdf__: virtual tabs', () => {
+    const pdfTab = makePdfTabPath('papers/arch.pdf');
+    assert.equal(pdfTab, `${PDF_TAB_PREFIX}papers/arch.pdf`);
+    assert.equal(isPdfVirtualTab(pdfTab), true);
+    assert.equal(isVirtualNoteTab(pdfTab), true);
+    assert.equal(parsePdfTabPath(pdfTab), 'papers/arch.pdf');
+    assert.equal(parsePdfTabPath('Notes/A.md'), null);
+
+    // Virtual PDF tab is protected from closedStack pollution and follows folder rename/delete
+    const tabs = openNoteTab([], pdfTab, { inNewTab: true });
+    const closed = closeNoteTab(tabs, pdfTab, pdfTab, ['Notes/A.md']);
+    assert.deepEqual(closed.closedStack, ['Notes/A.md']);
+    assert.equal(mapPathOnRename(pdfTab, 'papers', 'docs/papers', true), makePdfTabPath('docs/papers/arch.pdf'));
+    const prunedPdf = pruneTabsOnDelete(tabs, pdfTab, 'papers', true);
+    assert.equal(prunedPdf.tabs.length, 0);
+    assert.equal(prunedPdf.activePath, null);
+
+    // Fragment parsing (page, selection ordering normalization, inverted rect normalization, height clamping, search)
+    assert.deepEqual(parsePdfFragment('page=3&selection=18,14,12,0&height=420'), {
+      page: 3,
+      hasExplicitPage: true,
+      selection: [12, 0, 18, 14],
+      height: 420,
+    });
+    assert.deepEqual(parsePdfFragment('#page=2&rect=520,710,72,540&search=kv%20cache'), {
+      page: 2,
+      hasExplicitPage: true,
+      rect: [72, 540, 520, 710],
+      search: 'kv cache',
+    });
+    assert.deepEqual(parsePdfFragment('5'), { page: 5, hasExplicitPage: true });
+    assert.deepEqual(parsePdfFragment(''), { page: 1, hasExplicitPage: false });
+
+    const target = parsePdfTarget('papers/arch.pdf#page=4&rect=10,20,300,200');
+    assert.equal(target.relPath, 'papers/arch.pdf');
+    assert.equal(target.parsed.page, 4);
+    assert.deepEqual(target.parsed.rect, [10, 20, 300, 200]);
+
+    assert.equal(
+      buildPdfFragment({ page: 2, rect: [72.4, 540.2, 520.8, 710.1] }),
+      'page=2&rect=72,540,521,710',
+    );
+    assert.equal(
+      formatPdfWikiRef('papers/arch.pdf', { page: 3, selection: [4, 0, 6, 9], embed: true }),
+      '![[papers/arch.pdf#page=3&selection=4,0,6,9]]',
+    );
+    assert.equal(
+      formatPdfQuoteCallout('papers/arch.pdf', 3, 'Line one\nLine two', [4, 0, 6, 9]),
+      '> [!quote] [[papers/arch.pdf#page=3&selection=4,0,6,9|arch.pdf, p.3]]\n> Line one\n> Line two',
+    );
+  });
+
+  it('parses and serializes JSON Canvas 1.0 losslessly, computes Bezier geometry, culling, groups, fit, cycles, and canvas drafts/renames', () => {
+    const raw = JSON.stringify({
+      customTop: { keep: 42 },
+      nodes: [
+        { id: 'g1', type: 'group', x: 0, y: 0, width: 600, height: 400, label: 'Core', extraGroup: true },
+        { id: 't1', type: 'text', x: 40, y: 60, width: 220, height: 120, text: '# Idea', color: '4', customNode: 'ok' },
+        { id: 'f1', type: 'file', x: 340, y: 80, width: 220, height: 140, file: 'Notes/Spec.md', subpath: '#API' },
+        { id: 'far', type: 'link', x: 5000, y: 5000, width: 240, height: 100, url: 'https://jsoncanvas.org' },
+      ],
+      edges: [
+        { id: 'e1', fromNode: 't1', toNode: 'f1', label: 'references', color: '5', customEdge: 7 },
+      ],
+    });
+    const parsed = parseCanvasJson(raw);
+    assert.equal(parsed.error, null);
+    assert.equal(parsed.doc.nodes.length, 4);
+    assert.equal(parsed.doc.edges.length, 1);
+
+    // Roundtrip preserves unknown top-level, node, and edge fields
+    const reserialized = serializeCanvasJson(parsed.doc);
+    const reparsed = JSON.parse(reserialized);
+    assert.equal(reparsed.customTop.keep, 42);
+    assert.equal(reparsed.nodes[0].extraGroup, true);
+    assert.equal(reparsed.nodes[1].customNode, 'ok');
+    assert.equal(reparsed.edges[0].customEdge, 7);
+
+    // Preset color mapping & custom hex passthrough
+    assert.ok(resolveCanvasColor('4')?.startsWith('#'));
+    assert.equal(resolveCanvasColor('#123456'), '#123456');
+
+    // Anchor & Bezier geometry
+    const [n1, n2] = [parsed.doc.nodes[1], parsed.doc.nodes[2]];
+    const sides = chooseBestSides(n1, n2);
+    assert.deepEqual(sides, { fromSide: 'right', toSide: 'left' });
+    const p1 = getNodeAnchorPoint(n1, 'right');
+    const p2 = getNodeAnchorPoint(n2, 'left');
+    assert.deepEqual(p1, { x: 260, y: 120 });
+    assert.deepEqual(p2, { x: 340, y: 150 });
+    const bez = buildBezierEdgePath(p1, 'right', p2, 'left');
+    assert.ok(bez.path.startsWith('M 260.0 120.0 C '));
+    assert.ok(bez.midX > 260 && bez.midX < 340);
+
+    // Viewport culling keeps visible nodes and skips far nodes
+    const vp = { minX: -100, minY: -100, maxX: 800, maxY: 600 };
+    assert.equal(isNodeVisibleInViewport(n1, vp, 100), true);
+    assert.equal(isNodeVisibleInViewport(parsed.doc.nodes[3], vp, 100), false);
+
+    // Group containment identifies child cards whose centers lie inside the group
+    const groupNode = parsed.doc.nodes[0];
+    assert.equal(groupNode.type, 'group');
+    const inside = findNodesInsideGroup(groupNode, parsed.doc.nodes);
+    assert.deepEqual(inside.sort(), ['f1', 't1']);
+
+    // Fit view computes centered finite transform
+    const fit = computeFitViewTransform([n1, n2], 1200, 800);
+    assert.ok(fit.zoom > 0 && fit.zoom <= 1.25);
+    assert.ok(Number.isFinite(fit.panX) && Number.isFinite(fit.panY));
+
+    // Self-cycle check
+    assert.equal(isDirectCanvasCycle('Boards/Arch.canvas', 'Boards/Arch.canvas'), true);
+    assert.equal(isDirectCanvasCycle('Boards/Arch.canvas', 'Notes/Spec.md'), false);
+
+    // Empty canvas doc & draft creation + inline rename plan
+    assert.deepEqual(parseCanvasJson(createDefaultCanvasRaw()).doc, { nodes: [], edges: [] });
+
+    // Schema errors (non-array nodes, duplicate IDs, missing file/fromNode) return non-null error
+    assert.ok(parseCanvasJson('{"nodes":"bad"}').error);
+    assert.ok(
+      parseCanvasJson(
+        JSON.stringify({
+          nodes: [
+            { id: 'dup', type: 'text', x: 0, y: 0, width: 100, height: 100, text: 'a' },
+            { id: 'dup', type: 'text', x: 10, y: 10, width: 100, height: 100, text: 'b' },
+          ],
+          edges: [],
+        }),
+      ).error,
+    );
+    assert.ok(
+      parseCanvasJson(
+        JSON.stringify({
+          nodes: [{ id: 'f', type: 'file', x: 0, y: 0, width: 100, height: 100, file: '' }],
+          edges: [],
+        }),
+      ).error,
+    );
+    assert.ok(
+      parseCanvasJson(
+        JSON.stringify({
+          nodes: [],
+          edges: [{ id: 'e', fromNode: 'a', toNode: '' }],
+        }),
+      ).error,
+    );
+
+    resetDraftStoreForTests();
+    const draft = createDraft({
+      src: 'local',
+      vaultId: 'default',
+      folder: 'Boards',
+      docKind: 'canvas',
+      raw: JSON.stringify({
+        nodes: [{ id: 'g1', type: 'group', x: 0, y: 0, width: 400, height: 300, label: 'Payment Topology' }],
+        edges: [],
+      }),
+    });
+    assert.equal(draft.docKind, 'canvas');
+    assert.equal(deriveDraftDefaultSaveTitle(draft, 'Untitled Canvas'), 'Payment Topology');
+    assert.equal(stripDraftSaveExtension('Architecture.canvas', 'canvas'), 'Architecture');
+    const virtualDet = buildVirtualDraftDetail(draft, 'Untitled Canvas');
+    assert.equal(virtualDet.meta.docKind, 'canvas');
+    assert.deepEqual(
+      planInlineNoteRename({
+        rawInput: 'System Map.canvas',
+        curPath: 'Boards/Old.canvas',
+        curFolder: 'Boards',
+        curTitle: 'Old',
+        docKind: 'canvas',
+        hasMarkdownFrontmatterTitle: false,
+      }),
+      { kind: 'rename', toPath: 'Boards/System Map.canvas' },
+    );
   });
 });

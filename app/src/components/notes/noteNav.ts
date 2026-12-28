@@ -3,7 +3,7 @@
 
 import type { FolderNode, NoteMeta } from '../../notes';
 
-export type NotesNavMode = 'tree' | 'timeline';
+export type NotesNavMode = 'tree' | 'timeline' | 'bookmarks';
 export type TimelineDensity = 'card' | 'compact';
 export type NoteSortKey = 'updated' | 'created' | 'title';
 export type TimeGroupKey = 'pinned' | 'today' | 'last7d' | 'last30d' | 'older' | 'all';

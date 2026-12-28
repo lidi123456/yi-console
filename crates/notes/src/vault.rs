@@ -1,23 +1,32 @@
 //! Safe vault filesystem access, in-memory indexing, wikilink/backlink resolution, CJK search, and assets.
 
 use crate::markdown::{
-    count_checks, make_etag, make_excerpt, normalize_priority, normalize_status, parse_doc,
-    parse_inline_tags, parse_outline, parse_wikilinks, prop_bool, prop_string, prop_tags,
+    count_checks, make_etag, make_excerpt, normalize_priority, normalize_status, parse_blocks,
+    parse_doc, parse_external_links, parse_frontmatter_wikilinks, parse_inline_tags, parse_outline,
+    parse_wikilinks_with_contexts, prop_aliases, prop_bool, prop_string, prop_tags,
 };
 use crate::types::{
-    BacklinkHit, FolderNode, GraphEdge, GraphNode, NoteDetail, NoteMeta, NoteSessionLink,
-    OutlinkRef, OutlineHeading, ProjectCount, SearchHit, TagCount, VaultConfig, VaultGraph,
+    BacklinkHit, BlockSearchHit, ExternalLinkRef, FolderNode, GraphEdge, GraphNode, NoteBlock,
+    NoteDetail, NoteMeta, NoteSessionLink, OutgoingUnlinkedHit, OutlinkRef, OutlineHeading,
+    ProjectCount, SearchHit, TagCount, VaultConfig, VaultGraph,
 };
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use anyhow::{bail, Result};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use yi_proto::{error_codes, AppError};
 
 pub const MAX_NOTE_BYTES: usize = 2 * 1024 * 1024; // 2 MiB safety cap for markdown files
 pub const MAX_ASSET_BYTES: usize = 15 * 1024 * 1024; // 15 MiB cap for pasted/uploaded images
+/// Maximum file size for streamed vault PDF/audio/video assets (50 MiB).
+pub const MAX_MEDIA_ASSET_BYTES: u64 = 50 * 1024 * 1024;
+/// Maximum file size for validated SVG assets (2 MiB, rendered strictly inside `<img>`).
+pub const MAX_SVG_ASSET_BYTES: u64 = 2 * 1024 * 1024;
+/// Maximum chunk size for remote relay `notes.assetChunk` reads (1 MiB, well below 4 MiB WS cap).
+pub const MAX_ASSET_CHUNK_BYTES: usize = 1024 * 1024;
 pub const DEFAULT_WATCH_DEBOUNCE_MS: i64 = 200;
 pub const DEFAULT_WATCH_FALLBACK_INTERVAL_MS: i64 = 30_000;
 pub const DEFAULT_WATCH_PROBE_INTERVAL_MS: u64 = 2_000;
@@ -103,14 +112,14 @@ pub fn ensure_markdown_path(rel: &str) -> Result<String> {
     Ok(clean)
 }
 
-/// Normalize a vault-relative note path and allow `.md`, `.ipynb`, or `.html`/`.htm`.
+/// Normalize a vault-relative note path and allow `.md`, `.ipynb`, `.html`/`.htm`, or `.canvas`.
 pub fn ensure_note_path(rel: &str) -> Result<String> {
     let clean = normalize_rel_path(rel)?;
     if !is_note_file_name(&clean) {
         bail!(AppError::coded(
             error_codes::INVALID_PARAMS,
             "notes.invalidPath",
-            format!("Note path must end with .md, .ipynb, or .html: {rel}"),
+            format!("Note path must end with .md, .ipynb, .html, or .canvas: {rel}"),
         ));
     }
     Ok(clean)
@@ -130,19 +139,35 @@ pub fn ensure_text_note_path(rel: &str) -> Result<String> {
     Ok(clean)
 }
 
-/// Return true if a filename or relative path ends with `.md`, `.ipynb`, `.html`, or `.htm` (ASCII case-insensitive).
+/// Return true if a filename or relative path ends with `.md`, `.ipynb`, `.html`, `.htm`, or `.canvas` (ASCII case-insensitive).
 pub fn is_note_file_name(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
     lower.ends_with(".md")
         || lower.ends_with(".ipynb")
         || lower.ends_with(".html")
         || lower.ends_with(".htm")
+        || lower.ends_with(".canvas")
 }
 
-/// Strip a trailing `.md`, `.ipynb`, `.html`, or `.htm` suffix (ASCII case-insensitive).
+/// Maximum permitted raw file byte length for a note/notebook/HTML/canvas path.
+pub fn max_bytes_for_note_path(path: &str) -> usize {
+    if crate::notebook::is_notebook_path(path) {
+        crate::notebook::MAX_NOTEBOOK_BYTES
+    } else if crate::canvas::is_canvas_path(path) {
+        crate::canvas::MAX_CANVAS_BYTES
+    } else if crate::html::is_html_path(path) {
+        crate::html::MAX_HTML_BYTES
+    } else {
+        MAX_NOTE_BYTES
+    }
+}
+
+/// Strip a trailing `.md`, `.ipynb`, `.html`, `.htm`, or `.canvas` suffix (ASCII case-insensitive).
 pub fn strip_note_ext(path: &str) -> &str {
     let b = path.as_bytes();
-    if b.len() >= 6 && b[b.len() - 6..].eq_ignore_ascii_case(b".ipynb") {
+    if b.len() >= 7 && b[b.len() - 7..].eq_ignore_ascii_case(b".canvas") {
+        &path[..b.len() - 7]
+    } else if b.len() >= 6 && b[b.len() - 6..].eq_ignore_ascii_case(b".ipynb") {
         &path[..b.len() - 6]
     } else if b.len() >= 5 && b[b.len() - 5..].eq_ignore_ascii_case(b".html") {
         &path[..b.len() - 5]
@@ -347,12 +372,33 @@ pub struct IndexedNote {
     pub meta: NoteMeta,
     pub properties: Map<String, Value>,
     pub outline: Vec<OutlineHeading>,
+    pub blocks: Vec<NoteBlock>,
     pub outlinks: Vec<OutlinkRef>,
+    /// Precomputed `(line_snippet, paragraph_context)` aligned 1:1 with `outlinks`.
+    pub outlink_contexts: Vec<(String, String)>,
+    pub external_links: Vec<ExternalLinkRef>,
+    /// Deduplicated local embedded media attachment targets (images, SVG, PDF, audio, video)
+    pub attachments: Vec<String>,
     pub frontmatter_lines: usize,
     pub body_lower: String,
     pub title_lower: String,
+    pub aliases_lower: Vec<String>,
     pub raw_len: u64,
     pub mtime_ms: i64,
+}
+
+#[derive(Debug)]
+struct MentionPattern {
+    display_term: String,
+    target_path: String,
+    target_title: String,
+    ascii_word_boundary: bool,
+}
+
+#[derive(Debug)]
+struct MentionAutomaton {
+    ac: AhoCorasick,
+    patterns: Vec<MentionPattern>,
 }
 
 #[derive(Debug, Default)]
@@ -369,7 +415,9 @@ pub struct VaultIndex {
     /// Precomputed O(1) lookup maps rebuilt alongside links.
     by_rel_lower: HashMap<String, String>,
     by_title_lower: HashMap<String, String>,
+    by_alias_lower: HashMap<String, String>,
     by_suffix_lower: HashMap<String, String>,
+    mention_ac: Option<Arc<MentionAutomaton>>,
     lookup_ready: bool,
     lookup_note_count: usize,
 }
@@ -439,10 +487,11 @@ impl VaultIndex {
         fp
     }
 
-    /// Rebuild precomputed O(1) wikilink lookup maps from `self.notes`.
+    /// Rebuild precomputed O(1) wikilink lookup maps and Aho-Corasick mention automaton from `self.notes`.
     pub fn rebuild_lookup_maps(&mut self) {
         self.by_rel_lower.clear();
         self.by_title_lower.clear();
+        self.by_alias_lower.clear();
         self.by_suffix_lower.clear();
         self.by_rel_lower.reserve(self.notes.len());
         self.by_title_lower.reserve(self.notes.len());
@@ -450,6 +499,10 @@ impl VaultIndex {
         // Sort keys once so case/NFC collisions pick a deterministic canonical key.
         let mut keys: Vec<&String> = self.notes.keys().collect();
         keys.sort();
+
+        // Collect deduplicated mention terms: term_lower -> (is_title, rank, MentionPattern)
+        let mut mention_terms: HashMap<String, (bool, (usize, usize, String), MentionPattern)> =
+            HashMap::new();
 
         for k in keys {
             let k_low = nfc_lower(k);
@@ -468,6 +521,58 @@ impl VaultIndex {
                 } else {
                     self.by_title_lower
                         .insert(note.title_lower.clone(), k.clone());
+                }
+
+                if note.title_lower.chars().count() >= 2 {
+                    let rank_owned = (k.matches('/').count(), k.len(), k.clone());
+                    let cand = MentionPattern {
+                        display_term: note.meta.title.clone(),
+                        target_path: k.clone(),
+                        target_title: note.meta.title.clone(),
+                        ascii_word_boundary: note.title_lower.is_ascii(),
+                    };
+                    match mention_terms.get(&note.title_lower) {
+                        Some((existing_is_title, existing_rank, _))
+                            if *existing_is_title && *existing_rank <= rank_owned => {}
+                        _ => {
+                            mention_terms
+                                .insert(note.title_lower.clone(), (true, rank_owned, cand));
+                        }
+                    }
+                }
+
+                for (alias_raw, alias_low) in note.meta.aliases.iter().zip(note.aliases_lower.iter())
+                {
+                    if alias_low.is_empty() {
+                        continue;
+                    }
+                    if let Some(existing) = self.by_alias_lower.get_mut(alias_low) {
+                        let better = k_rank
+                            < (existing.matches('/').count(), existing.len(), existing.as_str());
+                        if better {
+                            *existing = k.clone();
+                        }
+                    } else {
+                        self.by_alias_lower.insert(alias_low.clone(), k.clone());
+                    }
+
+                    if alias_low.chars().count() >= 2 {
+                        let rank_owned = (k.matches('/').count(), k.len(), k.clone());
+                        let cand = MentionPattern {
+                            display_term: alias_raw.clone(),
+                            target_path: k.clone(),
+                            target_title: note.meta.title.clone(),
+                            ascii_word_boundary: alias_low.is_ascii(),
+                        };
+                        match mention_terms.get(alias_low) {
+                            Some((true, _, _)) => {}
+                            Some((false, existing_rank, _)) if *existing_rank <= rank_owned => {}
+                            _ => {
+                                mention_terms
+                                    .insert(alias_low.clone(), (false, rank_owned, cand));
+                            }
+                        }
+                    }
                 }
             }
 
@@ -489,11 +594,33 @@ impl VaultIndex {
             }
         }
 
+        // Build single-pass Aho-Corasick automaton for fast O(L) outgoing unlinked mentions
+        if mention_terms.is_empty() {
+            self.mention_ac = None;
+        } else {
+            let mut entries: Vec<(String, MentionPattern)> = mention_terms
+                .into_iter()
+                .map(|(term, (_, _, pat))| (term, pat))
+                .collect();
+            entries.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then(a.0.cmp(&b.0)));
+            let needles: Vec<&str> = entries.iter().map(|(t, _)| t.as_str()).collect();
+            self.mention_ac = AhoCorasickBuilder::new()
+                .match_kind(MatchKind::LeftmostLongest)
+                .build(needles)
+                .ok()
+                .map(|ac| {
+                    Arc::new(MentionAutomaton {
+                        ac,
+                        patterns: entries.into_iter().map(|(_, p)| p).collect(),
+                    })
+                });
+        }
+
         self.lookup_ready = true;
         self.lookup_note_count = self.notes.len();
     }
 
-    /// Resolve a `[[target]]` reference using Obsidian's shortest-name + path convention
+    /// Resolve a `[[target]]` reference using Obsidian's shortest-name + path + alias convention
     /// across `.md` notes, `.ipynb` notebooks, and `.html`/`.htm` artifacts.
     pub fn resolve_wikilink(&self, target: &str) -> Option<String> {
         let clean = target.trim().replace('\\', "/");
@@ -510,6 +637,7 @@ impl VaultIndex {
                 format!("{clean}.ipynb"),
                 format!("{clean}.html"),
                 format!("{clean}.htm"),
+                format!("{clean}.canvas"),
             ]
         };
         let use_maps = self.lookup_ready && self.lookup_note_count == self.notes.len();
@@ -548,7 +676,25 @@ impl VaultIndex {
                 }
             }
         }
-        // 3. Suffix path match (e.g. `Specs/Auth` matches `yi-console/Specs/Auth.md` or `.ipynb`)
+        // 3. Frontmatter alias match (supports aliases with `/` such as `CI/CD` or `UI/UX`)
+        let alias_key = nfc_lower(clean);
+        if use_maps {
+            if let Some(k) = self.by_alias_lower.get(&alias_key) {
+                return Some(k.clone());
+            }
+        } else {
+            let mut alias_matches: Vec<&String> = self
+                .notes
+                .iter()
+                .filter(|(_, n)| n.aliases_lower.iter().any(|a| a == &alias_key))
+                .map(|(k, _)| k)
+                .collect();
+            alias_matches.sort_by_key(|p| (p.matches('/').count(), p.len(), (*p).clone()));
+            if let Some(first) = alias_matches.first() {
+                return Some((*first).clone());
+            }
+        }
+        // 4. Suffix path match (e.g. `Specs/Auth` matches `yi-console/Specs/Auth.md` or `.ipynb`)
         for cand in &candidates {
             let cand_low = nfc_lower(cand);
             if use_maps {
@@ -592,19 +738,43 @@ impl VaultIndex {
             let resolved_list = resolved_map.remove(k).unwrap_or_default();
             let source_title = note.meta.title.clone();
             let source_excerpt = note.meta.excerpt.clone();
-            for (link, target_path) in note.outlinks.iter_mut().zip(resolved_list.into_iter()) {
+            let contexts = note.outlink_contexts.clone();
+            for ((idx, link), target_path) in note
+                .outlinks
+                .iter_mut()
+                .enumerate()
+                .zip(resolved_list.into_iter())
+            {
                 link.resolved_path = target_path.clone();
                 if let Some(tp) = target_path {
                     if tp != *k {
+                        let (line_snip, para_ctx) = contexts
+                            .get(idx)
+                            .cloned()
+                            .unwrap_or_else(|| (String::new(), String::new()));
+                        let snippet = if !line_snip.is_empty() {
+                            line_snip
+                        } else if !source_excerpt.is_empty() {
+                            source_excerpt.clone()
+                        } else {
+                            link.raw.clone()
+                        };
+                        let context = if !para_ctx.is_empty() {
+                            Some(para_ctx)
+                        } else {
+                            None
+                        };
                         backlinks.entry(tp).or_default().push(BacklinkHit {
                             source_path: k.clone(),
                             source_title: source_title.clone(),
                             line: link.line,
-                            snippet: if source_excerpt.is_empty() {
-                                link.raw.clone()
-                            } else {
-                                source_excerpt.clone()
-                            },
+                            snippet,
+                            context,
+                            is_embed: link.is_embed,
+                            in_frontmatter: link.in_frontmatter,
+                            heading: link.heading.clone(),
+                            block_id: link.block_id.clone(),
+                            matched_term: None,
                         });
                     }
                 }
@@ -696,6 +866,11 @@ impl VaultIndex {
             } else if note.title_lower.contains(&q_low) {
                 score += 70;
             }
+            if note.aliases_lower.iter().any(|a| a == &q_low) {
+                score += 95;
+            } else if note.aliases_lower.iter().any(|a| a.contains(&q_low)) {
+                score += 55;
+            }
             if nfc_lower(path).contains(&q_low) {
                 score += 40;
             }
@@ -717,6 +892,9 @@ impl VaultIndex {
                 if note.title_lower.contains(tok) {
                     score += 16;
                 }
+                if note.aliases_lower.iter().any(|a| a.contains(tok)) {
+                    score += 14;
+                }
                 if note.meta.tags.iter().any(|t| nfc_lower(t).contains(tok)) {
                     score += 12;
                 }
@@ -730,7 +908,13 @@ impl VaultIndex {
                     meta.sessions = links.clone();
                 }
                 let snippet = build_match_snippet(&note.body_lower, &note.meta.excerpt, &q_low, &tokens);
-                hits.push(SearchHit { meta, score, snippet });
+                hits.push(SearchHit {
+                    meta,
+                    score,
+                    snippet,
+                    matches: vec![],
+                    match_count: 0,
+                });
             }
         }
         hits.sort_by(|a, b| {
@@ -784,13 +968,21 @@ impl VaultIndex {
         sessions: Vec<NoteSessionLink>,
         max_inline_output_bytes: Option<usize>,
     ) -> Result<NoteDetail> {
+        self.detail_with_opts(vault, rel_path, sessions, max_inline_output_bytes, true)
+    }
+
+    pub fn detail_with_opts(
+        &self,
+        vault: &VaultConfig,
+        rel_path: &str,
+        sessions: Vec<NoteSessionLink>,
+        max_inline_output_bytes: Option<usize>,
+        include_unlinked_mentions: bool,
+    ) -> Result<NoteDetail> {
         let clean = ensure_note_path(rel_path)?;
         let is_nb = crate::notebook::is_notebook_path(&clean);
-        let max_bytes = if is_nb {
-            crate::notebook::MAX_NOTEBOOK_BYTES
-        } else {
-            MAX_NOTE_BYTES
-        };
+        let is_canvas = crate::canvas::is_canvas_path(&clean);
+        let max_bytes = max_bytes_for_note_path(&clean);
         let full = resolve_in_vault(Path::new(&vault.root_path), &clean, false)?;
         let md = std::fs::metadata(&full).map_err(|_| {
             AppError::coded(
@@ -812,6 +1004,8 @@ impl VaultIndex {
                 if is_nb { "notes.notebookTooLarge" } else { "notes.tooLarge" },
                 if is_nb {
                     "Notebook exceeds 20 MiB size limit"
+                } else if is_canvas {
+                    "Canvas exceeds 5 MiB size limit"
                 } else {
                     "Note exceeds 2 MiB size limit"
                 },
@@ -832,6 +1026,7 @@ impl VaultIndex {
             indexed,
             sessions,
             max_inline_output_bytes,
+            include_unlinked_mentions,
         ))
     }
 
@@ -867,6 +1062,16 @@ impl VaultIndex {
                 created_at,
                 false,
             )
+        } else if crate::canvas::is_canvas_path(&clean) {
+            crate::canvas::index_canvas_from_raw_with_times(
+                vault_id,
+                &clean,
+                raw,
+                raw.len() as u64,
+                created_at,
+                created_at,
+                false,
+            )
         } else {
             index_from_raw_with_times(
                 vault_id,
@@ -884,6 +1089,7 @@ impl VaultIndex {
             indexed,
             sessions,
             max_inline_output_bytes,
+            false,
         ))
     }
 
@@ -894,6 +1100,7 @@ impl VaultIndex {
         indexed: IndexedNote,
         sessions: Vec<NoteSessionLink>,
         max_inline_output_bytes: Option<usize>,
+        include_unlinked_mentions: bool,
     ) -> NoteDetail {
         let is_nb = crate::notebook::is_notebook_path(clean);
         let mut meta = indexed.meta;
@@ -907,7 +1114,11 @@ impl VaultIndex {
             .backlinks_for_path(index_key)
             .cloned()
             .unwrap_or_default();
-        let unlinked_mentions = self.unlinked_mentions(index_key, &meta.title);
+        let unlinked_mentions = if include_unlinked_mentions {
+            self.unlinked_mentions(index_key, &meta.title)
+        } else {
+            Vec::new()
+        };
 
         if is_nb {
             let threshold =
@@ -925,21 +1136,25 @@ impl VaultIndex {
                 body: String::new(),
                 properties: indexed.properties,
                 outline: indexed.outline,
+                blocks: indexed.blocks,
                 outlinks,
                 backlinks,
                 unlinked_mentions,
+                external_links: indexed.external_links,
                 frontmatter_lines: 0,
             }
-        } else if crate::html::is_html_path(clean) {
+        } else if crate::html::is_html_path(clean) || crate::canvas::is_canvas_path(clean) {
             NoteDetail {
                 meta,
                 raw,
                 body: String::new(),
                 properties: indexed.properties,
                 outline: indexed.outline,
+                blocks: indexed.blocks,
                 outlinks,
                 backlinks,
                 unlinked_mentions,
+                external_links: indexed.external_links,
                 frontmatter_lines: 0,
             }
         } else {
@@ -950,19 +1165,44 @@ impl VaultIndex {
                 body: doc.body,
                 properties: doc.properties,
                 outline: indexed.outline,
+                blocks: indexed.blocks,
                 outlinks,
                 backlinks,
                 unlinked_mentions,
+                external_links: indexed.external_links,
                 frontmatter_lines: doc.frontmatter_lines,
             }
         }
     }
 
-    /// Find notes mentioning `target_title` in plain prose (outside code fences and `[[...]]` links)
-    /// that do not already link to `target_path`.
+    /// Return backlinks for `target_path` (normalized across NFC/NFD variants).
+    pub fn get_backlinks(&self, target_path: &str) -> Vec<BacklinkHit> {
+        self.backlinks_for_path(target_path)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Find notes mentioning `target_title` or any of its frontmatter `aliases` in plain prose
+    /// (outside code fences and `[[...]]` links) that do not already link to `target_path`.
     pub fn unlinked_mentions(&self, target_path: &str, target_title: &str) -> Vec<BacklinkHit> {
-        let needle = nfc_lower(target_title.trim());
-        if needle.chars().count() < 2 {
+        let mut terms: Vec<(String, String, bool)> = Vec::new();
+        let mut push_term = |raw: &str| {
+            let trimmed = raw.trim();
+            let low = nfc_lower(trimmed);
+            if low.chars().count() >= 2 && !terms.iter().any(|(l, _, _)| l == &low) {
+                let is_ascii = low.is_ascii();
+                terms.push((low, trimmed.to_string(), is_ascii));
+            }
+        };
+        push_term(target_title);
+        if let Some(canon) = self.canonical_note_key(target_path) {
+            if let Some(n) = self.notes.get(canon) {
+                for alias in &n.meta.aliases {
+                    push_term(alias);
+                }
+            }
+        }
+        if terms.is_empty() {
             return vec![];
         }
         let target_low = nfc_lower(target_path);
@@ -970,18 +1210,20 @@ impl VaultIndex {
             .backlinks_for_path(target_path)
             .map(|list| list.iter().map(|b| nfc_lower(&b.source_path)).collect())
             .unwrap_or_default();
-        let needle_is_ascii = needle.is_ascii();
         let mut out = Vec::new();
         for (src_path, note) in &self.notes {
+            if note.meta.doc_kind != "markdown" {
+                continue;
+            }
             let src_low = nfc_lower(src_path);
             if src_low == target_low || linked_sources.contains(&src_low) {
                 continue;
             }
-            if !note.body_lower.contains(&needle) {
+            if !terms.iter().any(|(needle, _, _)| note.body_lower.contains(needle)) {
                 continue;
             }
             let mut in_fence = false;
-            for (idx, line) in note.body_lower.lines().enumerate() {
+            'lines: for (idx, line) in note.body_lower.lines().enumerate() {
                 let trimmed = line.trim_start();
                 if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
                     in_fence = !in_fence;
@@ -990,25 +1232,33 @@ impl VaultIndex {
                 if in_fence {
                     continue;
                 }
-                if let Some(pos) = find_plain_mention(line, &needle, needle_is_ascii) {
-                    let chars: Vec<(usize, char)> = line.char_indices().collect();
-                    let ci = chars.iter().position(|(b, _)| *b >= pos).unwrap_or(0);
-                    let start = ci.saturating_sub(24);
-                    let end = (ci + needle.chars().count() + 56).min(chars.len());
-                    let slice: String = chars[start..end].iter().map(|(_, c)| *c).collect();
-                    let snippet = format!(
-                        "{}{}{}",
-                        if start > 0 { "..." } else { "" },
-                        slice.trim(),
-                        if end < chars.len() { "..." } else { "" }
-                    );
-                    out.push(BacklinkHit {
-                        source_path: src_path.clone(),
-                        source_title: note.meta.title.clone(),
-                        line: note.frontmatter_lines + idx + 1,
-                        snippet,
-                    });
-                    break;
+                for (needle, display_term, is_ascii) in &terms {
+                    if let Some(pos) = find_plain_mention(line, needle, *is_ascii) {
+                        let chars: Vec<(usize, char)> = line.char_indices().collect();
+                        let ci = chars.iter().position(|(b, _)| *b >= pos).unwrap_or(0);
+                        let start = ci.saturating_sub(24);
+                        let end = (ci + needle.chars().count() + 56).min(chars.len());
+                        let slice: String = chars[start..end].iter().map(|(_, c)| *c).collect();
+                        let snippet = format!(
+                            "{}{}{}",
+                            if start > 0 { "..." } else { "" },
+                            slice.trim(),
+                            if end < chars.len() { "..." } else { "" }
+                        );
+                        out.push(BacklinkHit {
+                            source_path: src_path.clone(),
+                            source_title: note.meta.title.clone(),
+                            line: note.frontmatter_lines + idx + 1,
+                            snippet: snippet.clone(),
+                            context: Some(snippet),
+                            is_embed: false,
+                            in_frontmatter: false,
+                            heading: None,
+                            block_id: None,
+                            matched_term: Some(display_term.clone()),
+                        });
+                        break 'lines;
+                    }
                 }
             }
             if out.len() >= 30 {
@@ -1019,97 +1269,590 @@ impl VaultIndex {
         out
     }
 
-    /// Build either a full-vault or local N-hop note relation graph (nodes + deduplicated edges).
-    pub fn graph(&self, focus_path: Option<&str>, depth: usize) -> VaultGraph {
-        let mut adj: HashMap<String, Vec<String>> = HashMap::new();
-        let mut all_edges: BTreeSet<(String, String)> = BTreeSet::new();
-        for (src, note) in &self.notes {
-            for link in &note.outlinks {
-                if let Some(dst) = link.resolved_path.as_ref().filter(|d| *d != src && self.notes.contains_key(*d)) {
-                    adj.entry(src.clone()).or_default().push(dst.clone());
-                    adj.entry(dst.clone()).or_default().push(src.clone());
-                    all_edges.insert((src.clone(), dst.clone()));
+    /// Find other notes whose title or alias appears unlinked in `source_body` using a single-pass
+    /// O(L) Aho-Corasick scan (skipping code fences, inline code, existing links, self, and already-linked targets).
+    pub fn outgoing_unlinked_mentions(
+        &self,
+        source_path: &str,
+        source_body: &str,
+        frontmatter_lines: usize,
+    ) -> Vec<OutgoingUnlinkedHit> {
+        let Some(automaton) = &self.mention_ac else {
+            return vec![];
+        };
+        let src_low = nfc_lower(source_path);
+        let mut already_linked: HashSet<String> = HashSet::new();
+        already_linked.insert(src_low);
+        if let Some(canon) = self.canonical_note_key(source_path) {
+            if let Some(note) = self.notes.get(canon) {
+                for l in &note.outlinks {
+                    if let Some(rp) = &l.resolved_path {
+                        already_linked.insert(nfc_lower(rp));
+                    }
                 }
             }
         }
 
-        let included: HashSet<String> = if let Some(focus) = focus_path.filter(|p| self.notes.contains_key(*p)) {
-            let max_depth = depth.clamp(1, 3);
-            let mut visited: HashSet<String> = HashSet::new();
-            let mut q: VecDeque<(String, usize)> = VecDeque::new();
-            visited.insert(focus.to_string());
-            q.push_back((focus.to_string(), 0));
+        let mut seen_targets: HashSet<String> = HashSet::new();
+        let mut out = Vec::new();
+        let mut in_fence = false;
+
+        for (idx, orig_line) in source_body.lines().enumerate() {
+            let trimmed = orig_line.trim_start();
+            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                in_fence = !in_fence;
+                continue;
+            }
+            if in_fence || trimmed.is_empty() {
+                continue;
+            }
+            let line_low = nfc_lower(orig_line);
+            let masked = build_line_mask(&line_low);
+            let bytes = line_low.as_bytes();
+
+            for mat in automaton.ac.find_iter(&line_low) {
+                let start = mat.start();
+                let end = mat.end();
+                if end > masked.len() || masked[start..end].iter().any(|&b| b) {
+                    continue;
+                }
+                let pat = &automaton.patterns[mat.pattern().as_usize()];
+                let target_low = nfc_lower(&pat.target_path);
+                if already_linked.contains(&target_low) || seen_targets.contains(&target_low) {
+                    continue;
+                }
+                if pat.ascii_word_boundary {
+                    let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+                    let right_ok = end >= bytes.len() || !bytes[end].is_ascii_alphanumeric();
+                    if !left_ok || !right_ok {
+                        continue;
+                    }
+                }
+                seen_targets.insert(target_low);
+                let orig_trim = orig_line.trim_end_matches('\r').trim();
+                let mut snippet: String = orig_trim.chars().take(140).collect();
+                if orig_trim.chars().count() > 140 {
+                    snippet.push_str("...");
+                }
+                out.push(OutgoingUnlinkedHit {
+                    target_path: pat.target_path.clone(),
+                    target_title: pat.target_title.clone(),
+                    matched_term: pat.display_term.clone(),
+                    line: frontmatter_lines + idx + 1,
+                    snippet,
+                });
+                if out.len() >= 40 {
+                    return out;
+                }
+            }
+        }
+        out
+    }
+
+    /// Search vault-wide `^block-id` anchors by query (matching block ID, preview, or note title) for `[[^^`.
+    pub fn search_blocks(&self, query: &str, limit: usize) -> Vec<BlockSearchHit> {
+        let q_low = nfc_lower(query.trim());
+        let cap = limit.clamp(1, 80);
+        let mut hits: Vec<(i64, BlockSearchHit)> = Vec::new();
+        for (path, note) in &self.notes {
+            for b in &note.blocks {
+                let id_low = b.id.to_ascii_lowercase();
+                let prev_low = nfc_lower(&b.preview);
+                let score = if q_low.is_empty() {
+                    10
+                } else if id_low == q_low {
+                    100
+                } else if id_low.contains(&q_low) {
+                    70
+                } else if prev_low.contains(&q_low) {
+                    45
+                } else if note.title_lower.contains(&q_low) {
+                    30
+                } else {
+                    0
+                };
+                if score > 0 {
+                    hits.push((
+                        score,
+                        BlockSearchHit {
+                            path: path.clone(),
+                            title: note.meta.title.clone(),
+                            folder: note.meta.folder.clone(),
+                            block_id: b.id.clone(),
+                            line: b.end_line,
+                            preview: b.preview.clone(),
+                        },
+                    ));
+                }
+            }
+        }
+        hits.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then(a.1.title.cmp(&b.1.title))
+                .then(a.1.line.cmp(&b.1.line))
+        });
+        hits.truncate(cap);
+        hits.into_iter().map(|(_, h)| h).collect()
+    }
+
+    /// Build either a full-vault or local N-hop note relation graph (backward-compatible default API).
+    pub fn graph(&self, focus_path: Option<&str>, depth: usize) -> VaultGraph {
+        let opts = GraphOptions {
+            focus_path: focus_path.map(str::to_string),
+            depth,
+            ..GraphOptions::default()
+        };
+        self.graph_with_options(&opts, &HashMap::new())
+    }
+
+    /// Build a configurable full-vault (up to 5,000 nodes) or local 1..3-hop relation graph.
+    /// Supports directional traversal (`both`/`in`/`out`), compact index-pair edges (`compact: true`),
+    /// Search Pro `allowed_paths` filtering, orphan toggling, unresolved ghost links, media attachments,
+    /// linked AI sessions, and YAML `created` timestamps for timelapse playback.
+    pub fn graph_with_options(
+        &self,
+        opts: &GraphOptions,
+        sessions_by_path: &HashMap<String, Vec<NoteSessionLink>>,
+    ) -> VaultGraph {
+        let total_notes = self.notes.len();
+        let focus = opts
+            .focus_path
+            .as_deref()
+            .filter(|p| self.notes.contains_key(*p));
+
+        let note_allowed = |p: &str| -> bool {
+            if focus == Some(p) {
+                return true;
+            }
+            match &opts.allowed_paths {
+                Some(set) => set.contains(p),
+                None => true,
+            }
+        };
+
+        let mut out_adj: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut in_adj: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut note_edges: BTreeSet<(String, String)> = BTreeSet::new();
+
+        for (src, note) in &self.notes {
+            if !note_allowed(src) {
+                continue;
+            }
+            for link in &note.outlinks {
+                if let Some(dst) = link
+                    .resolved_path
+                    .as_ref()
+                    .filter(|d| *d != src && self.notes.contains_key(*d) && note_allowed(d))
+                {
+                    out_adj.entry(src.as_str()).or_default().push(dst.as_str());
+                    in_adj.entry(dst.as_str()).or_default().push(src.as_str());
+                    note_edges.insert((src.clone(), dst.clone()));
+                }
+            }
+        }
+
+        let max_nodes = if focus.is_some() {
+            opts.max_nodes.clamp(1, 500)
+        } else {
+            opts.max_nodes.clamp(1, 5000)
+        };
+
+        let mut truncated = false;
+        let max_depth = opts.depth.clamp(1, 3);
+        let mut local_dist: HashMap<String, usize> = HashMap::new();
+        let included_notes: BTreeSet<String> = if let Some(fp) = focus {
+            let mut visited: BTreeSet<String> = BTreeSet::new();
+            let mut q: VecDeque<(&str, usize)> = VecDeque::new();
+            visited.insert(fp.to_string());
+            local_dist.insert(fp.to_string(), 0);
+            q.push_back((fp, 0));
             while let Some((cur, d)) = q.pop_front() {
                 if d >= max_depth {
                     continue;
                 }
-                if let Some(neighbors) = adj.get(&cur) {
-                    for nb in neighbors {
-                        if visited.len() >= 80 {
-                            break;
-                        }
-                        if visited.insert(nb.clone()) {
-                            q.push_back((nb.clone(), d + 1));
-                        }
+                let mut nexts: Vec<&str> = Vec::new();
+                if matches!(opts.direction, GraphDirection::Both | GraphDirection::Outgoing) {
+                    if let Some(list) = out_adj.get(cur) {
+                        nexts.extend(list.iter().copied());
+                    }
+                }
+                if matches!(opts.direction, GraphDirection::Both | GraphDirection::Incoming) {
+                    if let Some(list) = in_adj.get(cur) {
+                        nexts.extend(list.iter().copied());
+                    }
+                }
+                for nb in nexts {
+                    if visited.len() >= max_nodes {
+                        truncated = true;
+                        break;
+                    }
+                    if visited.insert(nb.to_string()) {
+                        local_dist.insert(nb.to_string(), d + 1);
+                        q.push_back((nb, d + 1));
                     }
                 }
             }
             visited
         } else {
-            // Cap full vault graph to the 160 most connected / recent notes to keep rendering snappy
             let mut ranked: Vec<(&String, usize, i64)> = self
                 .notes
                 .iter()
+                .filter(|(p, _)| note_allowed(p))
                 .map(|(p, n)| {
-                    let deg = adj.get(p).map_or(0, |v| v.len());
+                    let mut deg = out_adj.get(p.as_str()).map_or(0, |v| v.len())
+                        + in_adj.get(p.as_str()).map_or(0, |v| v.len());
+                    if opts.include_unresolved {
+                        deg += n
+                            .outlinks
+                            .iter()
+                            .filter(|l| {
+                                let pt = l.target.split('#').next().unwrap_or(&l.target).trim();
+                                !pt.is_empty() && !is_supported_media_ext(pt) && l.resolved_path.is_none()
+                            })
+                            .count();
+                    }
+                    if opts.include_attachments {
+                        deg += n.attachments.len();
+                    }
+                    if opts.include_sessions {
+                        deg += sessions_by_path
+                            .get(p)
+                            .map_or(0, |list| list.iter().filter(|s| s.role != "copilot").count());
+                    }
                     (p, deg, n.meta.updated_at)
                 })
+                .filter(|(_, deg, _)| opts.include_orphans || *deg > 0)
                 .collect();
-            ranked.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)));
-            ranked.into_iter().take(160).map(|(p, _, _)| p.clone()).collect()
+            if ranked.len() > max_nodes {
+                truncated = true;
+            }
+            ranked.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)).then(a.0.cmp(b.0)));
+            ranked
+                .into_iter()
+                .take(max_nodes)
+                .map(|(p, _, _)| p.clone())
+                .collect()
         };
 
-        let mut deg_in_view: HashMap<&str, usize> = HashMap::new();
-        let mut edges = Vec::new();
-        for (s, t) in &all_edges {
-            if included.contains(s) && included.contains(t) {
-                *deg_in_view.entry(s.as_str()).or_default() += 1;
-                *deg_in_view.entry(t.as_str()).or_default() += 1;
-                edges.push(GraphEdge {
-                    source: s.clone(),
-                    target: t.clone(),
-                });
+        // Collect active edges (honoring local directional filter) and optional extra nodes
+        let mut all_edges: BTreeSet<(String, String)> = BTreeSet::new();
+        for (s, t) in &note_edges {
+            if included_notes.contains(s) && included_notes.contains(t) {
+                let keep = if focus.is_some() {
+                    match opts.direction {
+                        GraphDirection::Both => true,
+                        GraphDirection::Outgoing => local_dist
+                            .get(s.as_str())
+                            .zip(local_dist.get(t.as_str()))
+                            .is_some_and(|(&ds, &dt)| ds < max_depth && dt >= ds),
+                        GraphDirection::Incoming => local_dist
+                            .get(s.as_str())
+                            .zip(local_dist.get(t.as_str()))
+                            .is_some_and(|(&ds, &dt)| dt < max_depth && ds >= dt),
+                    }
+                } else {
+                    true
+                };
+                if keep {
+                    all_edges.insert((s.clone(), t.clone()));
+                }
             }
         }
 
-        let mut nodes: Vec<GraphNode> = included
+        let mut extra_nodes: HashMap<String, GraphNode> = HashMap::new();
+        let extra_budget = max_nodes.saturating_sub(included_notes.len());
+        let allow_outgoing_extras =
+            !(focus.is_some() && opts.direction == GraphDirection::Incoming);
+
+        if allow_outgoing_extras && (opts.include_unresolved || opts.include_attachments) {
+            for src_path in &included_notes {
+                let Some(note) = self.notes.get(src_path) else {
+                    continue;
+                };
+                let src_created = preferred_note_created_ms(note);
+                for link in &note.outlinks {
+                    let page_target = link
+                        .target
+                        .split('#')
+                        .next()
+                        .unwrap_or(&link.target)
+                        .trim();
+                    if page_target.is_empty() {
+                        continue;
+                    }
+                    let is_media = is_supported_media_ext(page_target);
+                    if is_media && opts.include_attachments {
+                        let key = format!("attachment:{}", nfc_lower(page_target));
+                        if extra_nodes.len() < extra_budget || extra_nodes.contains_key(&key) {
+                            let label = page_target
+                                .rsplit('/')
+                                .next()
+                                .unwrap_or(page_target)
+                                .to_string();
+                            extra_nodes
+                                .entry(key.clone())
+                                .and_modify(|n| n.created_at = n.created_at.min(src_created))
+                                .or_insert_with(|| GraphNode {
+                                    path: key.clone(),
+                                    title: label,
+                                    folder: String::new(),
+                                    tags: vec![],
+                                    status: None,
+                                    link_count: 0,
+                                    is_focus: false,
+                                    kind: "attachment".into(),
+                                    created_at: src_created,
+                                });
+                            all_edges.insert((src_path.clone(), key));
+                        }
+                    } else if !is_media && link.resolved_path.is_none() && opts.include_unresolved {
+                        let key = format!("unresolved:{}", nfc_lower(page_target));
+                        if extra_nodes.len() < extra_budget || extra_nodes.contains_key(&key) {
+                            extra_nodes
+                                .entry(key.clone())
+                                .and_modify(|n| n.created_at = n.created_at.min(src_created))
+                                .or_insert_with(|| GraphNode {
+                                    path: key.clone(),
+                                    title: page_target.to_string(),
+                                    folder: String::new(),
+                                    tags: vec![],
+                                    status: None,
+                                    link_count: 0,
+                                    is_focus: false,
+                                    kind: "unresolved".into(),
+                                    created_at: src_created,
+                                });
+                            all_edges.insert((src_path.clone(), key));
+                        }
+                    }
+                }
+                if opts.include_attachments {
+                    for att in &note.attachments {
+                        let key = format!("attachment:{}", nfc_lower(att));
+                        if extra_nodes.len() < extra_budget || extra_nodes.contains_key(&key) {
+                            let label = att.rsplit('/').next().unwrap_or(att).to_string();
+                            extra_nodes
+                                .entry(key.clone())
+                                .and_modify(|n| n.created_at = n.created_at.min(src_created))
+                                .or_insert_with(|| GraphNode {
+                                    path: key.clone(),
+                                    title: label,
+                                    folder: String::new(),
+                                    tags: vec![],
+                                    status: None,
+                                    link_count: 0,
+                                    is_focus: false,
+                                    kind: "attachment".into(),
+                                    created_at: src_created,
+                                });
+                            all_edges.insert((src_path.clone(), key));
+                        }
+                    }
+                }
+            }
+        }
+
+        if opts.include_sessions {
+            for src_path in &included_notes {
+                if let Some(links) = sessions_by_path.get(src_path) {
+                    for sl in links {
+                        if sl.role == "copilot" {
+                            continue;
+                        }
+                        let key = format!("session:{}:{}", sl.host_id, sl.session_id);
+                        if extra_nodes.len() < extra_budget || extra_nodes.contains_key(&key) {
+                            let label = if sl.title_snapshot.trim().is_empty() {
+                                sl.session_id.chars().take(8).collect()
+                            } else {
+                                sl.title_snapshot.clone()
+                            };
+                            extra_nodes
+                                .entry(key.clone())
+                                .and_modify(|n| n.created_at = n.created_at.min(sl.created_at))
+                                .or_insert_with(|| GraphNode {
+                                    path: key.clone(),
+                                    title: label,
+                                    folder: sl.host_id.clone(),
+                                    tags: vec![],
+                                    status: None,
+                                    link_count: 0,
+                                    is_focus: false,
+                                    kind: "session".into(),
+                                    created_at: sl.created_at,
+                                });
+                            all_edges.insert((src_path.clone(), key));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Compute in-view degree for every node (including extras)
+        let mut deg_in_view: HashMap<&str, usize> = HashMap::new();
+        for (s, t) in &all_edges {
+            *deg_in_view.entry(s.as_str()).or_default() += 1;
+            *deg_in_view.entry(t.as_str()).or_default() += 1;
+        }
+
+        let mut nodes: Vec<GraphNode> = included_notes
             .iter()
             .filter_map(|p| {
                 let n = self.notes.get(p)?;
+                let deg = deg_in_view.get(p.as_str()).copied().unwrap_or(0);
+                // If orphans were excluded AFTER extra nodes, still drop 0-degree notes unless focused
+                if focus.is_none() && !opts.include_orphans && deg == 0 {
+                    return None;
+                }
                 Some(GraphNode {
                     path: p.clone(),
                     title: n.meta.title.clone(),
                     folder: n.meta.folder.clone(),
                     tags: n.meta.tags.clone(),
                     status: n.meta.status.clone(),
-                    link_count: deg_in_view.get(p.as_str()).copied().unwrap_or(0),
-                    is_focus: focus_path == Some(p.as_str()),
+                    link_count: deg,
+                    is_focus: focus == Some(p.as_str()),
+                    kind: "note".into(),
+                    created_at: preferred_note_created_ms(n),
                 })
             })
             .collect();
+
+        for mut ex in extra_nodes.into_values() {
+            ex.link_count = deg_in_view.get(ex.path.as_str()).copied().unwrap_or(0);
+            if ex.link_count > 0 {
+                nodes.push(ex);
+            }
+        }
+
         nodes.sort_by(|a, b| {
             b.is_focus
                 .cmp(&a.is_focus)
                 .then(b.link_count.cmp(&a.link_count))
                 .then(a.title.cmp(&b.title))
+                .then(a.path.cmp(&b.path))
         });
 
-        VaultGraph { nodes, edges }
+        let idx_by_path: HashMap<&str, usize> = nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.path.as_str(), i))
+            .collect();
+
+        let mut edges = Vec::new();
+        let mut edge_pairs = Vec::new();
+        for (s, t) in &all_edges {
+            if let (Some(&si), Some(&ti)) =
+                (idx_by_path.get(s.as_str()), idx_by_path.get(t.as_str()))
+            {
+                if si == ti {
+                    continue;
+                }
+                if opts.compact {
+                    edge_pairs.push([si, ti]);
+                } else {
+                    edges.push(GraphEdge {
+                        source: s.clone(),
+                        target: t.clone(),
+                    });
+                }
+            }
+        }
+
+        VaultGraph {
+            nodes,
+            edges,
+            edge_pairs,
+            total_notes,
+            truncated,
+        }
     }
 }
 
-/// Find `needle` in `line` outside `[[...]]` links and inline `` `...` `` spans.
-fn find_plain_mention(line: &str, needle: &str, ascii_word_boundary: bool) -> Option<usize> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GraphDirection {
+    #[default]
+    Both,
+    Incoming,
+    Outgoing,
+}
+
+#[derive(Debug, Clone)]
+pub struct GraphOptions {
+    pub focus_path: Option<String>,
+    pub depth: usize,
+    pub direction: GraphDirection,
+    pub compact: bool,
+    pub max_nodes: usize,
+    pub include_orphans: bool,
+    pub include_unresolved: bool,
+    pub include_attachments: bool,
+    pub include_sessions: bool,
+    pub allowed_paths: Option<HashSet<String>>,
+}
+
+impl Default for GraphOptions {
+    fn default() -> Self {
+        Self {
+            focus_path: None,
+            depth: 1,
+            direction: GraphDirection::Both,
+            compact: false,
+            max_nodes: 160,
+            include_orphans: true,
+            include_unresolved: false,
+            include_attachments: false,
+            include_sessions: false,
+            allowed_paths: None,
+        }
+    }
+}
+
+/// Prefer YAML frontmatter `created` / `created_at` / `date` over filesystem `created_at`
+/// (which often resets to `mtime` after copying or syncing a vault on Linux/Windows).
+fn preferred_note_created_ms(note: &IndexedNote) -> i64 {
+    for key in ["created", "created_at", "createdAt", "date"] {
+        if let Some(val) = note.properties.get(key) {
+            if let Some(ms) = parse_yaml_timestamp_ms(val) {
+                return ms;
+            }
+        }
+    }
+    if note.meta.created_at > 0 {
+        note.meta.created_at
+    } else {
+        note.meta.updated_at
+    }
+}
+
+fn parse_yaml_timestamp_ms(v: &Value) -> Option<i64> {
+    if let Some(n) = v.as_i64() {
+        if n > 1_000_000_000_000 {
+            return Some(n);
+        }
+        if n > 1_000_000_000 {
+            return Some(n * 1000);
+        }
+        return None;
+    }
+    let s = v.as_str()?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+        return Some(dt.timestamp_millis());
+    }
+    let date_prefix = s.get(..10).unwrap_or(s);
+    for fmt in ["%Y-%m-%d", "%Y/%m/%d"] {
+        if let Ok(d) = chrono::NaiveDate::parse_from_str(date_prefix, fmt) {
+            if let Some(dt) = d.and_hms_opt(0, 0, 0) {
+                return Some(dt.and_utc().timestamp_millis());
+            }
+        }
+    }
+    None
+}
+
+fn build_line_mask(line: &str) -> Vec<bool> {
     let bytes = line.as_bytes();
     let mut masked = vec![false; bytes.len()];
     let mut i = 0;
@@ -1155,6 +1898,13 @@ fn find_plain_mention(line: &str, needle: &str, ascii_word_boundary: bool) -> Op
         }
         i += 1;
     }
+    masked
+}
+
+/// Find `needle` in `line` outside `[[...]]` links and inline `` `...` `` spans.
+fn find_plain_mention(line: &str, needle: &str, ascii_word_boundary: bool) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let masked = build_line_mask(line);
 
     let mut search_from = 0;
     while let Some(rel) = line[search_from..].find(needle) {
@@ -1261,12 +2011,7 @@ fn walk_vault_dir(
                 idx,
             )?;
         } else if ft.is_file() && is_note_file_name(&name) {
-            let is_nb = crate::notebook::is_notebook_path(&name);
-            let max_bytes = if is_nb {
-                crate::notebook::MAX_NOTEBOOK_BYTES
-            } else {
-                MAX_NOTE_BYTES
-            };
+            let max_bytes = max_bytes_for_note_path(&name);
             let Ok(md) = entry.metadata() else { continue };
             if md.len() as usize > max_bytes {
                 continue;
@@ -1352,11 +2097,7 @@ fn walk_fingerprint(
             }
             walk_fingerprint(canon_root, &path, attachment_folder, in_trash, fp);
         } else if ft.is_file() && is_note_file_name(&name) {
-            let max_bytes = if crate::notebook::is_notebook_path(&name) {
-                crate::notebook::MAX_NOTEBOOK_BYTES
-            } else {
-                MAX_NOTE_BYTES
-            };
+            let max_bytes = max_bytes_for_note_path(&name);
             let Ok(md) = entry.metadata() else { continue };
             if md.len() as usize > max_bytes {
                 continue;
@@ -1369,7 +2110,7 @@ fn walk_fingerprint(
     }
 }
 
-/// Dispatch indexing for `.md` Markdown notes, `.ipynb` Jupyter notebooks, or `.html` artifacts.
+/// Dispatch indexing for `.md` Markdown notes, `.ipynb` Jupyter notebooks, `.html` artifacts, or `.canvas` boards.
 pub fn index_note_from_raw(
     vault_id: &str,
     rel_path: &str,
@@ -1381,6 +2122,8 @@ pub fn index_note_from_raw(
         crate::notebook::index_notebook_from_raw(vault_id, rel_path, raw, md, in_trash)
     } else if crate::html::is_html_path(rel_path) {
         crate::html::index_html_from_raw(vault_id, rel_path, raw, md, in_trash)
+    } else if crate::canvas::is_canvas_path(rel_path) {
+        crate::canvas::index_canvas_from_raw(vault_id, rel_path, raw, md, in_trash)
     } else {
         index_from_raw(vault_id, rel_path, raw, md, in_trash)
     }
@@ -1446,10 +2189,22 @@ pub fn index_from_raw_with_times(
             tags.push(t);
         }
     }
+    let aliases = prop_aliases(&doc.properties);
+    let aliases_lower: Vec<String> = aliases.iter().map(|a| nfc_lower(a)).collect();
 
     let (checks_done, checks_total) = count_checks(&doc.body);
     let outline = parse_outline(&doc.body, doc.frontmatter_lines);
-    let outlinks = parse_wikilinks(&doc.body, doc.frontmatter_lines);
+    let blocks = parse_blocks(&doc.body, doc.frontmatter_lines);
+    let mut link_pairs = parse_frontmatter_wikilinks(raw, &doc.properties, doc.frontmatter_lines);
+    link_pairs.extend(parse_wikilinks_with_contexts(&doc.body, doc.frontmatter_lines));
+    let mut outlinks = Vec::with_capacity(link_pairs.len());
+    let mut outlink_contexts = Vec::with_capacity(link_pairs.len());
+    for (ol, snip, ctx) in link_pairs {
+        outlinks.push(ol);
+        outlink_contexts.push((snip, ctx));
+    }
+    let external_links = parse_external_links(raw, &doc.body, &doc.properties, doc.frontmatter_lines);
+    let attachments = crate::markdown::parse_attachment_refs(&doc.body);
     let excerpt = make_excerpt(&doc.body, 160);
 
     let meta = NoteMeta {
@@ -1464,6 +2219,7 @@ pub fn index_from_raw_with_times(
         due,
         pinned,
         tags,
+        aliases,
         checks_done,
         checks_total,
         created_at,
@@ -1482,10 +2238,15 @@ pub fn index_from_raw_with_times(
         meta,
         properties: doc.properties,
         outline,
+        blocks,
         outlinks,
+        outlink_contexts,
+        external_links,
+        attachments,
         frontmatter_lines: doc.frontmatter_lines,
         body_lower: nfc_lower(&doc.body),
         title_lower: nfc_lower(&title),
+        aliases_lower,
         raw_len: size_bytes,
         mtime_ms: updated_at,
     }
@@ -2541,6 +3302,247 @@ pub fn resolve_existing_image_asset(
         "notes.assetNotFound",
         format!("Image asset not found: {asset_ref}"),
     ));
+}
+
+/// True when `path` ends with a supported media extension (raster image, SVG, PDF, audio, or video).
+pub fn is_supported_media_ext(path: &str) -> bool {
+    let low = path.trim().to_ascii_lowercase();
+    [
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".pdf", ".mp3", ".wav", ".m4a", ".ogg",
+        ".flac", ".mp4", ".webm", ".mov",
+    ]
+    .iter()
+    .any(|ext| low.ends_with(ext))
+}
+
+fn classify_media_ext(path: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    let low = path.trim().to_ascii_lowercase();
+    let ext = low.rsplit_once('.')?.1;
+    match ext {
+        "png" => Some(("image/png", "png", "image")),
+        "jpg" | "jpeg" => Some(("image/jpeg", "jpg", "image")),
+        "gif" => Some(("image/gif", "gif", "image")),
+        "webp" => Some(("image/webp", "webp", "image")),
+        "svg" => Some(("image/svg+xml", "svg", "image")),
+        "pdf" => Some(("application/pdf", "pdf", "pdf")),
+        "mp3" => Some(("audio/mpeg", "mp3", "audio")),
+        "wav" => Some(("audio/wav", "wav", "audio")),
+        "m4a" => Some(("audio/mp4", "m4a", "audio")),
+        "ogg" => Some(("audio/ogg", "ogg", "audio")),
+        "flac" => Some(("audio/flac", "flac", "audio")),
+        "mp4" => Some(("video/mp4", "mp4", "video")),
+        "webm" => Some(("video/webm", "webm", "video")),
+        "mov" => Some(("video/quicktime", "mov", "video")),
+        _ => None,
+    }
+}
+
+/// Validate magic bytes / SVG header for vault media assets (images, safe SVG, PDF, audio, video).
+pub fn detect_media_mime(
+    filename_hint: &str,
+    head: &[u8],
+) -> Option<(&'static str, &'static str, &'static str)> {
+    if let Some((mime, ext)) = detect_image_mime(head) {
+        return Some((mime, ext, "image"));
+    }
+    if head.len() >= 5 && head.starts_with(b"%PDF-") {
+        return Some(("application/pdf", "pdf", "pdf"));
+    }
+    if head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WAVE" {
+        return Some(("audio/wav", "wav", "audio"));
+    }
+    if head.len() >= 4 && head.starts_with(b"OggS") {
+        return Some(("audio/ogg", "ogg", "audio"));
+    }
+    if head.len() >= 4 && head.starts_with(b"fLaC") {
+        return Some(("audio/flac", "flac", "audio"));
+    }
+    if head.len() >= 4 && head.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        return Some(("video/webm", "webm", "video"));
+    }
+    if head.len() >= 12 && &head[4..8] == b"ftyp" {
+        let low = filename_hint.trim().to_ascii_lowercase();
+        if low.ends_with(".m4a") || &head[8..12] == b"M4A " {
+            return Some(("audio/mp4", "m4a", "audio"));
+        }
+        if low.ends_with(".mov") || &head[8..12] == b"qt  " {
+            return Some(("video/quicktime", "mov", "video"));
+        }
+        return Some(("video/mp4", "mp4", "video"));
+    }
+    if head.len() >= 3
+        && (head.starts_with(b"ID3") || (head[0] == 0xFF && (head[1] & 0xE0) == 0xE0))
+        && filename_hint.trim().to_ascii_lowercase().ends_with(".mp3")
+    {
+        return Some(("audio/mpeg", "mp3", "audio"));
+    }
+    if filename_hint.trim().to_ascii_lowercase().ends_with(".svg") && !head.contains(&0) {
+        let valid_text = match std::str::from_utf8(head) {
+            Ok(s) => Some(s),
+            Err(e) if e.error_len().is_none() && e.valid_up_to() > 0 => {
+                std::str::from_utf8(&head[..e.valid_up_to()]).ok()
+            }
+            Err(_) => None,
+        };
+        if let Some(text) = valid_text {
+            let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+            let low = trimmed.to_ascii_lowercase();
+            if low.starts_with("<svg")
+                || ((low.starts_with("<?xml")
+                    || low.starts_with("<!--")
+                    || low.starts_with("<!doctype svg"))
+                    && low.contains("<svg"))
+            {
+                return Some(("image/svg+xml", "svg", "image"));
+            }
+        }
+    }
+    None
+}
+
+/// Resolve an existing vault media asset (image / SVG / PDF / audio / video) without loading the
+/// entire file into RAM. Returns `(canonical_rel, full_path, size_bytes, mime_type, preview_kind, etag)`.
+pub fn resolve_existing_media_asset(
+    vault: &VaultConfig,
+    note_path: Option<&str>,
+    asset_ref: &str,
+) -> Result<(String, PathBuf, u64, String, &'static str, String)> {
+    use std::io::Read as _;
+    let root = Path::new(&vault.root_path);
+    let candidates = asset_candidates(vault, note_path, asset_ref);
+
+    for cand in candidates {
+        let Some((_, _, ext_kind)) = classify_media_ext(&cand) else {
+            continue;
+        };
+        if let Ok(full) = resolve_in_vault(root, &cand, false) {
+            if full.is_file() {
+                let md = std::fs::metadata(&full)?;
+                let size_bytes = md.len();
+                let is_svg = cand.to_ascii_lowercase().ends_with(".svg");
+                let max_bytes = if is_svg {
+                    MAX_SVG_ASSET_BYTES
+                } else if ext_kind == "image" {
+                    MAX_ASSET_BYTES as u64
+                } else {
+                    MAX_MEDIA_ASSET_BYTES
+                };
+                if size_bytes == 0 || size_bytes > max_bytes {
+                    bail!(AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "notes.assetTooLarge",
+                        format!("Asset size exceeds limit ({} MiB)", max_bytes / (1024 * 1024)),
+                    ));
+                }
+                let mut f = std::fs::File::open(&full)?;
+                let mut head = Vec::with_capacity(4096.min(size_bytes as usize));
+                (&mut f).take(4096).read_to_end(&mut head)?;
+                let Some((mime, _, kind)) = detect_media_mime(&cand, &head) else {
+                    bail!(AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "notes.unsupportedMedia",
+                        format!("Unsupported or corrupted media file: {cand}"),
+                    ));
+                };
+                if kind != ext_kind {
+                    bail!(AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "notes.unsupportedMedia",
+                        format!("File content does not match extension: {cand}"),
+                    ));
+                }
+                let mtime_ns = md
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let etag = format!("{size_bytes:x}-{mtime_ns:x}");
+                return Ok((cand, full, size_bytes, mime.to_string(), kind, etag));
+            }
+        }
+    }
+    bail!(AppError::coded(
+        error_codes::NOT_FOUND,
+        "notes.assetNotFound",
+        format!("Media asset not found: {asset_ref}"),
+    ));
+}
+
+/// Read a bounded byte slice (`<= MAX_ASSET_CHUNK_BYTES`) from a validated vault media file.
+pub fn read_asset_chunk(full_path: &Path, offset: u64, length: usize) -> Result<(Vec<u8>, u64, bool)> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut f = std::fs::File::open(full_path)?;
+    let total = f.metadata()?.len();
+    if offset >= total {
+        return Ok((Vec::new(), total, true));
+    }
+    let want = length.clamp(1, MAX_ASSET_CHUNK_BYTES) as u64;
+    let remaining = total.saturating_sub(offset);
+    let to_read = want.min(remaining) as usize;
+    f.seek(SeekFrom::Start(offset))?;
+    let mut buf = vec![0u8; to_read];
+    let mut read_total = 0usize;
+    while read_total < to_read {
+        let n = f.read(&mut buf[read_total..])?;
+        if n == 0 {
+            break;
+        }
+        read_total += n;
+    }
+    buf.truncate(read_total);
+    let eof = offset + read_total as u64 >= total;
+    Ok((buf, total, eof))
+}
+
+/// Save a pasted/dropped media attachment (image, SVG, PDF, audio, or video) inside the vault's attachment folder.
+pub fn save_media_asset(
+    vault: &VaultConfig,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<(String, String, &'static str)> {
+    if bytes.is_empty() || bytes.len() > MAX_ASSET_BYTES {
+        bail!(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "notes.assetTooLarge",
+            "Attachment size must be between 1 byte and 15 MiB",
+        ));
+    }
+    let head = &bytes[..bytes.len().min(4096)];
+    let Some((mime, ext, kind)) = detect_media_mime(filename, head) else {
+        bail!(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "notes.unsupportedMedia",
+            "Unsupported media file type",
+        ));
+    };
+    if ext == "svg" && bytes.len() as u64 > MAX_SVG_ASSET_BYTES {
+        bail!(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "notes.assetTooLarge",
+            "SVG asset exceeds 2 MiB limit",
+        ));
+    }
+    let folder = normalize_folder(&vault.attachment_folder).unwrap_or_else(|_| "attachments".into());
+    let is_excalidraw = ext == "png" && filename.to_ascii_lowercase().ends_with(".excalidraw.png");
+    let stem = if is_excalidraw {
+        &filename[..filename.len() - ".excalidraw.png".len()]
+    } else {
+        filename.rsplit_once('.').map(|(s, _)| s).unwrap_or(filename)
+    };
+    let safe_stem = sanitize_filename(stem);
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let short = &uuid::Uuid::new_v4().to_string()[..6];
+    let full_ext = if is_excalidraw { "excalidraw.png" } else { ext };
+    let fname = format!("{safe_stem}-{stamp}-{short}.{full_ext}");
+    let rel = if folder.is_empty() {
+        fname
+    } else {
+        format!("{folder}/{fname}")
+    };
+    let full = resolve_in_vault(Path::new(&vault.root_path), &rel, false)?;
+    atomic_write(&full, bytes)?;
+    Ok((rel, mime.to_string(), kind))
 }
 
 /// Read an image asset inside the vault (supports vault-relative path, note-relative `../` path, or Obsidian basename lookup).

@@ -174,21 +174,31 @@ export function NoteQuickSwitcherHost() {
           />
         </div>
         <div className="nqs-list">
-          {items.map((n, i) => (
-            <button
-              key={`${n.vaultId}:${n.path}`}
-              className={`nqs-row ${idx === i ? 'sel' : ''}`}
-              onMouseEnter={() => setIdx(i)}
-              onClick={() => void runSelection(i)}
-            >
-              <Icon name="note" size={14} />
-              <div className="nqs-row-main">
-                <div className="nqs-row-title truncate">{n.title}</div>
-                <div className="nqs-row-path truncate">{n.path}</div>
-              </div>
-              {n.status && <span className={`note-st-pill st-${n.status}`}>{statusLabel(n.status)}</span>}
-            </button>
-          ))}
+          {items.map((n, i) => {
+            const qLow = trimmedQuery.toLowerCase();
+            const matchedAlias =
+              qLow && n.aliases?.length
+                ? n.aliases.find((a) => a.toLowerCase().includes(qLow)) ?? null
+                : n.aliases?.[0] ?? null;
+            return (
+              <button
+                key={`${n.vaultId}:${n.path}`}
+                className={`nqs-row ${idx === i ? 'sel' : ''}`}
+                onMouseEnter={() => setIdx(i)}
+                onClick={() => void runSelection(i)}
+              >
+                <Icon name="note" size={14} />
+                <div className="nqs-row-main">
+                  <div className="nqs-row-title-line">
+                    <span className="nqs-row-title truncate">{n.title}</span>
+                    {matchedAlias && <span className="nqs-alias-badge truncate">{matchedAlias}</span>}
+                  </div>
+                  <div className="nqs-row-path truncate">{n.path}</div>
+                </div>
+                {n.status && <span className={`note-st-pill st-${n.status}`}>{statusLabel(n.status)}</span>}
+              </button>
+            );
+          })}
           {canCreate && (
             <button
               className={`nqs-row nqs-create ${idx === items.length ? 'sel' : ''}`}

@@ -4,29 +4,38 @@ import {
   notesCall,
   pickLocalFolder,
   refreshNotesBootstrap,
+  type AssetStreamInfo,
   type BacklinkHit,
   type NoteDetail,
   type NoteHistoryEntry,
   type NoteMeta,
   type NotesListResult,
+  type OutgoingUnlinkedHit,
   type VaultConfig,
 } from '../../../notes';
 import { errorToast, toast } from '../../../store';
 import { askConfirm, askText } from '../../Overlay';
 import type { NoteDocumentPaneHandle } from '../NoteDocumentPane';
 import { listDraftsForVault, updateDraft } from '../noteDrafts';
+import {
+  formatWikilinkForTerm,
+  parseWikilinkTarget,
+  replacePlainTermInLine,
+  resolveNoteMetaByTarget,
+} from '../noteLinks';
 import { computeMovedNotePath, type NotesNavMode, type NoteTreeFolder } from '../noteNav';
 import {
   isTrashNotePath,
+  makePdfTabPath,
   pruneClosedTabsOnDelete,
   pruneHistoryOnDelete,
   prunePersistedVaultTrash,
   pruneTabsOnDelete,
-  replacePlainMentionInLine,
   type NoteHistoryStack,
   type NotePaneId,
   type NoteTab,
 } from '../noteWorkspace';
+import { parsePdfFragment } from '../pdf/pdfFragment';
 import { writeWorkspaceState, type ScopeFilter } from './workspaceState';
 
 const t = getT('notes');
@@ -55,7 +64,19 @@ export function useNoteActions(opts: {
   secondaryPaneRef: RefObject<NoteDocumentPaneHandle | null>;
   loadList: (refresh?: boolean) => Promise<void>;
   registerLocalNote: (meta: NoteMeta) => void;
-  openNote: (path: string, openOpts?: { newTab?: boolean; pane?: NotePaneId; skipHistory?: boolean; inSplit?: boolean }) => void;
+  openNote: (
+    path: string,
+    openOpts?: {
+      newTab?: boolean;
+      pane?: NotePaneId;
+      skipHistory?: boolean;
+      inSplit?: boolean;
+      jumpLine?: number;
+      jumpHeading?: string;
+      jumpBlockId?: string;
+      pdfFragment?: string;
+    },
+  ) => void;
   expandFolderPath: (folderPath: string) => void;
   propagatePathRename: (fromPath: string, toPath: string, isFolder: boolean, nextMeta?: NoteMeta) => void;
   hydrateVaultState: (nextVid: string, explicitPath?: string) => void;
@@ -343,52 +364,90 @@ export function useNoteActions(opts: {
   };
 
   const handleOpenWikilink = async (target: string, linkOpts?: { newTab?: boolean }, pane?: NotePaneId) => {
-    const rawTarget = target.trim();
-    if (!rawTarget) return;
-    const hashIdx = rawTarget.indexOf('#');
-    const pageTarget = (hashIdx >= 0 ? rawTarget.slice(0, hashIdx) : rawTarget).trim();
-    if (!pageTarget) return;
-    const clean = pageTarget.toLowerCase();
-    const cleanNoMd = clean.replace(/\.md$/, '');
-    const paneDetail =
-      pane === 'secondary' ? opts.secondaryDetail : pane === 'primary' ? opts.primaryDetail : opts.activeDetail;
+    const parsed = parseWikilinkTarget(target);
+    const targetPaneRef = pane === 'secondary' ? opts.secondaryPaneRef : opts.primaryPaneRef;
 
-    const resolvedOutlink = paneDetail?.outlinks.find((o) => {
-      if (!o.resolvedPath) return false;
-      const ot = o.target.split('#')[0].trim().toLowerCase();
-      return ot === clean || ot.replace(/\.md$/, '') === cleanNoMd;
-    });
-    if (resolvedOutlink?.resolvedPath) {
-      opts.openNote(resolvedOutlink.resolvedPath, { newTab: linkOpts?.newTab, pane });
+    // Same-page anchor (`[[#Heading]]` or `[[#^block-id]]`)
+    if (!parsed.pageTarget) {
+      if (parsed.heading || parsed.blockId) {
+        targetPaneRef.current?.jumpTo({ heading: parsed.heading, blockId: parsed.blockId });
+      }
       return;
     }
 
-    const matchIn = (notes: readonly NoteMeta[]) =>
-      notes.find(
-        (n) =>
-          !n.inTrash &&
-          (n.title.toLowerCase() === clean ||
-            n.path.toLowerCase() === clean ||
-            n.path.toLowerCase().replace(/\.md$/, '') === cleanNoMd),
-      );
+    const paneDetail =
+      pane === 'secondary' ? opts.secondaryDetail : pane === 'primary' ? opts.primaryDetail : opts.activeDetail;
+
+    // PDF wikilink (`[[papers/arch.pdf#page=3&selection=...]]`): open directly in isolated PDF.js tab
+    if (/\.pdf$/i.test(parsed.pageTarget)) {
+      const hashIdx = target.indexOf('#');
+      const rawFrag = hashIdx >= 0 ? target.slice(hashIdx + 1).trim() : '';
+      const parsedPdf = parsePdfFragment(rawFrag);
+      let canonicalRel = parsed.pageTarget.replace(/\\/g, '/').replace(/^\/+/, '');
+      try {
+        const info = await notesCall<AssetStreamInfo>(
+          'notes.assetStream',
+          {
+            vaultId: opts.vaultId,
+            relPath: parsed.pageTarget,
+            notePath: paneDetail?.meta.path,
+            httpStream: false,
+          },
+          opts.src,
+        );
+        if (info?.relPath) canonicalRel = info.relPath;
+      } catch {
+        // Fall back to normalized target path; PdfSandboxView will surface error if missing
+      }
+      opts.openNote(makePdfTabPath(canonicalRel), {
+        newTab: true,
+        pane,
+        jumpLine: parsedPdf.page,
+        pdfFragment: rawFrag || undefined,
+      });
+      return;
+    }
+
     let pool = opts.vaultAllNotes;
-    let hit = matchIn(pool);
+    let hit = resolveNoteMetaByTarget(parsed.pageTarget, pool, paneDetail?.outlinks);
     if (!hit && (!opts.vaultIndex || opts.vaultIndex.src !== opts.src || opts.vaultIndex.vaultId !== opts.vaultId)) {
       try {
         const fresh = await notesCall<NotesListResult>('notes.list', { vaultId: opts.vaultId, sort: 'updated' }, opts.src);
         pool = fresh.notes;
-        hit = matchIn(pool);
+        hit = resolveNoteMetaByTarget(parsed.pageTarget, pool, paneDetail?.outlinks);
       } catch {
         // Proceed to creation only if lookup failed
       }
     }
     if (hit) {
-      opts.openNote(hit.path, { newTab: linkOpts?.newTab, pane });
+      opts.openNote(hit.path, {
+        newTab: linkOpts?.newTab,
+        pane,
+        jumpHeading: parsed.heading,
+        jumpBlockId: parsed.blockId,
+      });
+      return;
+    }
+
+    // Fallback to backend-resolved outlink path even if list index is momentarily stale
+    const resolvedOutlink = paneDetail?.outlinks.find((o) => {
+      if (!o.resolvedPath) return false;
+      const ot = parseWikilinkTarget(o.target).pageTarget.toLowerCase();
+      const pt = parsed.pageTarget.toLowerCase();
+      return ot === pt || ot.replace(/\.md$/i, '') === pt.replace(/\.md$/i, '');
+    });
+    if (resolvedOutlink?.resolvedPath) {
+      opts.openNote(resolvedOutlink.resolvedPath, {
+        newTab: linkOpts?.newTab,
+        pane,
+        jumpHeading: parsed.heading,
+        jumpBlockId: parsed.blockId,
+      });
       return;
     }
 
     try {
-      const normalized = pageTarget.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').replace(/\.md$/i, '');
+      const normalized = parsed.pageTarget.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').replace(/\.md$/i, '');
       const slashIdx = normalized.lastIndexOf('/');
       const folder = slashIdx > 0 ? normalized.slice(0, slashIdx) : undefined;
       const title = slashIdx >= 0 ? normalized.slice(slashIdx + 1).trim() : normalized;
@@ -399,7 +458,12 @@ export function useNoteActions(opts: {
         opts.src,
       );
       opts.registerLocalNote(res.note.meta);
-      opts.openNote(res.note.meta.path, { newTab: linkOpts?.newTab, pane });
+      opts.openNote(res.note.meta.path, {
+        newTab: linkOpts?.newTab,
+        pane,
+        jumpHeading: parsed.heading,
+        jumpBlockId: parsed.blockId,
+      });
     } catch (e) {
       errorToast(e);
     }
@@ -407,16 +471,23 @@ export function useNoteActions(opts: {
 
   const handleLinkUnlinkedMention = async (hit: BacklinkHit) => {
     if (!opts.activeDetail) return;
+    if (!/\.md$/i.test(hit.sourcePath)) return;
     const title = opts.activeDetail.meta.title;
+    const term = hit.matchedTerm?.trim() || title;
+    const replacement = formatWikilinkForTerm(title, term);
     try {
       await Promise.all([
         opts.primaryPaneRef.current?.flushPendingSaveAsync(),
         opts.secondaryPaneRef.current?.flushPendingSaveAsync(),
       ]);
-      const srcNote = await notesCall<NoteDetail>('notes.get', { vaultId: opts.vaultId, path: hit.sourcePath }, opts.src);
+      const srcNote = await notesCall<NoteDetail>(
+        'notes.get',
+        { vaultId: opts.vaultId, path: hit.sourcePath, includeUnlinkedMentions: false },
+        opts.src,
+      );
       const lines = srcNote.raw.split('\n');
       const idx = Math.max(0, Math.min(lines.length - 1, hit.line - 1));
-      const replaced = replacePlainMentionInLine(lines[idx], title);
+      const replaced = replacePlainTermInLine(lines[idx], term, replacement);
       if (replaced === null) {
         toast(t('noUnlinkedMentions'));
         return;
@@ -428,6 +499,42 @@ export function useNoteActions(opts: {
         opts.src,
       );
       toast(t('linkedMentionDone', { title: hit.sourceTitle }));
+      opts.primaryPaneRef.current?.reload(false);
+      opts.secondaryPaneRef.current?.reload(false);
+    } catch (e) {
+      errorToast(e);
+    }
+  };
+
+  const handleLinkOutgoingMention = async (hit: OutgoingUnlinkedHit) => {
+    const cur = opts.activeDetail;
+    if (!cur) return;
+    const term = hit.matchedTerm.trim() || hit.targetTitle;
+    const replacement = formatWikilinkForTerm(hit.targetTitle, term);
+    try {
+      await Promise.all([
+        opts.primaryPaneRef.current?.flushPendingSaveAsync(),
+        opts.secondaryPaneRef.current?.flushPendingSaveAsync(),
+      ]);
+      const latest = await notesCall<NoteDetail>(
+        'notes.get',
+        { vaultId: cur.meta.vaultId, path: cur.meta.path, includeUnlinkedMentions: false },
+        opts.src,
+      );
+      const lines = latest.raw.split('\n');
+      const idx = Math.max(0, Math.min(lines.length - 1, hit.line - 1));
+      const replaced = replacePlainTermInLine(lines[idx], term, replacement);
+      if (replaced === null) {
+        toast(t('noOutgoingUnlinkedMentions'));
+        return;
+      }
+      lines[idx] = replaced;
+      await notesCall(
+        'notes.save',
+        { vaultId: latest.meta.vaultId, path: latest.meta.path, raw: lines.join('\n'), expectedEtag: latest.meta.etag },
+        opts.src,
+      );
+      toast(t('linkedOutgoingMentionDone', { title: hit.targetTitle }));
       opts.primaryPaneRef.current?.reload(false);
       opts.secondaryPaneRef.current?.reload(false);
     } catch (e) {
@@ -541,6 +648,7 @@ export function useNoteActions(opts: {
     handleOpenDaily,
     handleOpenWikilink,
     handleLinkUnlinkedMention,
+    handleLinkOutgoingMention,
     handleMountVault,
     handleUnmountVault,
     handleExtractSelection,

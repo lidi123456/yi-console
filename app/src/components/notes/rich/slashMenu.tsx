@@ -1,9 +1,13 @@
 import type { Editor as TiptapEditor } from '@tiptap/core';
 import type { Dispatch, SetStateAction } from 'react';
 import { getT } from '../../../i18n';
-import type { NoteMeta } from '../../../notes';
 import type { WhiteboardPreset } from '../diagramTemplates';
-import { BADGE_WIKI, type FloatingMenuState, type RichNoteEditorProps, type SlashCmdItem } from './types';
+import {
+  type FloatingMenuState,
+  type RichNoteEditorProps,
+  type SlashCmdItem,
+  type WikiCompletionOption,
+} from './types';
 
 const t = getT('notes');
 
@@ -76,6 +80,15 @@ export function buildSlashItems(onAskAi?: () => void): SlashCmdItem[] {
       label: t('slashMath'),
       cmd: '/math',
       kw: 'math latex katex formula equation',
+    },
+    {
+      id: 'query',
+      section: 'media',
+      badge: '⌕',
+      badgeTone: 'diag',
+      label: t('slashQuery'),
+      cmd: '/query',
+      kw: 'query search live dynamic block filter task tag',
     },
     { id: 'hr', section: 'media', badge: '―', label: t('slashHr'), cmd: '/hr', kw: 'hr divider line' },
   ];
@@ -166,6 +179,14 @@ export function executeSlashCommand(
         ])
         .run();
       break;
+    case 'query':
+      chain
+        .insertContent([
+          { type: 'noteQuery', attrs: { query: 'task-todo:' } },
+          { type: 'paragraph' },
+        ])
+        .run();
+      break;
   }
 }
 
@@ -174,9 +195,9 @@ export interface FloatingCommandPopoversProps {
   menuIdx: number;
   setMenuIdx: Dispatch<SetStateAction<number>>;
   filteredSlash: SlashCmdItem[];
-  filteredWiki: NoteMeta[];
+  filteredWiki: WikiCompletionOption[];
   runSlashItem: (item: SlashCmdItem) => void;
-  runWikiItem: (note: NoteMeta) => void;
+  runWikiItem: (item: WikiCompletionOption) => void;
 }
 
 export function FloatingCommandPopovers({
@@ -243,7 +264,7 @@ export function FloatingCommandPopovers({
         </div>
       )}
 
-      {/* Compact `[[` Wikilink Quick-Picker Popover */}
+      {/* Compact `[[` Wikilink & Cascade `#` / `^` / `^^` Quick-Picker Popover */}
       {menu && menu.kind === 'wikilink' && filteredWiki.length > 0 && (
         <div
           className={`nw-slash-pop nw-wiki-pop ${menu.above ? 'is-above' : ''}`}
@@ -251,19 +272,29 @@ export function FloatingCommandPopovers({
           role="listbox"
           onMouseDown={(e) => e.preventDefault()}
         >
-          {filteredWiki.map((n, idx) => (
+          {filteredWiki.map((opt, idx) => (
             <button
-              key={n.path}
+              key={opt.key}
               type="button"
               role="option"
               aria-selected={idx === menuIdx}
               className={`nw-slash-item ${idx === menuIdx ? 'sel' : ''}`}
               onMouseEnter={() => setMenuIdx(idx)}
-              onClick={() => runWikiItem(n)}
+              onClick={() => runWikiItem(opt)}
             >
-              <span className="cm-ac-badge tone-link">{BADGE_WIKI}</span>
-              <span className="nw-slash-lbl">{n.title}</span>
-              <span className="nw-slash-cmd">{n.folder || n.path}</span>
+              <span
+                className={`cm-ac-badge ${
+                  opt.badgeTone === 'block'
+                    ? 'tone-diag'
+                    : opt.badgeTone === 'alias'
+                      ? 'tone-ai'
+                      : 'tone-link'
+                }`}
+              >
+                {opt.badge}
+              </span>
+              <span className="nw-slash-lbl">{opt.label}</span>
+              {opt.hint && <span className="nw-slash-cmd">{opt.hint}</span>}
             </button>
           ))}
         </div>

@@ -12,7 +12,7 @@ export interface NoteArtifactCardMeta {
   vaultId: string;
   path: string;
   title: string;
-  docKind: 'markdown' | 'notebook' | 'html';
+  docKind: 'markdown' | 'notebook' | 'html' | 'canvas';
   artifactType?: string;
   noteUrl: string;
   action: string;
@@ -123,6 +123,8 @@ export interface LocalVaultEntry {
 export const NOTE_ARTIFACT_WRITE_ACTIONS: ReadonlySet<string> = new Set([
   'create_artifact',
   'create_html',
+  'create_canvas',
+  'patch_canvas',
   'create',
   'create_notebook',
   'update_notebook',
@@ -196,7 +198,7 @@ export function isHtmlNotePath(relPath: string): boolean {
 export function noteTitleFromPath(relPath: string): string {
   const clean = relPath.replace(/\\/g, '/').replace(/\/+$/, '');
   const base = clean.split('/').pop() ?? clean;
-  return base.replace(/\.(md|ipynb|html?)$/i, '') || base;
+  return base.replace(/\.(md|ipynb|html?|canvas)$/i, '') || base;
 }
 
 /** Normalize and strictly validate a vault-relative path, rejecting traversal, empty segments, drive prefixes, and null bytes. */
@@ -370,14 +372,18 @@ function resolveDocKind(
   relPath: string,
   action: string,
   inputArgs?: Record<string, unknown>,
-): 'markdown' | 'notebook' | 'html' {
+): 'markdown' | 'notebook' | 'html' | 'canvas' {
   if (rawKind === 'notebook') return 'notebook';
   if (rawKind === 'html') return 'html';
+  if (rawKind === 'canvas') return 'canvas';
   if (rawKind === 'markdown') return 'markdown';
   if (isNotebookNotePath(relPath) || action === 'create_notebook' || action === 'update_notebook') {
     return 'notebook';
   }
   const fmt = strField(inputArgs, 'format').toLowerCase();
+  if (/\.canvas$/i.test(relPath) || action === 'create_canvas' || action === 'patch_canvas' || fmt === 'canvas') {
+    return 'canvas';
+  }
   if (isHtmlNotePath(relPath) || action === 'create_html' || fmt === 'html' || fmt === 'htm') {
     return 'html';
   }

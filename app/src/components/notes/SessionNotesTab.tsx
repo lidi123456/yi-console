@@ -24,6 +24,7 @@ import { noteTabPath } from '../../noteTabPath';
 import { errorToast, getState, navigate, openFileInPanel, toast, useStore } from '../../store';
 import { ChatMarkdown } from '../ChatMarkdown';
 import { Icon } from '../Icon';
+import { parseCanvasJson } from '../canvas/canvasModel';
 import { notebookToMarkdown, parseNotebook, type NotebookOutputRef } from '../notebook/nbModel';
 import { openMenu } from '../Overlay';
 import { capHtmlContextText } from './noteCopilotContext';
@@ -39,6 +40,10 @@ function isNotebookPath(path: string | undefined): boolean {
 
 function isHtmlPath(path: string | undefined): boolean {
   return Boolean(path && /\.html?$/i.test(path.trim()));
+}
+
+function isCanvasPath(path: string | undefined): boolean {
+  return Boolean(path && /\.canvas$/i.test(path.trim()));
 }
 
 interface LinkedEntry {
@@ -167,7 +172,14 @@ export function SessionNotesTab({ hostId, sessionId, projectName }: SessionNotes
         e,
         res.notes.slice(0, 12).map((n) => ({
           label: n.title,
-          icon: n.docKind === 'notebook' || isNotebookPath(n.path) ? 'book' : 'note',
+          icon:
+            n.docKind === 'notebook' || isNotebookPath(n.path)
+              ? 'book'
+              : n.docKind === 'html' || isHtmlPath(n.path)
+                ? 'globe'
+                : n.docKind === 'canvas' || isCanvasPath(n.path)
+                  ? 'layers'
+                  : 'note',
           run: async () => {
             await notesCall('notes.links.add', {
               vaultId: n.vaultId,
@@ -231,10 +243,16 @@ export function SessionNotesTab({ hostId, sessionId, projectName }: SessionNotes
   const activeIsHtml = Boolean(
     activeDetail && !activeIsNotebook && (activeDetail.meta.docKind === 'html' || isHtmlPath(activeDetail.meta.path)),
   );
+  const activeIsCanvas = Boolean(
+    activeDetail &&
+      !activeIsNotebook &&
+      !activeIsHtml &&
+      (activeDetail.meta.docKind === 'canvas' || isCanvasPath(activeDetail.meta.path)),
+  );
 
   // Extract checkbox lines from Markdown activeDetail for interactive acceptance checklist
   const checkboxes: { line: number; checked: boolean; text: string }[] = [];
-  if (activeDetail && !activeIsNotebook && !activeIsHtml) {
+  if (activeDetail && !activeIsNotebook && !activeIsHtml && !activeIsCanvas) {
     const bodyLines = activeDetail.body.split(/\r?\n/);
     let inFence = false;
     for (let i = 0; i < bodyLines.length; i++) {
@@ -264,6 +282,8 @@ export function SessionNotesTab({ hostId, sessionId, projectName }: SessionNotes
       }
     } else if (activeIsHtml) {
       content = capHtmlContextText(activeDetail.raw || '');
+    } else if (activeIsCanvas) {
+      content = (activeDetail.raw || '').slice(0, 24_000);
     }
     addContextRefToChat(sessionId, {
       kind: 'note',
@@ -312,6 +332,7 @@ export function SessionNotesTab({ hostId, sessionId, projectName }: SessionNotes
               {items.map((it) => {
                 const isNb = it.note?.docKind === 'notebook' || isNotebookPath(it.link.relPath);
                 const isHtml = !isNb && (it.note?.docKind === 'html' || isHtmlPath(it.link.relPath));
+                const isCanvas = !isNb && !isHtml && (it.note?.docKind === 'canvas' || isCanvasPath(it.link.relPath));
                 const isActive =
                   activeDetail?.meta.vaultId === it.link.vaultId &&
                   activeDetail?.meta.path === it.link.relPath;
@@ -321,7 +342,7 @@ export function SessionNotesTab({ hostId, sessionId, projectName }: SessionNotes
                     className={`sn-pill ${isActive ? 'active' : ''}`}
                     onClick={() => void handleSelectLinkedNote(it)}
                   >
-                    <Icon name={isNb ? 'book' : isHtml ? 'globe' : 'note'} size={11} />
+                    <Icon name={isNb ? 'book' : isHtml ? 'globe' : isCanvas ? 'layers' : 'note'} size={11} />
                     <span className="truncate">{it.note?.title ?? it.link.relPath}</span>
                   </button>
                 );
@@ -334,38 +355,40 @@ export function SessionNotesTab({ hostId, sessionId, projectName }: SessionNotes
               <div className="sn-head">
                 <h4 className="sn-title">{activeDetail.meta.title}</h4>
                 <div className="sn-meta-row">
-                  <select
-                    className="np-select xs"
-                    value={activeDetail.meta.status ?? ''}
-                    onChange={async (e) => {
-                      const targetVault = activeDetail.meta.vaultId;
-                      const targetPath = activeDetail.meta.path;
-                      const val = (e.target.value || null) as NoteStatus | null;
-                      const res = await notesCall<{ note: NoteDetail }>('notes.save', {
-                        vaultId: targetVault,
-                        path: targetPath,
-                        properties: { status: val },
-                      }).catch((err) => {
-                        errorToast(err);
-                        return null;
-                      });
-                      if (
-                        res &&
-                        aliveRef.current &&
-                        activeDetailRef.current?.meta.vaultId === targetVault &&
-                        activeDetailRef.current?.meta.path === targetPath
-                      ) {
-                        activeDetailRef.current = res.note;
-                        setActiveDetail(res.note);
-                      }
-                    }}
-                  >
-                    <option value="">{t('statusNone')}</option>
-                    <option value="todo">{t('statusTodo')}</option>
-                    <option value="in_progress">{t('statusInProgress')}</option>
-                    <option value="in_review">{t('statusInReview')}</option>
-                    <option value="done">{t('statusDone')}</option>
-                  </select>
+                  {!activeIsCanvas && !activeIsHtml && !activeIsNotebook && (
+                    <select
+                      className="np-select xs"
+                      value={activeDetail.meta.status ?? ''}
+                      onChange={async (e) => {
+                        const targetVault = activeDetail.meta.vaultId;
+                        const targetPath = activeDetail.meta.path;
+                        const val = (e.target.value || null) as NoteStatus | null;
+                        const res = await notesCall<{ note: NoteDetail }>('notes.save', {
+                          vaultId: targetVault,
+                          path: targetPath,
+                          properties: { status: val },
+                        }).catch((err) => {
+                          errorToast(err);
+                          return null;
+                        });
+                        if (
+                          res &&
+                          aliveRef.current &&
+                          activeDetailRef.current?.meta.vaultId === targetVault &&
+                          activeDetailRef.current?.meta.path === targetPath
+                        ) {
+                          activeDetailRef.current = res.note;
+                          setActiveDetail(res.note);
+                        }
+                      }}
+                    >
+                      <option value="">{t('statusNone')}</option>
+                      <option value="todo">{t('statusTodo')}</option>
+                      <option value="in_progress">{t('statusInProgress')}</option>
+                      <option value="in_review">{t('statusInReview')}</option>
+                      <option value="done">{t('statusDone')}</option>
+                    </select>
+                  )}
                   {activeDetail.meta.checksTotal > 0 && (
                     <span className="nl-checks">
                       {t('checksProgress', {
@@ -461,6 +484,51 @@ export function SessionNotesTab({ hostId, sessionId, projectName }: SessionNotes
                   />
                   </Suspense>
                 </div>
+              ) : activeIsCanvas ? (
+                (() => {
+                  const parsedCanvas = parseCanvasJson(activeDetail.raw || '');
+                  const cNodes = parsedCanvas.doc.nodes;
+                  const cEdges = parsedCanvas.doc.edges;
+                  return (
+                    <div className="sn-preview sn-preview-canvas">
+                      <div className="sn-canvas-summary">
+                        <Icon name="layers" size={13} />
+                        <span>{t('canvasStats', { nodes: cNodes.length, edges: cEdges.length })}</span>
+                      </div>
+                      {cNodes.length > 0 ? (
+                        <div className="sn-canvas-list">
+                          {cNodes.slice(0, 8).map((cn) => {
+                            const label =
+                              cn.type === 'group'
+                                ? cn.label || t('canvasDefaultGroupLabel')
+                                : cn.type === 'file'
+                                  ? cn.file
+                                  : cn.type === 'link'
+                                    ? cn.url
+                                    : cn.text.split(/\r?\n/).find((l) => l.trim())?.replace(/^#+\s*/, '').trim() ||
+                                      t('canvasAddText');
+                            const ic =
+                              cn.type === 'group'
+                                ? 'layers'
+                                : cn.type === 'file'
+                                  ? 'note'
+                                  : cn.type === 'link'
+                                    ? 'link'
+                                    : 'text';
+                            return (
+                              <div key={cn.id} className="sn-canvas-item">
+                                <Icon name={ic} size={11} />
+                                <span className="truncate">{label}</span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        <div className="ncv-card-muted">{t('embedEmpty')}</div>
+                      )}
+                    </div>
+                  );
+                })()
               ) : (
                 <div className="sn-preview sn-preview-md" style={{ whiteSpace: 'normal' }}>
                   <ChatMarkdown text={activeDetail.body} ctx={mdCtx} embedMode="off" disableFullscreen />

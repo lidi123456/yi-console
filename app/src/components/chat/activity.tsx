@@ -276,6 +276,7 @@ function ChatArtifactCard({
   useLang();
   const isNb = meta.docKind === 'notebook';
   const isHtml = meta.docKind === 'html';
+  const isCanvas = meta.docKind === 'canvas';
   const badgeText = meta.pendingId
     ? t('artifactCardPending')
     : meta.artifactType
@@ -284,7 +285,9 @@ function ChatArtifactCard({
         ? t('artifactCardNotebook')
         : isHtml
           ? t('artifactCardHtml')
-          : null;
+          : isCanvas
+            ? t('artifactCardCanvas')
+            : null;
   const openRight = (e: React.MouseEvent) => {
     e.preventDefault();
     if ((e.metaKey || e.ctrlKey) || !hostId || !sessionId) {
@@ -299,7 +302,7 @@ function ChatArtifactCard({
   };
   return (
     <div
-      className={`chat-artifact-card${isNb ? ' is-notebook' : ''}${isHtml ? ' is-html' : ''}${meta.pendingId ? ' is-pending' : ''}`}
+      className={`chat-artifact-card${isNb ? ' is-notebook' : ''}${isHtml ? ' is-html' : ''}${isCanvas ? ' is-canvas' : ''}${meta.pendingId ? ' is-pending' : ''}`}
       role="button"
       tabIndex={0}
       title={hostId && sessionId ? `${meta.path} · ${t('artifactCardOpenSplit')}` : meta.path}
@@ -317,7 +320,7 @@ function ChatArtifactCard({
       }}
     >
       <span className="chat-artifact-ic" aria-hidden="true">
-        <Icon name={isNb ? 'code' : isHtml ? 'globe' : 'note'} size={15} />
+        <Icon name={isNb ? 'code' : isHtml ? 'globe' : isCanvas ? 'layers' : 'note'} size={15} />
       </span>
       <span className="chat-artifact-body">
         <span className="chat-artifact-head">

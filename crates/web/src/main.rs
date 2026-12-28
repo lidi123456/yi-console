@@ -518,7 +518,14 @@ async fn serve_file(mut s: TcpStream, dist: &Path, path: &str) -> Result<()> {
     };
     file = match resolved {
         Some(c) => c,
-        // The frontend is a single-page app; unknown safe paths return canonical index.html inside dist
+        // Never serve SPA `index.html` (`200 OK text/html`) for missing static asset subtrees
+        None if path.starts_with("/pdfjs-assets/")
+            || path.starts_with("/excalidraw-assets/")
+            || path.starts_with("/assets/") =>
+        {
+            return http(s, 404, "text/plain", b"asset not found".to_vec()).await;
+        }
+        // The frontend is a single-page app; unknown safe routes return canonical index.html inside dist
         None => match tokio::fs::canonicalize(dist.join("index.html"))
             .await
             .ok()

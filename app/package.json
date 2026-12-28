@@ -46,6 +46,7 @@
     "katex": "^0.16.22",
     "marked": "^16",
     "mermaid": "11.17.2",
+    "pdfjs-dist": "^4.10.38",
     "qrcode": "^1.5",
     "react": "^19",
     "react-dom": "^19"

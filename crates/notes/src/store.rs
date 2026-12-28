@@ -1,7 +1,9 @@
 //! Sidecar SQLite store (`<app data>/notes.db`) for vault registry, note <-> session links,
 //! undo history, AI pending writes, and lightweight preferences. Never pollutes `.md` files.
 
-use crate::types::{HistoryEntry, NoteSessionLink, NotesSettings, PendingWrite, VaultConfig};
+use crate::types::{
+    HistoryEntry, NoteBookmark, NoteSessionLink, NotesSettings, PendingWrite, VaultConfig,
+};
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
@@ -14,9 +16,14 @@ const MAX_PENDING: usize = 100;
 
 pub struct Store {
     conn: Mutex<Connection>,
+    db_path: PathBuf,
 }
 
 impl Store {
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(p) = path.parent() {
             std::fs::create_dir_all(p)?;
@@ -87,6 +94,20 @@ impl Store {
                 k TEXT PRIMARY KEY,
                 v TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS bookmarks (
+                id TEXT PRIMARY KEY,
+                vault_id TEXT NOT NULL,
+                parent_id TEXT,
+                kind TEXT NOT NULL,
+                title TEXT NOT NULL,
+                path TEXT,
+                subpath TEXT,
+                query TEXT,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_bm_vault ON bookmarks(vault_id, sort_order, created_at);
             ",
         )?;
         // Lightweight forward migrations for existing notes.db files
@@ -99,7 +120,10 @@ impl Store {
         let _ = conn.execute("ALTER TABLE history ADD COLUMN asset_rel_path TEXT", []);
         let _ = conn.execute("ALTER TABLE history ADD COLUMN before_asset_base64 TEXT", []);
         let _ = conn.execute("ALTER TABLE history ADD COLUMN after_asset_base64 TEXT", []);
-        Ok(Self { conn: Mutex::new(conn) })
+        Ok(Self {
+            conn: Mutex::new(conn),
+            db_path: path.to_path_buf(),
+        })
     }
 
     pub fn ensure_default_vault(&self, default_dir: &Path) -> Result<VaultConfig> {
@@ -185,6 +209,9 @@ impl Store {
             let _ = g.execute("DELETE FROM note_sessions WHERE vault_id = ?1", params![id]);
             let _ = g.execute("DELETE FROM history WHERE vault_id = ?1", params![id]);
             let _ = g.execute("DELETE FROM pending_writes WHERE vault_id = ?1", params![id]);
+            let _ = g.execute("DELETE FROM bookmarks WHERE vault_id = ?1", params![id]);
+            let _ = g.execute("DELETE FROM kv WHERE k = ?1", params![format!("bookmarks_imported:{id}")]);
+            let _ = g.execute("DELETE FROM kv WHERE k = ?1", params![format!("graph_prefs:{id}")]);
         }
         Ok(n > 0)
     }
@@ -206,6 +233,23 @@ impl Store {
         g.execute(
             "INSERT INTO kv (k, v) VALUES ('settings', ?1) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
             params![raw],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_kv(&self, key: &str) -> Result<Option<String>> {
+        let g = self.conn.lock().unwrap();
+        let raw: Option<String> = g
+            .query_row("SELECT v FROM kv WHERE k = ?1", params![key], |r| r.get(0))
+            .optional()?;
+        Ok(raw)
+    }
+
+    pub fn set_kv(&self, key: &str, value: &str) -> Result<()> {
+        let g = self.conn.lock().unwrap();
+        g.execute(
+            "INSERT INTO kv (k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            params![key, value],
         )?;
         Ok(())
     }
@@ -295,6 +339,10 @@ impl Store {
             "UPDATE history SET rel_path = ?3 WHERE vault_id = ?1 AND rel_path = ?2",
             params![vault_id, from_path, to_path],
         )?;
+        g.execute(
+            "UPDATE bookmarks SET path = ?3 WHERE vault_id = ?1 AND path = ?2",
+            params![vault_id, from_path, to_path],
+        )?;
         Ok(())
     }
 
@@ -321,7 +369,408 @@ impl Store {
              WHERE vault_id = ?1 AND substr(rel_path, 1, ?4) = ?2",
             params![vault_id, from_prefix, to_prefix, prefix_len],
         )?;
+        g.execute(
+            "UPDATE bookmarks
+             SET path = ?3
+             WHERE vault_id = ?1 AND path = ?2",
+            params![vault_id, from_folder, to_folder],
+        )?;
+        g.execute(
+            "UPDATE bookmarks
+             SET path = ?3 || substr(path, ?4 + 1)
+             WHERE vault_id = ?1 AND substr(path, 1, ?4) = ?2",
+            params![vault_id, from_prefix, to_prefix, prefix_len],
+        )?;
         Ok(())
+    }
+
+    // ---- Bookmarks (local SQLite; read-only one-time import from .obsidian/bookmarks.json) ----
+
+    pub fn list_bookmarks(&self, vault_id: &str) -> Result<Vec<NoteBookmark>> {
+        let g = self.conn.lock().unwrap();
+        let mut stmt = g.prepare(
+            "SELECT id, vault_id, parent_id, kind, title, path, subpath, query, sort_order, created_at
+             FROM bookmarks
+             WHERE vault_id = ?1
+             ORDER BY sort_order ASC, created_at ASC",
+        )?;
+        let rows = stmt.query_map(params![vault_id], |r| {
+            Ok(NoteBookmark {
+                id: r.get(0)?,
+                vault_id: r.get(1)?,
+                parent_id: r.get(2)?,
+                kind: r.get(3)?,
+                title: r.get(4)?,
+                path: r.get(5)?,
+                subpath: r.get(6)?,
+                query: r.get(7)?,
+                sort_order: r.get(8)?,
+                created_at: r.get(9)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn add_bookmark(&self, bm: &NoteBookmark, explicit_order: Option<i64>) -> Result<NoteBookmark> {
+        let g = self.conn.lock().unwrap();
+        let next_order: i64 = match explicit_order {
+            Some(o) => o,
+            None => {
+                let max_o: i64 = g
+                    .query_row(
+                        "SELECT COALESCE(MAX(sort_order), -1) FROM bookmarks WHERE vault_id = ?1 AND COALESCE(parent_id, '') = COALESCE(?2, '')",
+                        params![bm.vault_id, bm.parent_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(-1);
+                max_o + 1
+            }
+        };
+        let mut saved = bm.clone();
+        saved.sort_order = next_order;
+        g.execute(
+            "INSERT INTO bookmarks (id, vault_id, parent_id, kind, title, path, subpath, query, sort_order, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                saved.id,
+                saved.vault_id,
+                saved.parent_id,
+                saved.kind,
+                saved.title,
+                saved.path,
+                saved.subpath,
+                saved.query,
+                saved.sort_order,
+                saved.created_at
+            ],
+        )?;
+        Ok(saved)
+    }
+
+    fn would_create_bookmark_cycle(g: &Connection, vault_id: &str, id: &str, new_parent: Option<&str>) -> bool {
+        let Some(mut cur) = new_parent.map(str::to_string) else {
+            return false;
+        };
+        let mut seen = HashSet::new();
+        while !cur.is_empty() {
+            if cur == id || !seen.insert(cur.clone()) {
+                return true;
+            }
+            let next: Option<String> = g
+                .query_row(
+                    "SELECT parent_id FROM bookmarks WHERE vault_id = ?1 AND id = ?2",
+                    params![vault_id, cur],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .flatten();
+            match next {
+                Some(p) => cur = p,
+                None => break,
+            }
+        }
+        false
+    }
+
+    pub fn update_bookmark(
+        &self,
+        vault_id: &str,
+        id: &str,
+        title: Option<&str>,
+        parent_id: Option<Option<&str>>,
+        query: Option<&str>,
+    ) -> Result<bool> {
+        let g = self.conn.lock().unwrap();
+        if let Some(pid) = parent_id {
+            if Self::would_create_bookmark_cycle(&g, vault_id, id, pid) {
+                anyhow::bail!("Bookmark parent cycle detected");
+            }
+        }
+        let mut changed = 0usize;
+        if let Some(t) = title {
+            changed += g.execute(
+                "UPDATE bookmarks SET title = ?3 WHERE vault_id = ?1 AND id = ?2",
+                params![vault_id, id, t],
+            )?;
+        }
+        if let Some(pid) = parent_id {
+            changed += g.execute(
+                "UPDATE bookmarks SET parent_id = ?3 WHERE vault_id = ?1 AND id = ?2",
+                params![vault_id, id, pid],
+            )?;
+        }
+        if let Some(q) = query {
+            changed += g.execute(
+                "UPDATE bookmarks SET query = ?3 WHERE vault_id = ?1 AND id = ?2",
+                params![vault_id, id, q],
+            )?;
+        }
+        Ok(changed > 0)
+    }
+
+    pub fn reorder_bookmarks(&self, vault_id: &str, ordered_ids: &[String], parent_id: Option<&str>) -> Result<()> {
+        let g = self.conn.lock().unwrap();
+        for id in ordered_ids {
+            if Self::would_create_bookmark_cycle(&g, vault_id, id, parent_id) {
+                anyhow::bail!("Bookmark parent cycle detected");
+            }
+        }
+        for (idx, id) in ordered_ids.iter().enumerate() {
+            g.execute(
+                "UPDATE bookmarks SET sort_order = ?3, parent_id = ?4 WHERE vault_id = ?1 AND id = ?2",
+                params![vault_id, id, idx as i64, parent_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn remove_bookmark(&self, vault_id: &str, id: &str) -> Result<bool> {
+        let g = self.conn.lock().unwrap();
+        // Recursively delete any descendants when removing a bookmark group (cycle-safe)
+        let mut visited = HashSet::new();
+        let mut to_delete = Vec::new();
+        if visited.insert(id.to_string()) {
+            to_delete.push(id.to_string());
+        }
+        let mut idx = 0;
+        while idx < to_delete.len() {
+            let cur = to_delete[idx].clone();
+            idx += 1;
+            let mut stmt = g.prepare("SELECT id FROM bookmarks WHERE vault_id = ?1 AND parent_id = ?2")?;
+            let kids: Vec<String> = stmt
+                .query_map(params![vault_id, cur], |r| r.get(0))?
+                .filter_map(Result::ok)
+                .collect();
+            for k in kids {
+                if visited.insert(k.clone()) {
+                    to_delete.push(k);
+                }
+            }
+        }
+        let mut removed = 0usize;
+        for bid in to_delete {
+            removed += g.execute(
+                "DELETE FROM bookmarks WHERE vault_id = ?1 AND id = ?2",
+                params![vault_id, bid],
+            )?;
+        }
+        Ok(removed > 0)
+    }
+
+    /// Read-only one-time import of `<vault>/.obsidian/bookmarks.json` into local `bookmarks` table.
+    /// Runs atomically inside a single SQLite transaction under the store lock so concurrent `list`
+    /// calls never double-import, reuses existing groups on explicit re-import, and validates all paths.
+    pub fn import_obsidian_bookmarks_if_needed(
+        &self,
+        vault_id: &str,
+        vault_root: &Path,
+        force: bool,
+    ) -> Result<usize> {
+        let kv_key = format!("bookmarks_imported:{vault_id}");
+        let obs_path = vault_root.join(".obsidian").join("bookmarks.json");
+
+        // Fast-path check before reading disk when already imported
+        if !force {
+            let g = self.conn.lock().unwrap();
+            let already: Option<String> = g
+                .query_row("SELECT v FROM kv WHERE k = ?1", params![&kv_key], |r| r.get(0))
+                .optional()?;
+            if already.is_some() {
+                return Ok(0);
+            }
+        }
+
+        let parsed: Option<Value> = std::fs::read_to_string(&obs_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok());
+
+        let g = self.conn.lock().unwrap();
+        g.execute_batch("BEGIN IMMEDIATE")?;
+        let tx_res: Result<usize> = (|| {
+            if !force {
+                let already: Option<String> = g
+                    .query_row("SELECT v FROM kv WHERE k = ?1", params![&kv_key], |r| r.get(0))
+                    .optional()?;
+                if already.is_some() {
+                    return Ok(0);
+                }
+            }
+
+            let mut seen: HashSet<(String, Option<String>, Option<String>, Option<String>)> = HashSet::new();
+            let mut group_map: std::collections::HashMap<(Option<String>, String), String> =
+                std::collections::HashMap::new();
+            let mut next_order_by_parent: std::collections::HashMap<Option<String>, i64> =
+                std::collections::HashMap::new();
+            {
+                let mut stmt = g.prepare(
+                    "SELECT id, parent_id, kind, title, path, subpath, query, sort_order FROM bookmarks WHERE vault_id = ?1",
+                )?;
+                let rows = stmt.query_map(params![vault_id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, i64>(7)?,
+                    ))
+                })?;
+                for r in rows {
+                    let (id, pid, kind, title, path, subpath, query, sort_order) = r?;
+                    let entry = next_order_by_parent.entry(pid.clone()).or_insert(0);
+                    *entry = (*entry).max(sort_order + 1);
+                    if kind == "group" {
+                        group_map.insert((pid, title.to_lowercase()), id);
+                    } else {
+                        seen.insert((kind, path, subpath, query));
+                    }
+                }
+            }
+
+            let mut alloc_order = |pid: &Option<String>| -> i64 {
+                let slot = next_order_by_parent.entry(pid.clone()).or_insert(0);
+                let val = *slot;
+                *slot += 1;
+                val
+            };
+
+            let mut imported = 0usize;
+            if let Some(items) = parsed.as_ref().and_then(|v| v["items"].as_array()) {
+                let mut stack: Vec<(Option<String>, &Value)> = items
+                    .iter()
+                    .rev()
+                    .map(|v| (None, v))
+                    .collect();
+                let now = now_ms();
+                while let Some((parent_id, item)) = stack.pop() {
+                    let raw_type = item["type"].as_str().unwrap_or("");
+                    let raw_title = item["title"].as_str().map(str::trim).unwrap_or("");
+                    match raw_type {
+                        "group" => {
+                            let title = if raw_title.is_empty() { "Group" } else { raw_title };
+                            let gkey = (parent_id.clone(), title.to_lowercase());
+                            let gid = if let Some(existing_id) = group_map.get(&gkey) {
+                                existing_id.clone()
+                            } else {
+                                let new_gid = format!("bm-{}", &uuid::Uuid::new_v4().to_string()[..10]);
+                                let order = alloc_order(&parent_id);
+                                g.execute(
+                                    "INSERT INTO bookmarks (id, vault_id, parent_id, kind, title, path, subpath, query, sort_order, created_at)
+                                     VALUES (?1, ?2, ?3, 'group', ?4, NULL, NULL, NULL, ?5, ?6)",
+                                    params![new_gid, vault_id, parent_id, title, order, now],
+                                )?;
+                                group_map.insert(gkey, new_gid.clone());
+                                imported += 1;
+                                new_gid
+                            };
+                            if let Some(children) = item["items"].as_array() {
+                                for child in children.iter().rev() {
+                                    stack.push((Some(gid.clone()), child));
+                                }
+                            }
+                        }
+                        "file" => {
+                            let Some(raw_p) = item["path"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                                continue;
+                            };
+                            let Ok(path) = crate::vault::normalize_rel_path(raw_p) else { continue };
+                            let subpath = item["subpath"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+                            let kind = match subpath.as_deref() {
+                                Some(sp) if sp.starts_with("#^") || sp.starts_with('^') => "block",
+                                Some(_) => "heading",
+                                None => "file",
+                            };
+                            let key = (kind.to_string(), Some(path.clone()), subpath.clone(), None);
+                            if !seen.insert(key) {
+                                continue;
+                            }
+                            let default_title = path
+                                .rsplit('/')
+                                .next()
+                                .unwrap_or(&path)
+                                .trim_end_matches(".md");
+                            let title = if raw_title.is_empty() { default_title } else { raw_title };
+                            let order = alloc_order(&parent_id);
+                            let bid = format!("bm-{}", &uuid::Uuid::new_v4().to_string()[..10]);
+                            g.execute(
+                                "INSERT INTO bookmarks (id, vault_id, parent_id, kind, title, path, subpath, query, sort_order, created_at)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9)",
+                                params![bid, vault_id, parent_id, kind, title, path, subpath, order, now],
+                            )?;
+                            imported += 1;
+                        }
+                        "folder" => {
+                            let Some(raw_p) = item["path"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                                continue;
+                            };
+                            let Ok(path) = crate::vault::normalize_folder(raw_p) else { continue };
+                            if path.is_empty() {
+                                continue;
+                            }
+                            let key = ("folder".to_string(), Some(path.clone()), None, None);
+                            if !seen.insert(key) {
+                                continue;
+                            }
+                            let title = if raw_title.is_empty() {
+                                path.rsplit('/').next().unwrap_or(&path)
+                            } else {
+                                raw_title
+                            };
+                            let order = alloc_order(&parent_id);
+                            let bid = format!("bm-{}", &uuid::Uuid::new_v4().to_string()[..10]);
+                            g.execute(
+                                "INSERT INTO bookmarks (id, vault_id, parent_id, kind, title, path, subpath, query, sort_order, created_at)
+                                 VALUES (?1, ?2, ?3, 'folder', ?4, ?5, NULL, NULL, ?6, ?7)",
+                                params![bid, vault_id, parent_id, title, path, order, now],
+                            )?;
+                            imported += 1;
+                        }
+                        "search" => {
+                            let query = item["query"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+                            let Some(query) = query else { continue };
+                            let key = ("search".to_string(), None, None, Some(query.clone()));
+                            if !seen.insert(key) {
+                                continue;
+                            }
+                            let title = if raw_title.is_empty() { query.as_str() } else { raw_title };
+                            let order = alloc_order(&parent_id);
+                            let bid = format!("bm-{}", &uuid::Uuid::new_v4().to_string()[..10]);
+                            g.execute(
+                                "INSERT INTO bookmarks (id, vault_id, parent_id, kind, title, path, subpath, query, sort_order, created_at)
+                                 VALUES (?1, ?2, ?3, 'search', ?4, NULL, NULL, ?5, ?6, ?7)",
+                                params![bid, vault_id, parent_id, title, query, order, now],
+                            )?;
+                            imported += 1;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            g.execute(
+                "INSERT INTO kv (k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                params![kv_key, now_ms().to_string()],
+            )?;
+            Ok(imported)
+        })();
+        match tx_res {
+            Ok(count) => {
+                g.execute_batch("COMMIT")?;
+                Ok(count)
+            }
+            Err(e) => {
+                let _ = g.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
     }
 
     pub fn delete_folder_metadata(&self, vault_id: &str, folder: &str) -> Result<()> {
@@ -339,13 +788,17 @@ impl Store {
             "DELETE FROM history WHERE vault_id = ?1 AND (substr(rel_path, 1, ?3) = ?2 OR substr(from_path, 1, ?3) = ?2)",
             params![vault_id, prefix, len],
         )?;
+        g.execute(
+            "DELETE FROM bookmarks WHERE vault_id = ?1 AND (path = ?2 OR substr(path, 1, ?4) = ?3)",
+            params![vault_id, clean, prefix, len],
+        )?;
         Ok(())
     }
 
     pub fn delete_note_metadata(&self, vault_id: &str, rel_path: &str) -> Result<()> {
         let g = self.conn.lock().unwrap();
         // Match exact `rel_path` only so permanently deleting `.trash/<name>.md` never wipes
-        // metadata (history, session links, pending writes) belonging to a live `<name>.md`.
+        // metadata (history, session links, pending writes, bookmarks) belonging to a live `<name>.md`.
         g.execute(
             "DELETE FROM note_sessions WHERE vault_id = ?1 AND rel_path = ?2",
             params![vault_id, rel_path],
@@ -357,6 +810,10 @@ impl Store {
         // Also clear tombstones whose `from_path` points to this exact trashed file so permanently deleted notes cannot be resurrected via `notes.undo`.
         g.execute(
             "DELETE FROM history WHERE vault_id = ?1 AND (rel_path = ?2 OR from_path = ?2)",
+            params![vault_id, rel_path],
+        )?;
+        g.execute(
+            "DELETE FROM bookmarks WHERE vault_id = ?1 AND path = ?2",
             params![vault_id, rel_path],
         )?;
         Ok(())
@@ -437,6 +894,10 @@ impl Store {
                 );
                 g.execute(&sql, params![vault_id])?;
             }
+            g.execute(
+                "DELETE FROM bookmarks WHERE vault_id = ?1 AND lower(substr(path, 1, 7)) = '.trash/'",
+                params![vault_id],
+            )?;
         } else {
             for table in ["note_sessions", "pending_writes", "history"] {
                 let mut stale_rel_paths: Vec<String> = Vec::new();
@@ -459,6 +920,26 @@ impl Store {
                     g.execute(&del_sql, params![vault_id, rp])?;
                 }
             }
+            let mut stale_bm_paths: Vec<String> = Vec::new();
+            {
+                let mut stmt = g.prepare(
+                    "SELECT DISTINCT path FROM bookmarks
+                     WHERE vault_id = ?1 AND lower(substr(path, 1, 7)) = '.trash/'",
+                )?;
+                let rows = stmt.query_map(params![vault_id], |r| r.get::<_, String>(0))?;
+                for r in rows {
+                    let rp = r?;
+                    if !remaining_norm.contains(&normalize_trash_path(&rp)) {
+                        stale_bm_paths.push(rp);
+                    }
+                }
+            }
+            for rp in stale_bm_paths {
+                g.execute(
+                    "DELETE FROM bookmarks WHERE vault_id = ?1 AND path = ?2",
+                    params![vault_id, rp],
+                )?;
+            }
         }
 
         // Purge orphaned metadata for original paths only when neither an active note nor a remaining
@@ -477,6 +958,10 @@ impl Store {
             )?;
             g.execute(
                 "DELETE FROM history WHERE vault_id = ?1 AND rel_path = ?2",
+                params![vault_id, orig],
+            )?;
+            g.execute(
+                "DELETE FROM bookmarks WHERE vault_id = ?1 AND path = ?2",
                 params![vault_id, orig],
             )?;
         }

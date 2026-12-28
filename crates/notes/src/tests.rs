@@ -464,11 +464,12 @@ fn yaml_escapes_block_scalars_keys_and_wikilink_edge_cases() {
     assert!(out.contains("# comment before next key"), "trailing comment lost:\n{out}");
     assert!(out.contains("author: alice"), "subsequent key lost:\n{out}");
 
-    // 4. Moving across folders with same basename does NOT rewrite `[[Spec]]`; multi-backticks & frontmatter untouched
-    let same_base = "---\nref: \"[[Spec]]\"\n---\nSee [[Spec]] and ``[[A/Spec]]``.\n";
+    // 4. Moving across folders with same basename does NOT rewrite `[[Spec]]`; multi-backticks & aliases untouched while quoted YAML wikilink rewrites
+    let same_base = "---\nref: \"[[Spec]]\"\naliases:\n  - \"[[Spec]]\"\n---\nSee [[Spec]] and ``[[A/Spec]]``.\n";
     assert!(rewrite_wikilinks(same_base, "A/Spec.md", "B/Spec.md").is_none());
     let renamed = rewrite_wikilinks(same_base, "A/Spec.md", "A/SpecV2.md").unwrap();
-    assert!(renamed.contains("ref: \"[[Spec]]\""), "frontmatter should stay untouched:\n{renamed}");
+    assert!(renamed.contains("ref: \"[[SpecV2]]\""), "quoted frontmatter wikilink should rewrite:\n{renamed}");
+    assert!(renamed.contains("- \"[[Spec]]\""), "aliases frontmatter should stay untouched:\n{renamed}");
     assert!(renamed.contains("See [[SpecV2]]"), "body wikilink should update:\n{renamed}");
     assert!(renamed.contains("``[[A/Spec]]``"), "multi-backtick inline code should stay untouched:\n{renamed}");
 }
@@ -5768,4 +5769,1770 @@ async fn rename_syncs_html_and_notebook_titles_while_preserving_folder_moves() {
         .unwrap();
     assert_eq!(nb_moved["note"]["meta"]["path"], "Reports/Q4 Analysis.ipynb");
     assert_eq!(nb_moved["note"]["meta"]["title"], "Q4 Analysis");
+}
+
+#[tokio::test]
+async fn phase1_aliases_yaml_links_blocks_mentions_and_md_link_rewrite() {
+    let tmp = TempDir::new().unwrap();
+    let hub = ClientHub::new(tmp.path().join("client"), None, false, Arc::new(|_| {}));
+    let notes = crate::start(&hub, &tmp.path().join("app"), "TestPC").unwrap();
+
+    // 1. Create target note with YAML aliases and a block ID
+    notes
+        .engine
+        .command(
+            "notes.create",
+            json!({
+                "folder": "Specs",
+                "title": "Notes Engine",
+                "body": "# Architecture\n\nCore indexing pipeline paragraph ^fts-core\n\nSecond unindexed paragraph for auto-stamping.\n",
+                "properties": {
+                    "aliases": ["PKM Core", "Knowledge Engine"],
+                    "tags": ["arch"]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+    // 2. Create source note linking via alias, YAML quoted wikilink, block link, and standard MD relative link
+    notes
+        .engine
+        .command(
+            "notes.create",
+            json!({
+                "folder": "Meetings",
+                "title": "Q4 Review",
+                "body": concat!(
+                    "See [[PKM Core#Architecture]] and [[Notes Engine#^fts-core]].\n",
+                    "Standard link: [Spec](../Specs/Notes%20Engine.md#Architecture).\n",
+                    "Code ref: `crates/notes/src/vault.rs#L498` and [Docs](https://sqlite.org/fts5.html).\n"
+                ),
+                "properties": {
+                    "related": ["[[Notes Engine]]"],
+                    "spec_url": "https://example.com/rfc-142"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+    // 3. Create unlinked note mentioning alias "PKM Core" in plain prose
+    notes
+        .engine
+        .command(
+            "notes.create",
+            json!({
+                "title": "Weekly Sync",
+                "body": "This week we prioritize PKM Core indexing improvements.\n"
+            }),
+        )
+        .await
+        .unwrap();
+
+    // Search finds Notes Engine via alias
+    let search_res = notes
+        .engine
+        .command("notes.search", json!({ "query": "PKM Core" }))
+        .await
+        .unwrap();
+    let hits = search_res["hits"].as_array().unwrap();
+    assert_eq!(hits[0]["meta"]["path"], "Specs/Notes Engine.md");
+    assert_eq!(hits[0]["meta"]["aliases"], json!(["PKM Core", "Knowledge Engine"]));
+
+    // notes.get with includeUnlinkedMentions=false skips expensive scan while returning backlinks & blocks
+    let fast_det = notes
+        .engine
+        .command(
+            "notes.get",
+            json!({ "path": "Specs/Notes Engine.md", "includeUnlinkedMentions": false }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fast_det["unlinkedMentions"].as_array().unwrap().len(), 0);
+    assert_eq!(fast_det["blocks"].as_array().unwrap().len(), 1);
+    assert_eq!(fast_det["blocks"][0]["id"], "fts-core");
+    let bls = fast_det["backlinks"].as_array().unwrap();
+    assert!(bls.iter().any(|b| b["inFrontmatter"] == true));
+    assert!(bls.iter().any(|b| b["blockId"] == "fts-core"));
+    assert!(bls
+        .iter()
+        .any(|b| b["snippet"].as_str().unwrap_or("").contains("PKM Core")));
+
+    // Lazy notes.mentions returns incoming alias mention AND outgoing Aho-Corasick mentions
+    let mentions_target = notes
+        .engine
+        .command("notes.mentions", json!({ "path": "Specs/Notes Engine.md" }))
+        .await
+        .unwrap();
+    let um = mentions_target["unlinkedMentions"].as_array().unwrap();
+    assert_eq!(um.len(), 1);
+    assert_eq!(um[0]["sourcePath"], "Weekly Sync.md");
+    assert_eq!(um[0]["matchedTerm"], "PKM Core");
+
+    let mentions_weekly = notes
+        .engine
+        .command("notes.mentions", json!({ "path": "Weekly Sync.md" }))
+        .await
+        .unwrap();
+    let out_um = mentions_weekly["outgoingUnlinkedMentions"].as_array().unwrap();
+    assert!(
+        out_um
+            .iter()
+            .any(|h| h["targetPath"] == "Specs/Notes Engine.md" && h["matchedTerm"] == "PKM Core"),
+        "expected outgoing unlinked mention via Aho-Corasick: {out_um:?}"
+    );
+
+    // External links parsed on Q4 Review (web + code + YAML url)
+    let review_det = notes
+        .engine
+        .command("notes.get", json!({ "path": "Meetings/Q4 Review.md" }))
+        .await
+        .unwrap();
+    let ext = review_det["externalLinks"].as_array().unwrap();
+    assert!(ext.iter().any(|e| e["kind"] == "web" && e["inFrontmatter"] == true));
+    assert!(ext.iter().any(|e| e["kind"] == "web" && e["target"] == "https://sqlite.org/fts5.html"));
+    assert!(ext.iter().any(|e| e["kind"] == "code" && e["target"] == "crates/notes/src/vault.rs#L498"));
+
+    // notes.anchors & notes.searchBlocks & notes.ensureBlockId
+    let anchors = notes
+        .engine
+        .command("notes.anchors", json!({ "path": "Specs/Notes Engine.md" }))
+        .await
+        .unwrap();
+    assert_eq!(anchors["headings"].as_array().unwrap().len(), 1);
+    assert_eq!(anchors["blocks"].as_array().unwrap().len(), 1);
+    let cands = anchors["candidates"].as_array().unwrap();
+    let unindexed_line = cands
+        .iter()
+        .find(|c| c["blockId"].is_null())
+        .expect("should include unindexed paragraph candidate")["line"]
+        .as_u64()
+        .unwrap();
+
+    let stamped = notes
+        .engine
+        .command(
+            "notes.ensureBlockId",
+            json!({ "path": "Specs/Notes Engine.md", "line": unindexed_line }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stamped["changed"], true);
+    let new_bid = stamped["blockId"].as_str().unwrap().to_string();
+    assert_eq!(new_bid.len(), 6);
+
+    let blk_search = notes
+        .engine
+        .command("notes.searchBlocks", json!({ "query": "fts-core" }))
+        .await
+        .unwrap();
+    assert_eq!(blk_search["hits"][0]["blockId"], "fts-core");
+
+    // Rename Notes Engine -> Core Engine: rewrites body wikilink, YAML quoted wikilink, AND standard MD relative link
+    // while leaving aliases untouched!
+    notes
+        .engine
+        .command(
+            "notes.rename",
+            json!({
+                "fromPath": "Specs/Notes Engine.md",
+                "toPath": "Specs/Core Engine.md",
+                "updateLinks": true
+            }),
+        )
+        .await
+        .unwrap();
+
+    let review_after = notes
+        .engine
+        .command("notes.get", json!({ "path": "Meetings/Q4 Review.md" }))
+        .await
+        .unwrap();
+    let raw_after = review_after["raw"].as_str().unwrap();
+    assert!(
+        raw_after.contains("[[Core Engine#^fts-core]]"),
+        "body block wikilink should be rewritten: {raw_after}"
+    );
+    assert!(
+        raw_after.contains("../Specs/Core%20Engine.md#Architecture"),
+        "standard markdown relative link should be rewritten: {raw_after}"
+    );
+    assert!(
+        raw_after.contains("\"[[Core Engine]]\""),
+        "YAML frontmatter wikilink should remain quoted and rewritten: {raw_after}"
+    );
+
+    let renamed_det = notes
+        .engine
+        .command("notes.get", json!({ "path": "Specs/Core Engine.md" }))
+        .await
+        .unwrap();
+    assert_eq!(
+        renamed_det["meta"]["aliases"],
+        json!(["PKM Core", "Knowledge Engine"])
+    );
+
+    // Regression checks from Phase 1 code review:
+    // 1. Table rows and $$ ... $$ display math blocks are excluded from block ID stamping
+    let tricky_md = "# Tricky\n\n| Col A | Col B |\n| --- | --- |\n| val1 | val2 |\n\n$$\nx^2 + y^2 = z^2\n$$\n\nRegular paragraph line.\n";
+    let tricky_blocks = crate::markdown::parse_blocks(tricky_md, 0);
+    let tricky_cands = crate::markdown::extract_anchor_candidates(tricky_md, 0, &tricky_blocks);
+    assert_eq!(tricky_cands.len(), 1);
+    assert!(tricky_cands[0].preview.contains("Regular paragraph line"));
+    assert!(crate::markdown::append_block_id_to_line(tricky_md, 3).is_none(), "table header must be rejected");
+    assert!(crate::markdown::append_block_id_to_line(tricky_md, 5).is_none(), "table row must be rejected");
+    assert!(crate::markdown::append_block_id_to_line(tricky_md, 8).is_none(), "math body must be rejected");
+    assert!(crate::markdown::append_block_id_to_line(tricky_md, 11).is_some(), "normal paragraph allowed");
+
+    // 2. Case-only rename rewrites standard Markdown relative link
+    let case_raw = "See [Spec](./spec.md#Top).\n";
+    let case_rewritten = crate::markdown::rewrite_all_links(case_raw, "Docs/Ref.md", "Docs/spec.md", "Docs/Spec.md")
+        .expect("case-only rename should rewrite md link");
+    assert!(case_rewritten.contains("./Spec.md#Top"), "got: {case_rewritten}");
+
+    // 3. Alias containing `/` resolves cleanly, and non-markdown (.html) docs are skipped by unlinked_mentions
+    notes
+        .engine
+        .command(
+            "notes.create",
+            json!({
+                "title": "Pipeline Guide",
+                "properties": { "aliases": ["CI/CD"] },
+                "body": "# Pipeline Guide\n"
+            }),
+        )
+        .await
+        .unwrap();
+    notes
+        .engine
+        .command(
+            "notes.create",
+            json!({
+                "title": "Artifact Page",
+                "docKind": "html",
+                "raw": "<html><body><h1>Artifact</h1><p>Pipeline Guide mentioned in HTML</p></body></html>"
+            }),
+        )
+        .await
+        .unwrap();
+    notes
+        .engine
+        .command(
+            "notes.create",
+            json!({
+                "title": "Slash Alias Caller",
+                "body": "See [[CI/CD]] for deployment.\n"
+            }),
+        )
+        .await
+        .unwrap();
+    let caller = notes
+        .engine
+        .command("notes.get", json!({ "path": "Slash Alias Caller.md", "includeUnlinkedMentions": false }))
+        .await
+        .unwrap();
+    assert_eq!(caller["outlinks"][0]["resolvedPath"], "Pipeline Guide.md");
+    let pipe_mentions = notes
+        .engine
+        .command("notes.mentions", json!({ "path": "Pipeline Guide.md" }))
+        .await
+        .unwrap();
+    assert!(
+        pipe_mentions["unlinkedMentions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| !m["sourcePath"].as_str().unwrap_or("").ends_with(".html")),
+        "HTML docs must not appear as unlinked mention sources"
+    );
+}
+
+#[tokio::test]
+async fn phase2_embeds_streaming_media_and_bookmarks() {
+    let tmp = TempDir::new().unwrap();
+    let hub = ClientHub::new(tmp.path().join("client"), None, false, Arc::new(|_| {}));
+    let notes = crate::start(&hub, &tmp.path().join("app"), "TestPC").unwrap();
+    let def_vault = notes.engine.resolve_vault(None).unwrap();
+    let root = std::path::Path::new(&def_vault.root_path);
+
+    // 1. Seed notes for whole-note, heading, block, and cyclic embeds
+    notes
+        .engine
+        .command(
+            "notes.create",
+            json!({
+                "folder": "Specs",
+                "title": "Transclude Source",
+                "body": "# Transclude Source\n\nIntro line.\n\n## API Design\n\nEndpoint details here.\n\n### Sub Details\n\nNested under API Design.\n\n## Conclusion\n\nKey takeaway block. ^takeaway1\n"
+            }),
+        )
+        .await
+        .unwrap();
+    notes
+        .engine
+        .command(
+            "notes.create",
+            json!({
+                "title": "Host Doc",
+                "body": "# Host Doc\n\n![[Transclude Source#API Design]]\n\n![[Transclude Source#^takeaway1]]\n"
+            }),
+        )
+        .await
+        .unwrap();
+
+    // Resolve heading section embed (includes H3 subsection, stops before H2 Conclusion)
+    let hd_emb = notes
+        .engine
+        .command(
+            "notes.resolveEmbed",
+            json!({ "sourcePath": "Host Doc.md", "target": "Transclude Source#API Design" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hd_emb["kind"], "note");
+    assert_eq!(hd_emb["resolvedPath"], "Specs/Transclude Source.md");
+    let hd_md = hd_emb["markdown"].as_str().unwrap();
+    assert!(hd_md.contains("Endpoint details here."), "got: {hd_md}");
+    assert!(hd_md.contains("Nested under API Design."), "got: {hd_md}");
+    assert!(!hd_md.contains("Key takeaway block"), "should stop at next H2: {hd_md}");
+
+    // Resolve block embed (strips trailing ^takeaway1)
+    let blk_emb = notes
+        .engine
+        .command(
+            "notes.resolveEmbed",
+            json!({ "sourcePath": "Host Doc.md", "target": "Transclude Source#^takeaway1" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(blk_emb["kind"], "note");
+    assert_eq!(blk_emb["markdown"].as_str().unwrap().trim(), "Key takeaway block.");
+
+    // Cycle detection via ancestors
+    let cyc = notes
+        .engine
+        .command(
+            "notes.resolveEmbed",
+            json!({
+                "sourcePath": "Specs/Transclude Source.md",
+                "target": "Host Doc",
+                "ancestors": ["Host Doc.md", "Specs/Transclude Source.md"]
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cyc["kind"], "cycle");
+
+    // Batch resolution
+    let batch = notes
+        .engine
+        .command(
+            "notes.resolveEmbed",
+            json!({
+                "sourcePath": "Host Doc.md",
+                "targets": ["Transclude Source#^takeaway1", "Nonexistent Note"]
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(batch["items"][0]["kind"], "note");
+    assert_eq!(batch["items"][1]["kind"], "missing");
+
+    // MCP `get` with `expandEmbeds: true`
+    let mcp_get = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-p2",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "get",
+                "args": { "path": "Host Doc.md", "expandEmbeds": true }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let mcp_text = mcp_get["content"][0]["text"].as_str().unwrap();
+    assert!(mcp_text.contains("Endpoint details here."), "expandEmbeds missing heading: {mcp_text}");
+    assert!(mcp_text.contains("Key takeaway block."), "expandEmbeds missing block: {mcp_text}");
+
+    // 2. Streaming PDF & safe SVG validation + chunked read
+    std::fs::create_dir_all(root.join("attachments")).unwrap();
+    let pdf_bytes = b"%PDF-1.4\n1 0 obj <<>> endobj\n%%EOF\n".repeat(40);
+    std::fs::write(root.join("attachments/sample.pdf"), &pdf_bytes).unwrap();
+    let stream_info = notes
+        .engine
+        .command("notes.assetStream", json!({ "relPath": "sample.pdf" }))
+        .await
+        .unwrap();
+    assert_eq!(stream_info["kind"], "pdf");
+    assert_eq!(stream_info["mimeType"], "application/pdf");
+    assert_eq!(stream_info["sizeBytes"], pdf_bytes.len() as u64);
+
+    let c1 = notes
+        .engine
+        .command("notes.assetChunk", json!({ "relPath": "sample.pdf", "offset": 0, "length": 100 }))
+        .await
+        .unwrap();
+    assert_eq!(c1["length"], 100);
+    assert_eq!(c1["eof"], false);
+    let c2 = notes
+        .engine
+        .command("notes.assetChunk", json!({ "relPath": "sample.pdf", "offset": 100, "length": 10000 }))
+        .await
+        .unwrap();
+    assert_eq!(c2["eof"], true);
+
+    // Valid SVG succeeds; fake binary disguised as .svg is rejected
+    std::fs::write(
+        root.join("attachments/icon.svg"),
+        b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><circle r=\"4\"/></svg>",
+    )
+    .unwrap();
+    let svg_info = notes
+        .engine
+        .command("notes.assetStream", json!({ "relPath": "icon.svg" }))
+        .await
+        .unwrap();
+    assert_eq!(svg_info["mimeType"], "image/svg+xml");
+
+    std::fs::write(root.join("attachments/fake.svg"), b"not an svg at all").unwrap();
+    assert!(notes
+        .engine
+        .command("notes.assetStream", json!({ "relPath": "fake.svg" }))
+        .await
+        .is_err());
+
+    // 3. Bookmarks: one-time .obsidian/bookmarks.json import (no resurrection after delete) + rename sync
+    std::fs::create_dir_all(root.join(".obsidian")).unwrap();
+    std::fs::write(
+        root.join(".obsidian/bookmarks.json"),
+        serde_json::to_string(&json!({
+            "items": [
+                { "type": "file", "path": "Specs/Transclude Source.md", "subpath": "#API Design", "title": "API Bookmark" },
+                { "type": "search", "query": "tag:#arch", "title": "Arch Search" }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let bm_list = notes.engine.command("notes.bookmarks.list", json!({})).await.unwrap();
+    let bms = bm_list["bookmarks"].as_array().unwrap();
+    assert_eq!(bms.len(), 2);
+    assert_eq!(bms[0]["kind"], "heading");
+    assert_eq!(bms[0]["path"], "Specs/Transclude Source.md");
+    assert_eq!(bms[1]["kind"], "search");
+
+    // Delete one imported bookmark and verify list does NOT resurrect it
+    let del_id = bms[1]["id"].as_str().unwrap().to_string();
+    notes
+        .engine
+        .command("notes.bookmarks.remove", json!({ "id": del_id }))
+        .await
+        .unwrap();
+    let bm_list2 = notes.engine.command("notes.bookmarks.list", json!({})).await.unwrap();
+    assert_eq!(bm_list2["bookmarks"].as_array().unwrap().len(), 1);
+
+    // Rename note and verify bookmark path updates automatically
+    notes
+        .engine
+        .command(
+            "notes.rename",
+            json!({
+                "fromPath": "Specs/Transclude Source.md",
+                "toPath": "Specs/Source Renamed.md",
+                "updateLinks": true
+            }),
+        )
+        .await
+        .unwrap();
+    let bm_list3 = notes.engine.command("notes.bookmarks.list", json!({})).await.unwrap();
+    assert_eq!(bm_list3["bookmarks"][0]["path"], "Specs/Source Renamed.md");
+
+    // Explicit reimport brings back the deleted Obsidian search bookmark without duplicating existing ones
+    let reimp = notes
+        .engine
+        .command("notes.bookmarks.reimportObsidian", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(reimp["imported"].as_u64().unwrap() >= 1, true);
+
+    // Phase 2 review regressions:
+    // 1. UTF-8 SVG > 4 KiB with a 3-byte CJK char straddling byte offset 4096 is accepted cleanly
+    let mut big_svg = String::from("<svg xmlns=\"http://www.w3.org/2000/svg\"><text>");
+    while big_svg.len() < 4095 {
+        big_svg.push('a');
+    }
+    big_svg.push('中'); // straddles 4095..4098
+    big_svg.push_str("</text></svg>");
+    std::fs::write(root.join("attachments/cjk-boundary.svg"), big_svg.as_bytes()).unwrap();
+    let big_svg_info = notes
+        .engine
+        .command("notes.assetStream", json!({ "relPath": "cjk-boundary.svg" }))
+        .await
+        .unwrap();
+    assert_eq!(big_svg_info["mimeType"], "image/svg+xml");
+
+    // 2. Magic/extension mismatch (PDF renamed to .png) is rejected
+    std::fs::write(root.join("attachments/disguised.png"), b"%PDF-1.4\n%%EOF\n").unwrap();
+    assert!(notes
+        .engine
+        .command("notes.assetStream", json!({ "relPath": "disguised.png" }))
+        .await
+        .is_err());
+
+    // 3. Same-page self-recursive heading embed triggers cycle detection
+    notes
+        .engine
+        .command(
+            "notes.create",
+            json!({
+                "title": "Self Loop",
+                "body": "# Self Loop\n\n## LoopSec\n\n![[#LoopSec]]\n"
+            }),
+        )
+        .await
+        .unwrap();
+    let self_cyc = notes
+        .engine
+        .command(
+            "notes.resolveEmbed",
+            json!({
+                "sourcePath": "Self Loop.md",
+                "target": "#LoopSec",
+                "ancestors": ["Self Loop.md", "Self Loop.md#LoopSec"]
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(self_cyc["kind"], "cycle");
+
+    // 4. Re-importing Obsidian groups does not duplicate groups, cyclic parentId is rejected, and permanent delete cleans bookmarks
+    std::fs::write(
+        root.join(".obsidian/bookmarks.json"),
+        serde_json::to_string(&json!({
+            "items": [
+                {
+                    "type": "group",
+                    "title": "Core Group",
+                    "items": [{ "type": "file", "path": "Self Loop.md" }]
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    notes.engine.command("notes.bookmarks.reimportObsidian", json!({})).await.unwrap();
+    notes.engine.command("notes.bookmarks.reimportObsidian", json!({})).await.unwrap();
+    let all_bms = notes.engine.command("notes.bookmarks.list", json!({})).await.unwrap();
+    let group_cnt = all_bms["bookmarks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|b| b["kind"] == "group" && b["title"] == "Core Group")
+        .count();
+    assert_eq!(group_cnt, 1, "re-importing Obsidian groups must not create duplicates");
+    let gid = all_bms["bookmarks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["kind"] == "group" && b["title"] == "Core Group")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        notes
+            .engine
+            .command("notes.bookmarks.update", json!({ "id": gid, "parentId": gid }))
+            .await
+            .is_err(),
+        "self-parent bookmark cycle must be rejected"
+    );
+    // Soft delete + empty trash cleans dead bookmarks
+    notes
+        .engine
+        .command("notes.delete", json!({ "path": "Self Loop.md", "permanent": false }))
+        .await
+        .unwrap();
+    notes.engine.command("notes.trash.empty", json!({})).await.unwrap();
+    let after_trash = notes.engine.command("notes.bookmarks.list", json!({})).await.unwrap();
+    assert!(
+        after_trash["bookmarks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|b| !b["path"].as_str().unwrap_or("").contains("Self Loop")),
+        "emptying trash must purge dead bookmarks"
+    );
+}
+
+#[tokio::test]
+async fn phase3_fts5_search_operators_and_pdf_index() {
+    let tmp = TempDir::new().unwrap();
+    let hub = ClientHub::new(tmp.path().join("client"), None, false, Arc::new(|_| {}));
+    let app_dir = tmp.path().join("app");
+    let notes = crate::start(&hub, &app_dir, "test-box").unwrap();
+
+    // 1. Independent notes-search.db exists alongside notes.db
+    assert!(
+        app_dir.join("notes-search.db").exists(),
+        "notes-search.db must live separately next to notes.db"
+    );
+
+    // Seed diverse notes
+    let arch_raw = "\
+---
+status: in_progress
+owner: alice
+tags:
+  - arch/search
+  - backend
+---
+# Search Engine
+
+We use an independent FTS5 research index for 双向链接 and 双链 recall.
+
+## Auth Flow
+
+Verify JWT Token on gateway entry.
+### Sub Auth
+Refresh Token rotation with Redis timeout budget.
+
+## Storage
+
+Redis cache layer without latency mentions.
+Error code ERR-503 on overload.
+
+## Tasks
+
+- [ ] Deploy Redis cache cluster
+- [x] Benchmark FTS5 trigram index
+
+```markdown
+- [ ] Fake task inside code fence should be ignored
+```
+
+Emoji line 🚀 双向链接 exact highlight check.
+";
+    notes
+        .engine
+        .command(
+            "notes.create",
+            json!({ "title": "Search Design", "folder": "Projects/Core", "raw": arch_raw }),
+        )
+        .await
+        .unwrap();
+
+    let draft_raw = "\
+---
+status: done
+tags:
+  - archive
+---
+# Legacy Notes
+
+Old alpha notes discussing or as a normal word.
+Paragraph one has alpha only.
+
+Paragraph two has beta only.
+- [ ] Unchecked legacy task
+";
+    notes
+        .engine
+        .command(
+            "notes.create",
+            json!({ "title": "Legacy Draft", "folder": "Archive", "raw": draft_raw }),
+        )
+        .await
+        .unwrap();
+
+    // Create a notebook (.ipynb) to verify cellIndex / cellLine search
+    notes
+        .engine
+        .command(
+            "notes.create",
+            json!({
+                "title": "Benchmarks",
+                "docKind": "notebook",
+                "cells": [
+                    { "cellType": "markdown", "source": "# Notebook Heading\nIntro text" },
+                    { "cellType": "code", "source": "x = 1\nlatency_ms = measure_fts5_trigram()" }
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+
+    // Verify FTS5 incremental sync populated search_docs
+    assert!(notes.engine.search_db.indexed_doc_count("default").unwrap() >= 3);
+
+    // 2. Boolean + negation: `(alpha OR JWT) -tag:#archive` -> only Search Design
+    let r_bool = notes
+        .engine
+        .command("notes.search", json!({ "query": "(alpha OR JWT) -tag:#archive" }))
+        .await
+        .unwrap();
+    let hits = r_bool["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["meta"]["title"], "Search Design");
+
+    // 3. Subtree tag + YAML property operator (pure metadata Stage 1 pruning)
+    let r_meta = notes
+        .engine
+        .command("notes.search", json!({ "query": "tag:#arch [status:in_progress] [owner]" }))
+        .await
+        .unwrap();
+    assert_eq!(r_meta["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(r_meta["hits"][0]["meta"]["title"], "Search Design");
+
+    // 4. Case sensitivity: `match-case:Token` matches, `match-case:TOKEN` does not
+    let r_cs_ok = notes
+        .engine
+        .command("notes.search", json!({ "query": "match-case:Token" }))
+        .await
+        .unwrap();
+    assert_eq!(r_cs_ok["hits"].as_array().unwrap().len(), 1);
+    let r_cs_miss = notes
+        .engine
+        .command("notes.search", json!({ "query": "match-case:TOKEN" }))
+        .await
+        .unwrap();
+    assert_eq!(r_cs_miss["hits"].as_array().unwrap().len(), 0);
+
+    // 5. Regex + invalid regex graceful error
+    let r_re = notes
+        .engine
+        .command("notes.search", json!({ "query": "/err-\\d{3}/i" }))
+        .await
+        .unwrap();
+    assert_eq!(r_re["hits"].as_array().unwrap().len(), 1);
+    let r_re_bad = notes
+        .engine
+        .command("notes.search", json!({ "query": "/[unclosed/" }))
+        .await
+        .unwrap();
+    assert!(r_re_bad["error"].as_str().is_some());
+
+    // 6. Structural `line:`, `block:`, `section:`
+    let r_line_ok = notes
+        .engine
+        .command("notes.search", json!({ "query": "line:(Redis timeout)" }))
+        .await
+        .unwrap();
+    assert_eq!(r_line_ok["hits"].as_array().unwrap().len(), 1);
+    let line_matches = r_line_ok["hits"][0]["matches"].as_array().unwrap();
+    assert_eq!(line_matches.len(), 1);
+    // Physical line number includes 7 YAML frontmatter lines (--- ... ---)
+    let hit_line = line_matches[0]["line"].as_u64().unwrap() as usize;
+    assert!(hit_line > 10, "line number must include frontmatter offset, got {hit_line}");
+
+    // `block:(alpha beta)` must NOT match across a blank line
+    let r_block_miss = notes
+        .engine
+        .command("notes.search", json!({ "query": "block:(alpha beta)" }))
+        .await
+        .unwrap();
+    assert_eq!(r_block_miss["hits"].as_array().unwrap().len(), 0);
+
+    // `section:(Auth JWT)` matches under `## Auth Flow`, and `section:(JWT ERR-503)` does NOT match
+    // across sibling sections even when the document begins with an `# H1` title.
+    let r_sec_ok = notes
+        .engine
+        .command("notes.search", json!({ "query": "section:(Auth JWT)" }))
+        .await
+        .unwrap();
+    assert_eq!(r_sec_ok["hits"].as_array().unwrap().len(), 1);
+    let r_sec_miss = notes
+        .engine
+        .command("notes.search", json!({ "query": "section:(JWT ERR-503)" }))
+        .await
+        .unwrap();
+    assert_eq!(r_sec_miss["hits"].as_array().unwrap().len(), 0);
+
+    // 7. Task operators (ignoring fenced fake task)
+    let r_todo = notes
+        .engine
+        .command("notes.search", json!({ "query": "task-todo:Redis" }))
+        .await
+        .unwrap();
+    assert_eq!(r_todo["hits"].as_array().unwrap().len(), 1);
+    let r_fake_task = notes
+        .engine
+        .command("notes.search", json!({ "query": "task-todo:Fake" }))
+        .await
+        .unwrap();
+    assert_eq!(r_fake_task["hits"].as_array().unwrap().len(), 0);
+    let r_done = notes
+        .engine
+        .command("notes.search", json!({ "query": "task-done:trigram" }))
+        .await
+        .unwrap();
+    assert_eq!(r_done["hits"].as_array().unwrap().len(), 1);
+
+    // 8. Infix ASCII (`search` matches `research`), 4-char CJK (FTS5 trigram), 2-char CJK, and UTF-16 emoji highlight range
+    let r_infix = notes
+        .engine
+        .command("notes.search", json!({ "query": "search path:Projects/Core" }))
+        .await
+        .unwrap();
+    assert_eq!(r_infix["hits"].as_array().unwrap().len(), 1);
+
+    let r_cjk2 = notes
+        .engine
+        .command("notes.search", json!({ "query": "双链" }))
+        .await
+        .unwrap();
+    assert_eq!(r_cjk2["hits"].as_array().unwrap().len(), 1);
+
+    let r_emoji = notes
+        .engine
+        .command("notes.search", json!({ "query": "line:(🚀 双向链接)" }))
+        .await
+        .unwrap();
+    let em_match = &r_emoji["hits"][0]["matches"][0];
+    let em_text = em_match["text"].as_str().unwrap();
+    let em_ranges = em_match["ranges"].as_array().unwrap();
+    assert!(em_ranges.len() >= 2);
+    // Verify UTF-16 slices decode back cleanly to 🚀 and 双向链接
+    let utf16: Vec<u16> = em_text.encode_utf16().collect();
+    let sliced: Vec<String> = em_ranges
+        .iter()
+        .map(|r| {
+            let s = r[0].as_u64().unwrap() as usize;
+            let e = r[1].as_u64().unwrap() as usize;
+            String::from_utf16(&utf16[s..e]).unwrap()
+        })
+        .collect();
+    assert!(sliced.contains(&"🚀".to_string()));
+    assert!(sliced.contains(&"双向链接".to_string()));
+
+    // 9. Notebook cellIndex & cellLine search
+    let r_nb = notes
+        .engine
+        .command("notes.search", json!({ "query": "measure_fts5_trigram" }))
+        .await
+        .unwrap();
+    assert_eq!(r_nb["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(r_nb["hits"][0]["matches"][0]["cellIndex"], 1);
+    assert_eq!(r_nb["hits"][0]["matches"][0]["cellLine"], 2);
+
+    // 10. PDF per-page indexing & search via notes.pdf.indexText (with etag dedupe)
+    let pdf_b64 = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        b"%PDF-1.7\n%%EOF\n",
+    );
+    let up_pdf = notes
+        .engine
+        .command(
+            "notes.uploadAsset",
+            json!({ "filename": "whitepaper.pdf", "dataBase64": pdf_b64, "mimeType": "application/pdf" }),
+        )
+        .await
+        .unwrap();
+    let pdf_rel = up_pdf["relPath"].as_str().unwrap().to_string();
+    let idx1 = notes
+        .engine
+        .command(
+            "notes.pdf.indexText",
+            json!({
+                "relPath": pdf_rel,
+                "pages": [
+                    { "page": 1, "text": "Introduction to distributed consensus." },
+                    { "page": 4, "text": "QuantumRaft protocol achieves linearizability." }
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(idx1["indexedPages"], 2);
+    assert_eq!(idx1["cached"], false);
+    let idx2 = notes
+        .engine
+        .command(
+            "notes.pdf.indexText",
+            json!({
+                "relPath": pdf_rel,
+                "pages": [{ "page": 1, "text": "Should be skipped because etag unchanged" }]
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(idx2["cached"], true);
+
+    let r_pdf = notes
+        .engine
+        .command("notes.search", json!({ "query": "QuantumRaft" }))
+        .await
+        .unwrap();
+    let pdf_hits = r_pdf["hits"].as_array().unwrap();
+    assert_eq!(pdf_hits.len(), 1);
+    assert_eq!(pdf_hits[0]["meta"]["docKind"], "pdf");
+    assert_eq!(pdf_hits[0]["matches"][0]["page"], 4);
+
+    // 11. MCP `search` exposes structured line hits
+    let mcp_res = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "tool": "notes_call",
+            "arguments": { "action": "search", "args": { "query": "line:(Redis timeout)" } }
+        }),
+    )
+    .await
+    .unwrap();
+    let mcp_txt = mcp_res["content"][0]["text"].as_str().unwrap();
+    let mcp_json: Value = serde_json::from_str(mcp_txt).unwrap();
+    assert_eq!(mcp_json["totalNotes"], 1);
+    assert_eq!(mcp_json["hits"][0]["matches"].as_array().unwrap().len(), 1);
+
+    // 12. Round-1 review regressions:
+    // (a) `project` and `#`-prefixed YAML tags recall cleanly via FTS5 `search_fts`
+    notes
+        .engine
+        .command(
+            "notes.create",
+            json!({
+                "title": "Project Meta Only",
+                "raw": "---\nproject: ApolloMission\ntags:\n  - telemetry\n---\nPlain body text without project or tag word.\n"
+            }),
+        )
+        .await
+        .unwrap();
+    let r_proj = notes
+        .engine
+        .command("notes.search", json!({ "query": "ApolloMission" }))
+        .await
+        .unwrap();
+    assert_eq!(r_proj["hits"].as_array().unwrap().len(), 1);
+    let r_hash_tag = notes
+        .engine
+        .command("notes.search", json!({ "query": "#telemetry" }))
+        .await
+        .unwrap();
+    assert_eq!(r_hash_tag["hits"].as_array().unwrap().len(), 1);
+
+    // (b) HTML Stage 1 & Stage 2 prose alignment (entity decoding + inline tags + script exclusion)
+    notes
+        .engine
+        .command(
+            "notes.create",
+            json!({
+                "title": "Sales Report",
+                "docKind": "html",
+                "raw": "<!doctype html><html><body>\n<script>const hiddenSecret = 'NeverMatchMe';</script>\n<p><b>Sales</b> &amp; Marketing Dashboard</p>\n</body></html>"
+            }),
+        )
+        .await
+        .unwrap();
+    let r_html_ok = notes
+        .engine
+        .command("notes.search", json!({ "query": "\"Sales & Marketing\"" }))
+        .await
+        .unwrap();
+    assert_eq!(r_html_ok["hits"].as_array().unwrap().len(), 1);
+    let r_html_script = notes
+        .engine
+        .command("notes.search", json!({ "query": "/NeverMatchMe/" }))
+        .await
+        .unwrap();
+    assert_eq!(r_html_script["hits"].as_array().unwrap().len(), 0);
+
+    // (c) Parser resilience: empty operators `line:() Redis`, `tag:# Redis`, and stray `)` never drop trailing terms
+    let r_empty_op = notes
+        .engine
+        .command("notes.search", json!({ "query": "line:() tag:# Redis" }))
+        .await
+        .unwrap();
+    assert_eq!(r_empty_op["hits"].as_array().unwrap().len(), 1);
+    let r_stray_paren = notes
+        .engine
+        .command("notes.search", json!({ "query": "JWT) Redis" }))
+        .await
+        .unwrap();
+    assert_eq!(r_stray_paren["hits"].as_array().unwrap().len(), 1);
+
+    // (d) `ignore-case:/regex/`, `line:-foo` unary negation, and structured `errorDetail.key`
+    let r_ic_re = notes
+        .engine
+        .command("notes.search", json!({ "query": "ignore-case:(/token/)" }))
+        .await
+        .unwrap();
+    assert_eq!(r_ic_re["hits"].as_array().unwrap().len(), 1);
+    let r_line_neg = notes
+        .engine
+        .command("notes.search", json!({ "query": "line:(Redis -timeout)" }))
+        .await
+        .unwrap();
+    assert_eq!(r_line_neg["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(r_re_bad["errorDetail"]["key"], "notes.invalidSearchRegex");
+
+    // (e) Deleted PDF file is pruned instead of returning stale ghost hits
+    let def_vault = notes.engine.resolve_vault(None).unwrap();
+    let abs_pdf = crate::vault::resolve_in_vault(std::path::Path::new(&def_vault.root_path), &pdf_rel, false).unwrap();
+    std::fs::remove_file(&abs_pdf).unwrap();
+    let r_pdf_gone = notes
+        .engine
+        .command("notes.search", json!({ "query": "QuantumRaft" }))
+        .await
+        .unwrap();
+    assert_eq!(r_pdf_gone["hits"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn phase4_graph_compact_filters_directions_and_prefs() {
+    let tmp = TempDir::new().unwrap();
+    let hub = ClientHub::new(tmp.path().join("client"), None, false, Arc::new(|_| {}));
+    let notes = crate::start(&hub, &tmp.path().join("app"), "test-box").unwrap();
+
+    notes
+        .engine
+        .command(
+            "notes.create",
+            json!({
+                "title": "Hub Note",
+                "raw": "---\ncreated: 2024-01-15\ntags:\n  - core\n---\nLinks to [[Child Note]], [[Ghost Unresolved]], and ![[diagram.png]].\n"
+            }),
+        )
+        .await
+        .unwrap();
+    notes
+        .engine
+        .command(
+            "notes.create",
+            json!({
+                "title": "Child Note",
+                "raw": "---\ncreated: 2024-06-20\n---\nBack to [[Hub Note]].\n"
+            }),
+        )
+        .await
+        .unwrap();
+    notes
+        .engine
+        .command(
+            "notes.create",
+            json!({
+                "title": "Orphan Note",
+                "raw": "---\ncreated: 2025-01-01\ntags:\n  - solo\n---\nNo links at all.\n"
+            }),
+        )
+        .await
+        .unwrap();
+
+    // Link an AI session to Hub Note
+    notes
+        .engine
+        .command(
+            "notes.links.add",
+            json!({
+                "path": "Hub Note.md",
+                "hostId": "local",
+                "sessionId": "sess-graph-1",
+                "role": "ref",
+                "title": "Graph Planning Session"
+            }),
+        )
+        .await
+        .unwrap();
+
+    // 1. Backward-compatible default call returns `edges` (not `edgePairs`)
+    let legacy = notes.engine.command("notes.graph", json!({})).await.unwrap();
+    assert!(legacy["edges"].as_array().unwrap().len() >= 2);
+    assert!(legacy.get("edgePairs").is_none());
+
+    // 2. Compact mode with unresolved + attachments + sessions + YAML `created` preference
+    let compact = notes
+        .engine
+        .command(
+            "notes.graph",
+            json!({
+                "compact": true,
+                "includeOrphans": false,
+                "includeUnresolved": true,
+                "includeAttachments": true,
+                "includeSessions": true
+            }),
+        )
+        .await
+        .unwrap();
+    let nodes = compact["nodes"].as_array().unwrap();
+    let pairs = compact["edgePairs"].as_array().unwrap();
+    assert!(compact["edges"].as_array().unwrap().is_empty());
+    assert!(!pairs.is_empty());
+    assert!(nodes.iter().all(|n| n["title"] != "Orphan Note"));
+    assert!(nodes.iter().any(|n| n["kind"] == "unresolved" && n["title"] == "Ghost Unresolved"));
+    assert!(nodes.iter().any(|n| n["kind"] == "attachment" && n["title"] == "diagram.png"));
+    assert!(nodes.iter().any(|n| n["kind"] == "session" && n["title"] == "Graph Planning Session"));
+    let hub_node = nodes.iter().find(|n| n["title"] == "Hub Note").unwrap();
+    let child_node = nodes.iter().find(|n| n["title"] == "Child Note").unwrap();
+    assert!(
+        hub_node["createdAt"].as_i64().unwrap() < child_node["createdAt"].as_i64().unwrap(),
+        "YAML `created` dates must order Hub Note (2024-01-15) before Child Note (2024-06-20)"
+    );
+    // Validate every compact edge pair indexes validly into `nodes`
+    for pair in pairs {
+        let a = pair[0].as_u64().unwrap() as usize;
+        let b = pair[1].as_u64().unwrap() as usize;
+        assert!(a < nodes.len() && b < nodes.len() && a != b);
+    }
+
+    // 3. Query filter restricts graph nodes (`tag:#solo` -> only Orphan Note)
+    let filtered = notes
+        .engine
+        .command("notes.graph", json!({ "compact": true, "query": "tag:#solo" }))
+        .await
+        .unwrap();
+    let fnodes = filtered["nodes"].as_array().unwrap();
+    assert_eq!(fnodes.len(), 1);
+    assert_eq!(fnodes[0]["title"], "Orphan Note");
+
+    // 4. Local directional graph (`out` vs `in`)
+    notes
+        .engine
+        .command(
+            "notes.create",
+            json!({ "title": "Leaf Out", "body": "Target only." }),
+        )
+        .await
+        .unwrap();
+    notes
+        .engine
+        .command(
+            "notes.create",
+            json!({ "title": "One Way", "body": "Points to [[Leaf Out]]." }),
+        )
+        .await
+        .unwrap();
+    let dir_out = notes
+        .engine
+        .command("notes.graph", json!({ "path": "One Way.md", "depth": 1, "direction": "out" }))
+        .await
+        .unwrap();
+    assert!(dir_out["nodes"].as_array().unwrap().iter().any(|n| n["title"] == "Leaf Out"));
+    let dir_in = notes
+        .engine
+        .command("notes.graph", json!({ "path": "One Way.md", "depth": 1, "direction": "in" }))
+        .await
+        .unwrap();
+    assert!(!dir_in["nodes"].as_array().unwrap().iter().any(|n| n["title"] == "Leaf Out"));
+
+    // Bidirectional local graph (`Hub Note <-> Child Note`): `out` keeps ONLY `Hub -> Child`, `in` keeps ONLY `Child -> Hub`
+    let bi_out = notes
+        .engine
+        .command("notes.graph", json!({ "path": "Hub Note.md", "depth": 1, "direction": "out" }))
+        .await
+        .unwrap();
+    let bi_out_edges = bi_out["edges"].as_array().unwrap();
+    assert_eq!(bi_out_edges.len(), 1);
+    assert_eq!(bi_out_edges[0]["source"], "Hub Note.md");
+    assert_eq!(bi_out_edges[0]["target"], "Child Note.md");
+
+    let bi_in = notes
+        .engine
+        .command("notes.graph", json!({ "path": "Hub Note.md", "depth": 1, "direction": "in" }))
+        .await
+        .unwrap();
+    let bi_in_edges = bi_in["edges"].as_array().unwrap();
+    assert_eq!(bi_in_edges.len(), 1);
+    assert_eq!(bi_in_edges[0]["source"], "Child Note.md");
+    assert_eq!(bi_in_edges[0]["target"], "Hub Note.md");
+
+    // Invalid regex query filter returns empty graph instead of flashing the entire unfiltered vault
+    let bad_q = notes
+        .engine
+        .command("notes.graph", json!({ "compact": true, "query": "/[unclosed/" }))
+        .await
+        .unwrap();
+    assert!(bad_q["nodes"].as_array().unwrap().is_empty());
+
+    // Note linked only to an unresolved target stays visible when `includeOrphans: false, includeUnresolved: true`
+    notes
+        .engine
+        .command("notes.create", json!({ "title": "Ghost Linker", "body": "Only links [[Missing Target]]." }))
+        .await
+        .unwrap();
+    let ghost_keep = notes
+        .engine
+        .command("notes.graph", json!({ "compact": true, "includeOrphans": false, "includeUnresolved": true }))
+        .await
+        .unwrap();
+    assert!(ghost_keep["nodes"].as_array().unwrap().iter().any(|n| n["title"] == "Ghost Linker"));
+
+    // 5. Graph preferences round-trip persistence in notes.db kv
+    notes
+        .engine
+        .command(
+            "notes.graph.savePrefs",
+            json!({
+                "prefs": {
+                    "colorGroups": [{ "query": "tag:#core", "color": "#ef4444" }],
+                    "repelForce": 420
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    let loaded = notes.engine.command("notes.graph.getPrefs", json!({})).await.unwrap();
+    assert_eq!(loaded["prefs"]["repelForce"], 420);
+    assert_eq!(loaded["prefs"]["colorGroups"][0]["query"], "tag:#core");
+}
+
+#[tokio::test]
+async fn phase6_json_canvas_crud_search_links_rename_cycles_and_mcp() {
+    let dir = TempDir::new().unwrap();
+    let hub = ClientHub::new(dir.path().join("client"), None, false, Arc::new(|_| {}));
+    let notes = crate::start(&hub, &dir.path().join("app"), "test-pc").unwrap();
+
+    // Create supporting Markdown notes
+    notes
+        .engine
+        .command(
+            "notes.create",
+            json!({
+                "folder": "Specs",
+                "title": "Design Spec",
+                "body": "# Design Spec\n\nCore architecture notes.\n"
+            }),
+        )
+        .await
+        .unwrap();
+    notes
+        .engine
+        .command(
+            "notes.create",
+            json!({
+                "title": "Linked Target",
+                "body": "# Linked Target\n\nReferenced from canvas text card.\n"
+            }),
+        )
+        .await
+        .unwrap();
+
+    // 1. Create a lossless JSON Canvas 1.0 document containing unknown plugin metadata
+    let raw_canvas = serde_json::to_string_pretty(&json!({
+        "customRootMeta": { "owner": "phase6" },
+        "nodes": [
+            {
+                "id": "grp-1",
+                "type": "group",
+                "x": -40,
+                "y": -40,
+                "width": 760,
+                "height": 420,
+                "label": "Core Cluster",
+                "color": "4",
+                "customGroupFlag": true
+            },
+            {
+                "id": "txt-1",
+                "type": "text",
+                "x": 0,
+                "y": 0,
+                "width": 300,
+                "height": 180,
+                "text": "## Overview\n- [ ] Verify canvas indexing #canvas-tag\nSee [[Linked Target]]",
+                "customNodeTag": "keep-me"
+            },
+            {
+                "id": "file-1",
+                "type": "file",
+                "x": 380,
+                "y": 0,
+                "width": 300,
+                "height": 220,
+                "file": "Specs/Design Spec.md",
+                "subpath": "#Design Spec"
+            },
+            {
+                "id": "lnk-1",
+                "type": "link",
+                "x": 0,
+                "y": 240,
+                "width": 300,
+                "height": 110,
+                "url": "https://jsoncanvas.org/spec/1.0/"
+            }
+        ],
+        "edges": [
+            {
+                "id": "edge-1",
+                "fromNode": "txt-1",
+                "fromSide": "right",
+                "toNode": "file-1",
+                "toSide": "left",
+                "toEnd": "arrow",
+                "label": "implements",
+                "customEdgeMeta": 42
+            }
+        ]
+    }))
+    .unwrap();
+
+    let created = notes
+        .engine
+        .command(
+            "notes.create",
+            json!({
+                "title": "System Map",
+                "docKind": "canvas",
+                "raw": raw_canvas
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created["note"]["meta"]["docKind"], "canvas");
+    assert_eq!(created["note"]["meta"]["path"], "System Map.canvas");
+    assert_eq!(created["note"]["meta"]["checksTotal"], 1);
+    assert_eq!(created["note"]["meta"]["checksDone"], 0);
+
+    // 2. Search Pro indexes group labels, text card prose, and edge labels
+    let s_group = notes
+        .engine
+        .command("notes.search", json!({ "query": "\"Core Cluster\"" }))
+        .await
+        .unwrap();
+    assert!(
+        s_group["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["meta"]["path"] == "System Map.canvas"),
+        "group label should be searchable"
+    );
+    let s_edge = notes
+        .engine
+        .command("notes.search", json!({ "query": "implements" }))
+        .await
+        .unwrap();
+    assert!(
+        s_edge["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["meta"]["path"] == "System Map.canvas"),
+        "edge label should be searchable"
+    );
+
+    // 3. Backlinks & Graph reflect both `file` card and `text` card wikilink
+    let mentions = notes
+        .engine
+        .command("notes.mentions", json!({ "path": "Specs/Design Spec.md" }))
+        .await
+        .unwrap();
+    assert!(
+        mentions["backlinks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["sourcePath"] == "System Map.canvas"),
+        "file card should appear in target note backlinks"
+    );
+    let graph = notes
+        .engine
+        .command("notes.graph", json!({ "compact": true }))
+        .await
+        .unwrap();
+    let gnodes = graph["nodes"].as_array().unwrap();
+    let idx_canvas = gnodes.iter().position(|n| n["path"] == "System Map.canvas").unwrap();
+    let idx_spec = gnodes.iter().position(|n| n["path"] == "Specs/Design Spec.md").unwrap();
+    let idx_linked = gnodes.iter().position(|n| n["path"] == "Linked Target.md").unwrap();
+    let pairs = graph["edgePairs"].as_array().unwrap();
+    assert!(pairs.iter().any(|p| p[0] == idx_canvas && p[1] == idx_spec));
+    assert!(pairs.iter().any(|p| p[0] == idx_canvas && p[1] == idx_linked));
+
+    // 4. Non-recursive embed summary for `![[System Map.canvas]]`
+    let emb = notes
+        .engine
+        .command(
+            "notes.resolveEmbed",
+            json!({ "target": "System Map.canvas", "ancestors": [] }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(emb["kind"], "canvas");
+    assert_eq!(emb["resolvedPath"], "System Map.canvas");
+
+    // 5. Rename note & folder -> `.canvas` file cards + text wikilinks update losslessly
+    notes
+        .engine
+        .command(
+            "notes.rename",
+            json!({
+                "fromPath": "Specs/Design Spec.md",
+                "toPath": "Specs/Architecture Spec.md",
+                "updateLinks": true
+            }),
+        )
+        .await
+        .unwrap();
+    notes
+        .engine
+        .command(
+            "notes.folder.rename",
+            json!({
+                "fromPath": "Specs",
+                "toPath": "Docs",
+                "updateLinks": true
+            }),
+        )
+        .await
+        .unwrap();
+    let after_ren = notes
+        .engine
+        .command("notes.get", json!({ "path": "System Map.canvas" }))
+        .await
+        .unwrap();
+    let parsed_after: Value = serde_json::from_str(after_ren["raw"].as_str().unwrap()).unwrap();
+    assert_eq!(parsed_after["customRootMeta"]["owner"], "phase6");
+    let file_node = parsed_after["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == "file-1")
+        .unwrap();
+    assert_eq!(file_node["file"], "Docs/Architecture Spec.md");
+    assert_eq!(file_node["subpath"], "#Design Spec");
+
+    // 6. Cycle detection blocks self-reference and 2-canvas cycle
+    let self_cycle_raw = serde_json::to_string(&json!({
+        "nodes": [{
+            "id": "self-1", "type": "file", "x": 0, "y": 0, "width": 300, "height": 200,
+            "file": "System Map.canvas"
+        }],
+        "edges": []
+    }))
+    .unwrap();
+    let self_err = notes
+        .engine
+        .command("notes.save", json!({ "path": "System Map.canvas", "raw": self_cycle_raw }))
+        .await
+        .unwrap_err();
+    assert!(self_err.to_string().contains("cycle"));
+
+    // Create Canvas B pointing to System Map.canvas, then attempt System Map -> Canvas B (2-cycle)
+    notes
+        .engine
+        .command(
+            "notes.create",
+            json!({
+                "title": "Board B",
+                "docKind": "canvas",
+                "nodes": [{
+                    "id": "ref-a", "type": "file", "x": 0, "y": 0, "width": 300, "height": 200,
+                    "file": "System Map.canvas"
+                }]
+            }),
+        )
+        .await
+        .unwrap();
+    let two_cycle_raw = serde_json::to_string(&json!({
+        "nodes": [{
+            "id": "ref-b", "type": "file", "x": 0, "y": 0, "width": 300, "height": 200,
+            "file": "Board B.canvas"
+        }],
+        "edges": []
+    }))
+    .unwrap();
+    assert!(notes
+        .engine
+        .command("notes.save", json!({ "path": "System Map.canvas", "raw": two_cycle_raw }))
+        .await
+        .is_err());
+
+    // 7. MCP get_canvas, create_canvas, patch_canvas (lossless + cascading delete + cycle guard + patch_text reject)
+    let mcp_get = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "tool": "notes_call",
+            "sessionId": "s-canvas",
+            "arguments": { "action": "get_canvas", "args": { "path": "System Map.canvas" } }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_ne!(mcp_get["isError"], true);
+    let get_json: Value = serde_json::from_str(mcp_get["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(get_json["artifact"]["docKind"], "canvas");
+    assert_eq!(get_json["nodeCount"], 4);
+
+    let mcp_patch = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "tool": "notes_call",
+            "sessionId": "s-canvas",
+            "arguments": {
+                "action": "patch_canvas",
+                "args": {
+                    "path": "System Map.canvas",
+                    "updateNodes": [{ "id": "txt-1", "text": "## Updated Overview\nAll green" }],
+                    "addNodes": [{ "id": "txt-2", "type": "text", "text": "New card", "x": 760, "y": 0, "width": 260, "height": 140 }],
+                    "addEdges": [{ "fromNode": "file-1", "toNode": "txt-2", "label": "feeds" }],
+                    "removeNodes": ["lnk-1"]
+                }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_ne!(mcp_patch["isError"], true);
+
+    let after_patch = notes
+        .engine
+        .command("notes.get", json!({ "path": "System Map.canvas" }))
+        .await
+        .unwrap();
+    let parsed_patch: Value = serde_json::from_str(after_patch["raw"].as_str().unwrap()).unwrap();
+    // Unknown fields preserved after MCP patch
+    assert_eq!(parsed_patch["customRootMeta"]["owner"], "phase6");
+    let txt1 = parsed_patch["nodes"].as_array().unwrap().iter().find(|n| n["id"] == "txt-1").unwrap();
+    assert_eq!(txt1["customNodeTag"], "keep-me");
+    assert_eq!(txt1["text"], "## Updated Overview\nAll green");
+    assert!(parsed_patch["nodes"].as_array().unwrap().iter().any(|n| n["id"] == "txt-2"));
+    assert!(!parsed_patch["nodes"].as_array().unwrap().iter().any(|n| n["id"] == "lnk-1"));
+    assert_eq!(parsed_patch["edges"].as_array().unwrap().len(), 2);
+
+    // patch_text must reject .canvas files
+    let bad_patch_text = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "tool": "notes_call",
+            "sessionId": "s-canvas",
+            "arguments": {
+                "action": "patch_text",
+                "args": { "path": "System Map.canvas", "oldText": "Overview", "newText": "Broken" }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bad_patch_text["isError"], true);
+
+    // MCP create_canvas in plan mode (ArtifactsOnly) routes cleanly under AI Artifacts/
+    notes.engine.observe(
+        "local",
+        "session.updated",
+        &json!({ "id": "s-plan-c", "permissionMode": "plan" }),
+    );
+    let mcp_create_plan = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "tool": "notes_call",
+            "sessionId": "s-plan-c",
+            "projectName": "demo",
+            "arguments": {
+                "action": "create_canvas",
+                "args": {
+                    "title": "Plan Map",
+                    "nodes": [{ "id": "n1", "type": "text", "text": "Step 1" }]
+                }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_ne!(mcp_create_plan["isError"], true);
+    let plan_json: Value = serde_json::from_str(mcp_create_plan["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(plan_json["artifact"]["docKind"], "canvas");
+    assert!(plan_json["artifact"]["path"].as_str().unwrap().starts_with("AI Artifacts/"));
+
+    // 8. Round-1 review regressions:
+    // (a) Renaming a .canvas keeps `.canvas` (never `.canvas.md`), preserves explicit `.canvas` links,
+    //     and renaming a same-stem .md note never corrupts `![[...canvas]]`.
+    notes
+        .engine
+        .command(
+            "notes.create",
+            json!({
+                "title": "Board Host",
+                "body": "Embed board: ![[System Map.canvas]] and note: [[System Map.md]].\n"
+            }),
+        )
+        .await
+        .unwrap();
+    notes
+        .engine
+        .command(
+            "notes.create",
+            json!({ "title": "System Map", "body": "# Same Stem Note\n" }),
+        )
+        .await
+        .unwrap();
+    notes
+        .engine
+        .command(
+            "notes.rename",
+            json!({ "fromPath": "System Map.md", "toPath": "System Note.md", "updateLinks": true }),
+        )
+        .await
+        .unwrap();
+    let host_after_md = notes
+        .engine
+        .command("notes.get", json!({ "path": "Board Host.md" }))
+        .await
+        .unwrap();
+    assert!(host_after_md["body"].as_str().unwrap().contains("![[System Map.canvas]]"));
+    assert!(host_after_md["body"].as_str().unwrap().contains("[[System Note.md]]"));
+
+    let ren_canvas = notes
+        .engine
+        .command(
+            "notes.rename",
+            json!({ "fromPath": "System Map.canvas", "toPath": "Boards/Arch Map", "updateLinks": true }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ren_canvas["note"]["meta"]["path"], "Boards/Arch Map.canvas");
+    assert_eq!(ren_canvas["note"]["meta"]["docKind"], "canvas");
+    // Cross-format rename rejected
+    assert!(notes
+        .engine
+        .command(
+            "notes.rename",
+            json!({ "fromPath": "Boards/Arch Map.canvas", "toPath": "Boards/Arch Map.md" }),
+        )
+        .await
+        .is_err());
+    let host_after_canvas = notes
+        .engine
+        .command("notes.get", json!({ "path": "Board Host.md" }))
+        .await
+        .unwrap();
+    assert!(host_after_canvas["body"]
+        .as_str()
+        .unwrap()
+        .contains("![[Boards/Arch Map.canvas]]"));
+    // Extensionless subpath resolve_wikilink finds `.canvas`
+    let sub_embed = notes
+        .engine
+        .command(
+            "notes.resolveEmbed",
+            json!({ "sourcePath": "Board Host.md", "target": "Boards/Arch Map" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sub_embed["kind"], "canvas");
+
+    // (b) Normalized path cycle bypass (`./` and `sub/../`) is rejected, while plain text-card
+    //     `[[...canvas]]` mention does NOT falsely block an acyclic file card.
+    let dot_cycle_raw = serde_json::to_string(&json!({
+        "nodes": [{
+            "id": "dot-1", "type": "file", "x": 0, "y": 0, "width": 280, "height": 180,
+            "file": "./Boards/sub/../Arch Map.canvas"
+        }],
+        "edges": []
+    }))
+    .unwrap();
+    assert!(notes
+        .engine
+        .command("notes.save", json!({ "path": "Boards/Arch Map.canvas", "raw": dot_cycle_raw }))
+        .await
+        .is_err());
+
+    // Text-only mention of Arch Map inside TextMentionBoard.canvas must not trigger false cycle
+    notes
+        .engine
+        .command(
+            "notes.create",
+            json!({
+                "title": "TextMentionBoard",
+                "docKind": "canvas",
+                "nodes": [{
+                    "id": "m1", "type": "text", "x": 0, "y": 0, "width": 260, "height": 120,
+                    "text": "See [[Boards/Arch Map.canvas]] for context."
+                }]
+            }),
+        )
+        .await
+        .unwrap();
+    let non_cycle_raw = serde_json::to_string(&json!({
+        "nodes": [{
+            "id": "f-ok", "type": "file", "x": 0, "y": 0, "width": 260, "height": 140,
+            "file": "TextMentionBoard.canvas"
+        }],
+        "edges": []
+    }))
+    .unwrap();
+    notes
+        .engine
+        .command("notes.save", json!({ "path": "Boards/Arch Map.canvas", "raw": non_cycle_raw }))
+        .await
+        .unwrap();
+
+    // (c) `create_artifact(format="canvas")` routes under `AI Artifacts/` even in normal Full mode
+    let mcp_art_full = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "tool": "notes_call",
+            "sessionId": "s-canvas",
+            "projectName": "demo",
+            "arguments": {
+                "action": "create_artifact",
+                "args": {
+                    "format": "canvas",
+                    "title": "Full Mode Artifact Board",
+                    "nodes": [{ "id": "a1", "type": "text", "text": "Artifact node" }]
+                }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_ne!(mcp_art_full["isError"], true);
+    let art_full_json: Value =
+        serde_json::from_str(mcp_art_full["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(art_full_json["artifact"]["path"]
+        .as_str()
+        .unwrap()
+        .starts_with("AI Artifacts/"));
+
+    // (d) Confirm-mode `get_canvas` reads staged `pendingCreate` canvas
+    notes
+        .engine
+        .command("notes.settings.set", json!({ "writePolicy": "confirm" }))
+        .await
+        .unwrap();
+    let mcp_staged = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "tool": "notes_call",
+            "sessionId": "s-confirm-c",
+            "arguments": {
+                "action": "create_canvas",
+                "args": {
+                    "title": "Staged Board",
+                    "nodes": [{ "id": "st-1", "type": "text", "text": "Staged content" }]
+                }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let staged_json: Value =
+        serde_json::from_str(mcp_staged["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(staged_json["status"], "pending_confirmation");
+    let staged_path = staged_json["path"].as_str().unwrap().to_string();
+    let mcp_get_staged = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "tool": "notes_call",
+            "sessionId": "s-confirm-c",
+            "arguments": { "action": "get_canvas", "args": { "path": staged_path } }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_ne!(mcp_get_staged["isError"], true);
+    let get_staged_json: Value =
+        serde_json::from_str(mcp_get_staged["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(get_staged_json["nodeCount"], 1);
 }

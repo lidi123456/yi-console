@@ -4,7 +4,7 @@
 // (reusing the same desktop source discovery as `bots.ts`).
 
 import { useSyncExternalStore } from 'react';
-import { reconcilePendingNoteActivities, upsertNoteActivity } from './chatNoteParse';
+import { buildNoteUrl, reconcilePendingNoteActivities, upsertNoteActivity } from './chatNoteParse';
 import {
   extractMcpToolNames,
   hasCurrentNotesMcp,
@@ -13,7 +13,9 @@ import {
   sideChatNotesClientMcp,
   stripNotesMcpInstructions,
 } from './notesMcpSync';
-import { rpcErrorDetail } from './rpcError';
+import { rpcErrorDetail, type ErrorDetail } from './rpcError';
+import { onPreviewTransportOpen, previewBaseUrl } from './previewUrls';
+import { isHttpPreviewBase } from './previewSupport';
 import { hubCall, rpc } from './transport';
 import { agentCaps, type AgentInfo, type SessionClientMcp, type SessionInfo } from './types';
 import { lsGet, lsSet } from './util';
@@ -120,7 +122,7 @@ export function unmapHost(src: string, clientHost: string): string | null {
 export type NoteStatus = 'todo' | 'in_progress' | 'in_review' | 'done' | 'archived';
 export type NotePriority = 'low' | 'medium' | 'high';
 export type NotesWritePolicy = 'direct' | 'confirm' | 'readonly';
-export type NoteDocKind = 'markdown' | 'notebook' | 'html';
+export type NoteDocKind = 'markdown' | 'notebook' | 'html' | 'pdf' | 'canvas';
 export type ArtifactGroupBy = 'project' | 'date' | 'flat';
 export type ArtifactWriteMode = 'direct' | 'followPolicy';
 
@@ -167,11 +169,118 @@ export interface OutlineHeading {
   line: number;
 }
 
+export interface NoteBlock {
+  id: string;
+  startLine: number;
+  endLine: number;
+  preview: string;
+}
+
+export interface AnchorCandidate {
+  blockId?: string | null;
+  line: number;
+  preview: string;
+}
+
+export interface NoteAnchorsResult {
+  path: string;
+  etag?: string;
+  headings: OutlineHeading[];
+  blocks: NoteBlock[];
+  candidates: AnchorCandidate[];
+}
+
+export interface BlockSearchHit {
+  path: string;
+  title: string;
+  folder: string;
+  blockId: string;
+  line: number;
+  preview: string;
+}
+
+export interface ExternalLinkRef {
+  kind: 'web' | 'code' | 'file' | string;
+  target: string;
+  label?: string;
+  line?: number;
+  inFrontmatter?: boolean;
+}
+
+export interface OutgoingUnlinkedHit {
+  targetPath: string;
+  targetTitle: string;
+  matchedTerm: string;
+  line: number;
+  snippet: string;
+}
+
+export interface NoteBookmark {
+  id: string;
+  vaultId: string;
+  parentId?: string;
+  kind: 'file' | 'heading' | 'block' | 'search' | 'folder' | 'group';
+  title: string;
+  path?: string;
+  subpath?: string;
+  query?: string;
+  sortOrder: number;
+  createdAt: number;
+}
+
+export interface EmbedResolveResult {
+  kind: 'note' | 'image' | 'pdf' | 'audio' | 'video' | 'canvas' | 'missing' | 'cycle';
+  target: string;
+  resolvedPath?: string;
+  title?: string;
+  markdown?: string;
+  startLine?: number;
+  endLine?: number;
+  truncated?: boolean;
+  mimeType?: string;
+  sizeBytes?: number;
+  etag?: string;
+  anchor?: string;
+}
+
+export interface AssetStreamInfo {
+  relPath: string;
+  mimeType: string;
+  kind: 'image' | 'pdf' | 'audio' | 'video';
+  sizeBytes: number;
+  etag: string;
+  previewName: string;
+  previewToken?: string;
+  httpBase?: string;
+}
+
+export interface AssetChunkResult {
+  relPath: string;
+  mimeType: string;
+  kind: string;
+  offset: number;
+  length: number;
+  totalSize: number;
+  eof: boolean;
+  etag: string;
+  dataBase64: string;
+}
+
+export interface NoteMentionsResult {
+  path: string;
+  backlinks: BacklinkHit[];
+  unlinkedMentions: BacklinkHit[];
+  outgoingUnlinkedMentions: OutgoingUnlinkedHit[];
+}
+
 export interface OutlinkRef {
   raw: string;
   target: string;
   alias?: string;
   heading?: string;
+  blockId?: string;
+  isEmbed?: boolean;
+  inFrontmatter?: boolean;
   resolvedPath?: string;
   line: number;
 }
@@ -181,6 +290,12 @@ export interface BacklinkHit {
   sourceTitle: string;
   line: number;
   snippet: string;
+  context?: string;
+  isEmbed?: boolean;
+  inFrontmatter?: boolean;
+  heading?: string;
+  blockId?: string;
+  matchedTerm?: string;
 }
 
 export interface NoteMeta {
@@ -195,6 +310,7 @@ export interface NoteMeta {
   due?: string;
   pinned: boolean;
   tags: string[];
+  aliases?: string[];
   checksDone: number;
   checksTotal: number;
   createdAt: number;
@@ -215,11 +331,15 @@ export interface NoteDetail {
   body: string;
   properties: Record<string, unknown>;
   outline: OutlineHeading[];
+  blocks?: NoteBlock[];
   outlinks: OutlinkRef[];
   backlinks: BacklinkHit[];
   unlinkedMentions?: BacklinkHit[];
+  externalLinks?: ExternalLinkRef[];
   frontmatterLines: number;
 }
+
+export type GraphNodeKind = 'note' | 'unresolved' | 'attachment' | 'session';
 
 export interface GraphNode {
   path: string;
@@ -229,6 +349,8 @@ export interface GraphNode {
   status?: NoteStatus;
   linkCount: number;
   isFocus: boolean;
+  kind?: GraphNodeKind;
+  createdAt?: number;
 }
 
 export interface GraphEdge {
@@ -239,6 +361,28 @@ export interface GraphEdge {
 export interface VaultGraph {
   nodes: GraphNode[];
   edges: GraphEdge[];
+  edgePairs?: [number, number][];
+  totalNotes?: number;
+  truncated?: boolean;
+}
+
+export interface GraphColorGroup {
+  id: string;
+  query: string;
+  color: string;
+}
+
+export interface GraphPrefs {
+  colorGroups?: GraphColorGroup[];
+  centerForce?: number;
+  repelForce?: number;
+  linkForce?: number;
+  linkDistance?: number;
+  includeOrphans?: boolean;
+  includeUnresolved?: boolean;
+  includeAttachments?: boolean;
+  includeSessions?: boolean;
+  showArrows?: boolean;
 }
 
 export interface FolderNode {
@@ -276,10 +420,29 @@ export interface PendingWrite {
   createdAt: number;
 }
 
+export interface SearchLineMatch {
+  line: number;
+  text: string;
+  ranges?: [number, number][];
+  cellIndex?: number;
+  cellLine?: number;
+  page?: number;
+}
+
 export interface SearchHit {
   meta: NoteMeta;
   score: number;
   snippet: string;
+  matches?: SearchLineMatch[];
+  matchCount?: number;
+}
+
+export interface SearchResponse {
+  hits: SearchHit[];
+  totalNotes?: number;
+  totalMatches?: number;
+  error?: string;
+  errorDetail?: ErrorDetail;
 }
 
 export interface NoteHistoryEntry {
@@ -712,6 +875,14 @@ export function invalidateNoteAsset(vaultId: string, relPath: string, src?: stri
       assetCache.delete(key);
     }
   }
+  for (const [key, entry] of Array.from(mediaUrlCache.entries())) {
+    if (!key.startsWith(prefix)) continue;
+    const entryRel = entry.info.relPath.replace(/\\/g, '/').trim();
+    if (entryRel === norm || entryRel.endsWith(`/${base}`) || entryRel === base) {
+      if (entry.blob) URL.revokeObjectURL(entry.url);
+      mediaUrlCache.delete(key);
+    }
+  }
   assetRev += 1;
   update({ version: state.version + 1, assetRev });
 }
@@ -760,6 +931,95 @@ export async function loadNoteAssetBlob(
     const bytes = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
     return new Blob([bytes], { type: res.mimeType || 'image/png' });
+  } catch {
+    return null;
+  }
+}
+
+/** Build a canonical `yi-note://` deep link with optional `#Heading` or `#^block-id` anchor. */
+export function buildNoteDeepLink(vaultId: string, relPath: string, anchor?: string): string {
+  const cleanAnchor = anchor?.trim().replace(/^#/, '').trim();
+  return buildNoteUrl(vaultId, relPath, cleanAnchor || undefined);
+}
+
+/** Remote-only Blob URL cache (`src::vaultId::relPath::etag` -> object URL).
+ *  Local `preview.file` tokens are ephemeral per hub process / LRU, so local URLs are always built fresh. */
+const mediaUrlCache = new Map<string, { url: string; blob: boolean; info: AssetStreamInfo }>();
+
+onPreviewTransportOpen(() => {
+  for (const entry of mediaUrlCache.values()) {
+    if (entry.blob) URL.revokeObjectURL(entry.url);
+  }
+  mediaUrlCache.clear();
+  assetRev += 1;
+  update({ assetRev });
+});
+
+/** Resolve a streaming URL for vault PDF/audio/video/image/SVG assets.
+ *  Locally (`src === ''`), uses `preview.file` (`ahfs`/`/fsv/`) HTTP 206 Range streaming (zero Base64).
+ *  Over remote relay (`src !== ''`), streams via `<= 1 MiB` chunked `notes.assetChunk` calls into a Blob URL. */
+export async function loadNoteMediaUrl(
+  vaultId: string,
+  relPath: string,
+  notePath?: string,
+  src?: string,
+): Promise<{ url: string; info: AssetStreamInfo } | null> {
+  const effSrc = effectiveNotesSrc(src) ?? '';
+  try {
+    const defaultBase = !effSrc ? await previewBaseUrl() : '';
+    const wantHttpStream = !effSrc && !isHttpPreviewBase(defaultBase);
+    const info = await notesCall<AssetStreamInfo>(
+      'notes.assetStream',
+      { vaultId, relPath, notePath, httpStream: wantHttpStream },
+      src,
+    );
+    if (!info) return null;
+
+    // Local desktop / yi-web: always use the freshly issued `previewToken` (never cache stale hub tokens)
+    if (!effSrc && info.previewToken) {
+      const base =
+        wantHttpStream && (info.kind === 'video' || info.kind === 'audio') && info.httpBase
+          ? info.httpBase.replace(/\/?$/, '/')
+          : defaultBase;
+      const url = `${base}${info.previewToken}/${encodeURIComponent(info.previewName)}?v=${encodeURIComponent(info.etag)}`;
+      return { url, info };
+    }
+
+    const cacheKey = `${effSrc}::${vaultId}::${info.relPath}::${info.etag}`;
+    const hit = mediaUrlCache.get(cacheKey);
+    if (hit) return { url: hit.url, info: hit.info };
+
+    // Remote relay fallback: chunked <= 1 MiB reads assembled into a local Blob URL
+    const parts: BlobPart[] = [];
+    let offset = 0;
+    const chunkLen = 512 * 1024;
+    for (let guard = 0; guard < 128; guard++) {
+      const chunk = await notesCall<AssetChunkResult>(
+        'notes.assetChunk',
+        { vaultId, relPath: info.relPath, notePath, offset, length: chunkLen },
+        src,
+      );
+      if (chunk.dataBase64) {
+        const bin = atob(chunk.dataBase64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        parts.push(bytes);
+      }
+      offset += chunk.length;
+      if (chunk.eof || chunk.length === 0) break;
+    }
+    const blob = new Blob(parts, { type: info.mimeType || 'application/octet-stream' });
+    const url = URL.createObjectURL(blob);
+    if (mediaUrlCache.size > 48) {
+      const oldestKey = mediaUrlCache.keys().next().value;
+      if (oldestKey) {
+        const oldest = mediaUrlCache.get(oldestKey);
+        if (oldest?.blob) URL.revokeObjectURL(oldest.url);
+        mediaUrlCache.delete(oldestKey);
+      }
+    }
+    mediaUrlCache.set(cacheKey, { url, blob: true, info });
+    return { url, info };
   } catch {
     return null;
   }

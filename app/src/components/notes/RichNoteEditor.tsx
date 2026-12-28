@@ -19,8 +19,13 @@ import {
   useRef,
   useState,
 } from 'react';
+import { writeClipboard } from '../../clipboard';
 import { getT, useLang } from '../../i18n';
-import { notesCall, type NoteMeta } from '../../notes';
+import {
+  notesCall,
+  type BlockSearchHit,
+  type NoteAnchorsResult,
+} from '../../notes';
 import { errorToast, toast } from '../../store';
 import { Icon } from '../Icon';
 import { openMenu, type MenuItem } from '../Overlay';
@@ -37,7 +42,14 @@ import {
 } from './noteSelection';
 import { subscribeCodeHighlight } from './noteCodeHighlight';
 import { isDraftNotePath } from './noteDrafts';
-import { markdownToTiptapDoc, tiptapDocToMarkdown, type MdNode } from './noteMarkdown';
+import { resolveNoteMetaByTarget } from './noteLinks';
+import {
+  classifyEmbedSyntaxTarget,
+  markdownToTiptapDoc,
+  tiptapDocToMarkdown,
+  type MdNode,
+} from './noteMarkdown';
+import { NOTE_DRAG_MIME } from './workspace/workspaceState';
 import {
   EMPTY_FIND_STATE,
   computeNoteReplacement,
@@ -48,23 +60,30 @@ import {
 import {
   NoteCalloutNode,
   NoteCodeBlock,
+  NoteEmbedNode,
   NoteHighlight,
   NoteImageNode,
   NoteMathNode,
+  NoteMediaEmbedNode,
   NoteMermaidNode,
+  NoteQueryNode,
   NoteWhiteboardNode,
   NoteWikilinkNode,
 } from './rich/extensions';
 import {
   NoteCodeHighlight,
   NoteFindHighlight,
+  NoteJumpFlash,
+  NoteSourceLineAttrs,
   NoteTagHighlight,
   codeHighlightPluginKey,
   findPluginKey,
+  jumpFlashPluginKey,
   scrollActiveFindIntoView,
   summarizeFindPlugin,
   type FindPluginAction,
   type FindPluginState,
+  type JumpFlashAction,
 } from './rich/prosemirrorPlugins';
 import { RichSelectionBar } from './rich/selectionBar';
 import { FloatingCommandPopovers, buildSlashItems, executeSlashCommand } from './rich/slashMenu';
@@ -76,6 +95,7 @@ import {
   openTableRowMenuForCell,
 } from './rich/tableHover';
 import {
+  BADGE_WIKI,
   EMPTY_POS_SET,
   RichEditorCtx,
   type FloatingMenuState,
@@ -85,6 +105,7 @@ import {
   type RichSelectionContext,
   type SlashCmdItem,
   type TableHoverState,
+  type WikiCompletionOption,
 } from './rich/types';
 import { WikilinkPreviewPopover, useWikilinkPreview } from './rich/wikilinkPreview';
 
@@ -99,6 +120,34 @@ const t = getT('notes');
 
 const isLiveEditor = (ed: TiptapEditor | null): ed is TiptapEditor => Boolean(ed && !ed.isDestroyed);
 
+function insertBlockAtomSafely(
+  view: TiptapEditor['view'],
+  pos: number,
+  node: Parameters<TiptapEditor['state']['tr']['insert']>[1],
+  useSelection = false,
+) {
+  if (view.isDestroyed) return;
+  const { state } = view;
+  const clamped = Math.max(0, Math.min(pos, state.doc.content.size));
+  const $pos = state.doc.resolve(clamped);
+  let escapeAfter: number | null = null;
+  for (let d = $pos.depth; d > 0; d--) {
+    const name = $pos.node(d).type.name;
+    if (name === 'codeBlock' || name === 'heading' || name === 'table') {
+      escapeAfter = $pos.after(d);
+      break;
+    }
+  }
+  if (escapeAfter !== null) {
+    view.dispatch(state.tr.insert(Math.min(escapeAfter, state.doc.content.size), node));
+  } else if (useSelection) {
+    view.dispatch(state.tr.replaceSelectionWith(node as never));
+  } else {
+    const target = $pos.depth >= 1 ? $pos.after(1) : clamped;
+    view.dispatch(state.tr.insert(Math.min(target, state.doc.content.size), node));
+  }
+}
+
 export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorProps>(function RichNoteEditor(
   {
     src,
@@ -112,6 +161,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
     onChangeBody,
     onToggleReadCheck,
     onOpenWikilink,
+    onOpenNoteAtLine,
     onOpenWhiteboard,
     onAskAi,
     onAskAiSelection,
@@ -191,7 +241,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
     setWikiEditAlias,
     wikiCloseTimerRef,
     handleHoverWikilink,
-  } = useWikilinkPreview({ allNotes, src, vaultId });
+  } = useWikilinkPreview({ allNotes, src, vaultId, currentNotePath: notePath });
   const [cardFind, setCardFind] = useState<{ hits: ReadonlySet<number>; active: number | null }>({
     hits: EMPTY_POS_SET,
     active: null,
@@ -201,10 +251,12 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
     src,
     vaultId,
     notePath,
+    allNotes,
     prefixLines,
     onChangeBody,
     onToggleReadCheck,
     onOpenWikilink,
+    onOpenNoteAtLine,
     onOpenWhiteboard,
     onAskAi,
     onHistoryChange,
@@ -214,10 +266,12 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
     src,
     vaultId,
     notePath,
+    allNotes,
     prefixLines,
     onChangeBody,
     onToggleReadCheck,
     onOpenWikilink,
+    onOpenNoteAtLine,
     onOpenWhiteboard,
     onAskAi,
     onHistoryChange,
@@ -238,13 +292,186 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
     );
   }, [menu, slashItems]);
 
-  const filteredWiki = useMemo(() => {
+  const [cascadeAnchors, setCascadeAnchors] = useState<{
+    key: string;
+    pageTarget: string;
+    data: NoteAnchorsResult;
+  } | null>(null);
+  const [globalBlockHits, setGlobalBlockHits] = useState<BlockSearchHit[]>([]);
+  const jumpFlashTimerRef = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      if (jumpFlashTimerRef.current !== null) window.clearTimeout(jumpFlashTimerRef.current);
+    },
+    [],
+  );
+
+  // Fetch cascade `#heading` / `^block` anchors or `^^` vault-wide blocks dynamically when `[[` menu is active
+  useEffect(() => {
+    if (!menu || menu.kind !== 'wikilink') {
+      setCascadeAnchors(null);
+      setGlobalBlockHits([]);
+      return;
+    }
+    const rawQ = menu.query;
+    let alive = true;
+    if (rawQ.startsWith('^^')) {
+      setCascadeAnchors(null);
+      const q = rawQ.slice(2).trim();
+      const timer = window.setTimeout(() => {
+        void notesCall<{ hits: BlockSearchHit[] }>('notes.searchBlocks', { vaultId, query: q, limit: 12 }, src)
+          .then((res) => {
+            if (alive) setGlobalBlockHits(res.hits ?? []);
+          })
+          .catch(() => {
+            if (alive) setGlobalBlockHits([]);
+          });
+      }, 90);
+      return () => {
+        alive = false;
+        window.clearTimeout(timer);
+      };
+    }
+
+    const hashIdx = rawQ.indexOf('#');
+    if (hashIdx < 0) {
+      setCascadeAnchors(null);
+      setGlobalBlockHits([]);
+      return;
+    }
+    const pagePart = rawQ.slice(0, hashIdx).trim();
+    const resolvedMeta = pagePart ? resolveNoteMetaByTarget(pagePart, allNotes) : null;
+    const targetPath = pagePart ? resolvedMeta?.path ?? null : isDraftNotePath(notePath) ? null : notePath;
+    if (!targetPath) {
+      setCascadeAnchors(null);
+      return;
+    }
+    const cacheKey = `${src ?? ''}::${vaultId}::${targetPath}`;
+    if (cascadeAnchors?.key === cacheKey && cascadeAnchors.pageTarget === pagePart) return;
+    setCascadeAnchors(null);
+    void notesCall<NoteAnchorsResult>('notes.anchors', { vaultId, path: targetPath }, src)
+      .then((res) => {
+        if (alive) setCascadeAnchors({ key: cacheKey, pageTarget: pagePart, data: res });
+      })
+      .catch(() => {
+        if (alive) setCascadeAnchors(null);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [menu, vaultId, src, notePath, allNotes, cascadeAnchors?.key, cascadeAnchors?.pageTarget]);
+
+  const filteredWiki = useMemo<WikiCompletionOption[]>(() => {
     if (!menu || menu.kind !== 'wikilink') return [];
-    const q = menu.query.trim().toLowerCase();
-    return allNotes
-      .filter((n) => !n.inTrash && (!q || n.title.toLowerCase().includes(q) || n.path.toLowerCase().includes(q)))
-      .slice(0, 8);
-  }, [menu, allNotes]);
+    const rawQ = menu.query;
+
+    // 1. Vault-wide block search `[[^^query`
+    if (rawQ.startsWith('^^')) {
+      return globalBlockHits.slice(0, 10).map((h) => ({
+        key: `gb:${h.path}:${h.blockId}`,
+        badge: `^${h.blockId}`,
+        badgeTone: 'block',
+        label: h.preview || h.title,
+        hint: h.title,
+        target: `${h.title}#^${h.blockId}`,
+        alias: null,
+      }));
+    }
+
+    // 2. Cascade `#heading` or `#^block` completion
+    const hashIdx = rawQ.indexOf('#');
+    if (hashIdx >= 0) {
+      const pagePart = rawQ.slice(0, hashIdx).trim();
+      if (!cascadeAnchors || cascadeAnchors.pageTarget !== pagePart) return [];
+      const frag = rawQ.slice(hashIdx + 1);
+      const prefix = pagePart ? `${pagePart}#` : '#';
+      if (frag.startsWith('^')) {
+        const bq = frag.slice(1).trim().toLowerCase();
+        return cascadeAnchors.data.candidates
+          .filter(
+            (c) =>
+              !bq ||
+              (c.blockId && c.blockId.toLowerCase().includes(bq)) ||
+              c.preview.toLowerCase().includes(bq),
+          )
+          .slice(0, 10)
+          .map((c) =>
+            c.blockId
+              ? {
+                  key: `blk:${c.line}:${c.blockId}`,
+                  badge: `^${c.blockId}`,
+                  badgeTone: 'block',
+                  label: c.preview,
+                  hint: `L${c.line}`,
+                  target: `${prefix}^${c.blockId}`,
+                  alias: null,
+                }
+              : {
+                  key: `cand:${c.line}`,
+                  badge: '+^',
+                  badgeTone: 'block',
+                  label: c.preview,
+                  hint: `L${c.line}`,
+                  target: prefix,
+                  alias: null,
+                  ensureBlock: {
+                    path: cascadeAnchors.data.path,
+                    line: c.line,
+                    pageTarget: pagePart,
+                  },
+                },
+          );
+      }
+      const hq = frag.trim().toLowerCase();
+      return cascadeAnchors.data.headings
+        .filter((h) => !hq || h.text.toLowerCase().includes(hq))
+        .slice(0, 10)
+        .map((h) => ({
+          key: `hd:${h.line}:${h.text}`,
+          badge: `H${h.level}`,
+          badgeTone: 'link',
+          label: h.text,
+          hint: `L${h.line}`,
+          target: `${prefix}${h.text}`,
+          alias: null,
+        }));
+    }
+
+    // 3. Standard note + alias completion
+    const q = rawQ.trim().toLowerCase();
+    const out: WikiCompletionOption[] = [];
+    for (const n of allNotes) {
+      if (n.inTrash) continue;
+      const titleHit = !q || n.title.toLowerCase().includes(q) || n.path.toLowerCase().includes(q);
+      const aliasHit = q
+        ? (n.aliases ?? []).find((a) => a.toLowerCase().includes(q))
+        : undefined;
+      if (!titleHit && !aliasHit) continue;
+      if (!titleHit && aliasHit) {
+        out.push({
+          key: `alias:${n.path}:${aliasHit}`,
+          badge: 'alias',
+          badgeTone: 'alias',
+          label: `${aliasHit} → ${n.title}`,
+          hint: n.folder || n.path,
+          target: n.title,
+          alias: aliasHit,
+        });
+      } else {
+        out.push({
+          key: `note:${n.path}`,
+          badge: BADGE_WIKI,
+          badgeTone: 'link',
+          label: n.title,
+          hint: n.folder || n.path,
+          target: n.title,
+          alias: null,
+        });
+      }
+      if (out.length >= 10) break;
+    }
+    return out;
+  }, [menu, allNotes, cascadeAnchors, globalBlockHits]);
 
   const lastFindPluginRef = useRef<FindPluginState | undefined>(undefined);
   const syncFindStateFromEditor = useCallback((ed: { state: Parameters<typeof findPluginKey.getState>[0] }) => {
@@ -273,7 +500,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
   const menuStateRef = useRef({ menu, menuIdx, filteredSlash, filteredWiki });
   menuStateRef.current = { menu, menuIdx, filteredSlash, filteredWiki };
 
-  const initialContent = useMemo(() => markdownToTiptapDoc(body), []); // eslint-disable-line react-hooks/exhaustive-deps
+  const initialContent = useMemo(() => markdownToTiptapDoc(body, prefixLines), []); // eslint-disable-line react-hooks/exhaustive-deps
   const lastSyncedMdRef = useRef<string>(tiptapDocToMarkdown(initialContent));
   // Track the exact raw `body` string already represented by the Tiptap document so initial mount
   // does not trigger a redundant `setContent` when raw Markdown has non-canonical blank lines.
@@ -283,7 +510,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
   const pendingFindRef = useRef<{ query: NoteFindQuery | null; opts?: { jump?: boolean } } | null>(null);
 
   const runSlashItemRef = useRef<(item: SlashCmdItem) => void>(() => {});
-  const runWikiItemRef = useRef<(note: NoteMeta) => void>(() => {});
+  const runWikiItemRef = useRef<(item: WikiCompletionOption) => void>(() => {});
   const gutterLeaveTimerRef = useRef<number | null>(null);
 
   const cancelGutterLeave = useCallback(() => {
@@ -402,9 +629,14 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
       }),
       NoteWhiteboardNode,
       NoteImageNode,
+      NoteEmbedNode,
+      NoteMediaEmbedNode,
       NoteMermaidNode,
       NoteMathNode,
+      NoteQueryNode,
       NoteWikilinkNode,
+      NoteSourceLineAttrs,
+      NoteJumpFlash,
       NoteTagHighlight,
       NoteFindHighlight,
     ],
@@ -416,12 +648,39 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
       },
       handlePaste(view, event) {
         if (readOnlyRef.current) return false;
-        const items = event.clipboardData?.items;
+        const cbData = event.clipboardData;
+        if (!cbData) return false;
+
+        // 1. Pasting an http(s):// URL onto non-empty selected text converts it cleanly into `[selected text](url)`
+        const { from, to, empty } = view.state.selection;
+        const pastedText = cbData.getData('text/plain')?.trim() ?? '';
+        if (!empty && /^https?:\/\/[^\s<>]+$/i.test(pastedText)) {
+          const linkMark = view.state.schema.marks.link;
+          if (linkMark) {
+            event.preventDefault();
+            const tr = view.state.tr.addMark(
+              from,
+              to,
+              linkMark.create({ href: pastedText, target: '_blank', rel: 'noopener noreferrer' }),
+            );
+            view.dispatch(tr);
+            return true;
+          }
+        }
+
+        // 2. Pasting image / SVG / PDF / audio / video files uploads into vault attachment folder
+        const items = cbData.items;
         if (!items) return false;
+        const supportedPaste = (f: File) =>
+          f.type.startsWith('image/') ||
+          f.type === 'application/pdf' ||
+          f.type.startsWith('audio/') ||
+          f.type.startsWith('video/') ||
+          /\.(?:png|jpe?g|gif|webp|svg|pdf|mp3|wav|m4a|ogg|flac|mp4|webm|mov)$/i.test(f.name);
         for (const it of items) {
-          if (it.kind === 'file' && it.type.startsWith('image/')) {
+          if (it.kind === 'file') {
             const file = it.getAsFile();
-            if (file) {
+            if (file && supportedPaste(file)) {
               event.preventDefault();
               const originSrc = callbacksRef.current.src;
               const originVault = callbacksRef.current.vaultId;
@@ -433,7 +692,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
                 if (comma < 0) return;
                 const b64 = res.slice(comma + 1);
                 try {
-                  const up = await notesCall<{ relPath: string; markdown: string }>(
+                  const up = await notesCall<{ relPath: string; markdown: string; kind?: string }>(
                     'notes.uploadAsset',
                     {
                       vaultId: originVault,
@@ -445,20 +704,24 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
                     originSrc,
                   );
                   if (
+                    view.isDestroyed ||
+                    readOnlyRef.current ||
                     callbacksRef.current.src !== originSrc ||
                     callbacksRef.current.vaultId !== originVault ||
                     callbacksRef.current.notePath !== originPath
                   ) {
                     return;
                   }
-                  const imgNode = view.state.schema.nodes.noteImage?.create({
-                    src: up.relPath,
-                    alt: file.name || 'image',
-                    wiki: false,
-                  });
-                  if (imgNode) {
-                    const tr = view.state.tr.replaceSelectionWith(imgNode);
-                    view.dispatch(tr);
+                  const isMedia = up.kind && up.kind !== 'image';
+                  const node = isMedia
+                    ? view.state.schema.nodes.noteMediaEmbed?.create({ target: up.relPath, alias: null })
+                    : view.state.schema.nodes.noteImage?.create({
+                        src: up.relPath,
+                        alt: file.name || 'image',
+                        wiki: false,
+                      });
+                  if (node) {
+                    insertBlockAtomSafely(view, view.state.selection.to, node, true);
                     toast(t('imageUploaded'));
                   }
                 } catch (e) {
@@ -468,6 +731,106 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
               reader.readAsDataURL(file);
               return true;
             }
+          }
+        }
+        return false;
+      },
+      handleDrop(view, event, _slice, moved) {
+        if (readOnlyRef.current || moved) return false;
+        const dt = event.dataTransfer;
+        if (!dt) return false;
+
+        // 1. Drag note from Explorer tree into editor -> `[[Title]]` (or `![[Title]]` when Alt held)
+        const noteRelPath = dt.getData(NOTE_DRAG_MIME);
+        if (noteRelPath) {
+          event.preventDefault();
+          const coords = view.posAtCoords({ left: event.clientX, top: event.clientY });
+          const insertPos = coords?.pos ?? view.state.selection.to;
+          const match = callbacksRef.current.allNotes.find((n) => n.path === noteRelPath);
+          const target = match?.title || noteRelPath.replace(/\.(md|ipynb|html?)$/i, '');
+          if (event.altKey) {
+            const embType = view.state.schema.nodes.noteEmbed;
+            if (embType) {
+              insertBlockAtomSafely(view, insertPos, embType.create({ target, alias: null }), false);
+              view.focus();
+            }
+          } else {
+            const wikiType = view.state.schema.nodes.noteWikilink;
+            if (wikiType) {
+              const tr = view.state.tr.insert(insertPos, [
+                wikiType.create({ target, alias: null }),
+                view.state.schema.text(' '),
+              ]);
+              view.dispatch(tr);
+              view.focus();
+            }
+          }
+          return true;
+        }
+
+        // 2. Drag OS media file (image / SVG / PDF / audio / video) into editor -> upload & insert embed
+        if (dt.files && dt.files.length > 0) {
+          const supported = Array.from(dt.files).filter((f) =>
+            /\.(?:png|jpe?g|gif|webp|svg|pdf|mp3|wav|m4a|ogg|flac|mp4|webm|mov)$/i.test(f.name) ||
+            f.type.startsWith('image/') ||
+            f.type === 'application/pdf' ||
+            f.type.startsWith('audio/') ||
+            f.type.startsWith('video/'),
+          );
+          if (supported.length > 0) {
+            event.preventDefault();
+            const coords = view.posAtCoords({ left: event.clientX, top: event.clientY });
+            const dropPos = coords?.pos ?? view.state.selection.to;
+            const originSrc = callbacksRef.current.src;
+            const originVault = callbacksRef.current.vaultId;
+            const originPath = callbacksRef.current.notePath;
+            for (const file of supported.slice(0, 5)) {
+              const reader = new FileReader();
+              reader.onload = async () => {
+                const res = typeof reader.result === 'string' ? reader.result : '';
+                const comma = res.indexOf(',');
+                if (comma < 0) return;
+                const b64 = res.slice(comma + 1);
+                try {
+                  const up = await notesCall<{ relPath: string; kind?: string }>(
+                    'notes.uploadAsset',
+                    {
+                      vaultId: originVault,
+                      notePath: isDraftNotePath(originPath) ? undefined : originPath,
+                      filename: file.name,
+                      dataBase64: b64,
+                      mimeType: file.type || 'application/octet-stream',
+                    },
+                    originSrc,
+                  );
+                  if (
+                    view.isDestroyed ||
+                    readOnlyRef.current ||
+                    callbacksRef.current.src !== originSrc ||
+                    callbacksRef.current.vaultId !== originVault ||
+                    callbacksRef.current.notePath !== originPath
+                  ) {
+                    return;
+                  }
+                  const isMedia = up.kind && up.kind !== 'image';
+                  const node = isMedia
+                    ? view.state.schema.nodes.noteMediaEmbed?.create({ target: up.relPath, alias: null })
+                    : view.state.schema.nodes.noteImage?.create({
+                        src: up.relPath,
+                        alt: file.name,
+                        wiki: true,
+                      });
+                  if (node) {
+                    insertBlockAtomSafely(view, dropPos, node, false);
+                    toast(t('imageUploaded'));
+                  }
+                } catch (e) {
+                  errorToast(e);
+                }
+              };
+              reader.readAsDataURL(file);
+            }
+            return true;
           }
         }
         return false;
@@ -645,7 +1008,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
           setMenuIdx(0);
           return;
         }
-        const wikiMatch = /\[\[([^\]]*)$/.exec(parentText);
+        const wikiMatch = /(!?)\[\[([^\]]*)$/.exec(parentText);
         if (wikiMatch) {
           const absFrom = $pos.start() + wikiMatch.index;
           const coords = ed.view.coordsAtPos(from);
@@ -656,10 +1019,11 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
             kind: 'wikilink',
             from: absFrom,
             to: from,
-            query: wikiMatch[1] ?? '',
+            query: wikiMatch[2] ?? '',
             x,
             y: above ? coords.top - 6 : coords.bottom + 6,
             above,
+            isEmbed: Boolean(wikiMatch[1]),
           });
           setMenuIdx(0);
           return;
@@ -695,18 +1059,124 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
   runSlashItemRef.current = runSlashItem;
 
   const runWikiItem = useCallback(
-    (note: NoteMeta) => {
+    (item: WikiCompletionOption) => {
       if (!isLiveEditor(editor) || !menu) return;
-      const { from, to } = menu;
+      const { from, to, isEmbed } = menu;
+      const capturedTrigger = editor.state.doc.textBetween(from, to, '\uFFFC', '\uFFFC');
       setMenu(null);
+
+      const buildInsertedNodes = (target: string, alias: string | null) => {
+        if (!isEmbed) {
+          return [
+            { type: 'noteWikilink', attrs: { target, alias } },
+            { type: 'text', text: ' ' },
+          ];
+        }
+        const kind = classifyEmbedSyntaxTarget(target);
+        if (kind === 'image' || kind === 'whiteboard') {
+          return [{ type: kind === 'whiteboard' ? 'noteWhiteboard' : 'noteImage', attrs: { src: target, alt: alias ?? '', wiki: true } }];
+        }
+        if (kind === 'media') {
+          return [{ type: 'noteMediaEmbed', attrs: { target, alias } }];
+        }
+        return [{ type: 'noteEmbed', attrs: { target, alias } }];
+      };
+
+      if (item.ensureBlock) {
+        const eb = item.ensureBlock;
+        const originVault = callbacksRef.current.vaultId;
+        const originSrc = callbacksRef.current.src;
+        const originPath = callbacksRef.current.notePath;
+
+        // Same-note stamping: append ` ^<id>` and insert `[[#^<id>]]` / `![[#^<id>]]` atomically in one transaction
+        if (eb.path === originPath) {
+          const existingIds = new Set<string>();
+          let targetNode: { endPos: number; span: number; dist: number } | null = null;
+          editor.state.doc.descendants((node, pos) => {
+            if (node.type.name === 'codeBlock') return false;
+            if (!node.isTextblock) return;
+            const bm = /(?:^|[\s\t])\^([A-Za-z0-9][A-Za-z0-9_-]{0,63})\s*$/.exec(node.textContent);
+            if (bm) existingIds.add(bm[1].toLowerCase());
+            const start = typeof node.attrs?.srcLineStart === 'number' ? node.attrs.srcLineStart : null;
+            const end = typeof node.attrs?.srcLineEnd === 'number' ? node.attrs.srcLineEnd : start;
+            if (start === null || end === null) return;
+            const contains = eb.line >= start && eb.line <= end;
+            const dist = contains ? 0 : Math.min(Math.abs(eb.line - start), Math.abs(eb.line - end));
+            const span = Math.max(0, end - start);
+            if (!targetNode || dist < targetNode.dist || (dist === targetNode.dist && span <= targetNode.span)) {
+              targetNode = { endPos: pos + node.nodeSize - 1, span, dist };
+            }
+          });
+          let newId = '';
+          for (let attempt = 0; attempt < 16; attempt++) {
+            const bytes = new Uint8Array(3);
+            if (typeof crypto !== 'undefined' && crypto.getRandomValues) crypto.getRandomValues(bytes);
+            else bytes.forEach((_, i) => (bytes[i] = Math.floor(Math.random() * 256)));
+            const cand = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+            if (!existingIds.has(cand)) {
+              newId = cand;
+              break;
+            }
+          }
+          if (!newId) newId = Date.now().toString(16).slice(-6);
+          const target = eb.pageTarget ? `${eb.pageTarget}#^${newId}` : `#^${newId}`;
+          const insertNodeType = isEmbed ? editor.state.schema.nodes.noteEmbed : editor.state.schema.nodes.noteWikilink;
+          if (insertNodeType) {
+            const tr = editor.state.tr;
+            if (targetNode) {
+              const tEnd = (targetNode as { endPos: number }).endPos;
+              tr.insertText(` ^${newId}`, tEnd, tEnd);
+            }
+            const mappedFrom = tr.mapping.map(from, -1);
+            const mappedTo = tr.mapping.map(to, -1);
+            if (isEmbed) {
+              tr.replaceWith(mappedFrom, mappedTo, insertNodeType.create({ target, alias: null }));
+            } else {
+              tr.replaceWith(mappedFrom, mappedTo, [
+                insertNodeType.create({ target, alias: null }),
+                editor.state.schema.text(' '),
+              ]);
+            }
+            editor.view.dispatch(tr);
+            editor.commands.focus();
+            return;
+          }
+        }
+
+        // Cross-note stamping: stamp target note on disk, then insert link/embed only if editor/note/trigger are unchanged
+        void notesCall<{ blockId: string }>(
+          'notes.ensureBlockId',
+          { vaultId: originVault, path: eb.path, line: eb.line },
+          originSrc,
+        )
+          .then((res) => {
+            if (!isLiveEditor(editor) || !res?.blockId) return;
+            if (
+              callbacksRef.current.src !== originSrc ||
+              callbacksRef.current.vaultId !== originVault ||
+              callbacksRef.current.notePath !== originPath
+            ) {
+              return;
+            }
+            const docSize = editor.state.doc.content.size;
+            if (from < 0 || to > docSize) return;
+            if (editor.state.doc.textBetween(from, to, '\uFFFC', '\uFFFC') !== capturedTrigger) return;
+            const target = eb.pageTarget ? `${eb.pageTarget}#^${res.blockId}` : `#^${res.blockId}`;
+            editor
+              .chain()
+              .focus()
+              .deleteRange({ from, to })
+              .insertContent(buildInsertedNodes(target, null))
+              .run();
+          })
+          .catch((err) => errorToast(err));
+        return;
+      }
       editor
         .chain()
         .focus()
         .deleteRange({ from, to })
-        .insertContent([
-          { type: 'noteWikilink', attrs: { target: note.title, alias: null } },
-          { type: 'text', text: ' ' },
-        ])
+        .insertContent(buildInsertedNodes(item.target, item.alias ?? null))
         .run();
     },
     [editor, menu],
@@ -729,7 +1199,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
     }
     externalSyncRef.current = true;
     try {
-      const parsed = markdownToTiptapDoc(body);
+      const parsed = markdownToTiptapDoc(body, prefixLines);
       lastSyncedMdRef.current = tiptapDocToMarkdown(parsed);
       lastSyncedBodyInputRef.current = body;
       editor.commands.setContent(parsed, { emitUpdate: false });
@@ -743,7 +1213,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
       canUndo: editor.can().undo(),
       canRedo: editor.can().redo(),
     });
-  }, [editor, body, cancelTableLeave]);
+  }, [editor, body, prefixLines, cancelTableLeave]);
 
   // Sync readOnly <-> editable in place without unmounting ProseMirror (zero layout/scroll jump)
   useEffect(() => {
@@ -819,22 +1289,112 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
   useImperativeHandle(
     ref,
     () => {
+      const flashAndScrollNode = (ed: TiptapEditor, nodePos: number, nodeSize: number, flash = true) => {
+        if (flash) {
+          ed.view.dispatch(
+            ed.state.tr.setMeta(jumpFlashPluginKey, {
+              from: nodePos,
+              to: nodePos + nodeSize,
+            } satisfies JumpFlashAction),
+          );
+          if (jumpFlashTimerRef.current !== null) window.clearTimeout(jumpFlashTimerRef.current);
+          jumpFlashTimerRef.current = window.setTimeout(() => {
+            jumpFlashTimerRef.current = null;
+            if (!ed.isDestroyed) {
+              ed.view.dispatch(ed.state.tr.setMeta(jumpFlashPluginKey, null satisfies JumpFlashAction));
+            }
+          }, 1800);
+        }
+        if (!readOnlyRef.current) {
+          const textPos = Math.min(nodePos + 1, ed.state.doc.content.size);
+          try {
+            ed.chain().setTextSelection(textPos).run();
+          } catch {
+            /* atom block node */
+          }
+        }
+        window.requestAnimationFrame(() => {
+          if (ed.isDestroyed) return;
+          const dom = ed.view.nodeDOM(nodePos);
+          const el =
+            dom instanceof HTMLElement
+              ? dom
+              : rootRef.current?.querySelector<HTMLElement>('[data-jump-flash="1"]') ?? null;
+          if (!el) return;
+          const scroller = el.closest<HTMLElement>('.ne-doc-scroll');
+          if (scroller) {
+            const sr = scroller.getBoundingClientRect();
+            const er = el.getBoundingClientRect();
+            const targetTop = scroller.scrollTop + (er.top - sr.top) - Math.max(72, (sr.height - er.height) * 0.3);
+            scroller.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
+          } else {
+            el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+          }
+        });
+      };
+
       const scrollHeading = (ed: TiptapEditor, headingIndex: number) => {
         let seen = 0;
-        let targetPos: number | null = null;
+        let hit: { pos: number; size: number } | null = null;
         ed.state.doc.descendants((node, pos) => {
-          if (targetPos !== null) return false;
+          if (hit) return false;
           if (node.type.name === 'heading') {
             if (seen === headingIndex) {
-              targetPos = pos + 1;
+              hit = { pos, size: node.nodeSize };
               return false;
             }
             seen += 1;
           }
         });
-        if (targetPos !== null) {
-          ed.chain().focus().setTextSelection(targetPos).scrollIntoView().run();
+        if (hit) {
+          const h: { pos: number; size: number } = hit;
+          flashAndScrollNode(ed, h.pos, h.size, true);
         }
+      };
+
+      const scrollLine = (ed: TiptapEditor, targetLine: number, flash = true) => {
+        let best: { pos: number; size: number; span: number; dist: number } | null = null;
+        ed.state.doc.descendants((node, pos) => {
+          const start = typeof node.attrs?.srcLineStart === 'number' ? node.attrs.srcLineStart : null;
+          const end = typeof node.attrs?.srcLineEnd === 'number' ? node.attrs.srcLineEnd : start;
+          if (start === null || end === null) return;
+          const contains = targetLine >= start && targetLine <= end;
+          const dist = contains ? 0 : Math.min(Math.abs(targetLine - start), Math.abs(targetLine - end));
+          const span = Math.max(0, end - start);
+          // Prefer exact deepest block (smallest span) containing `targetLine`, else nearest block
+          if (
+            !best ||
+            dist < best.dist ||
+            (dist === best.dist && span <= best.span)
+          ) {
+            best = { pos, size: node.nodeSize, span, dist };
+          }
+        });
+        if (best) {
+          const b: { pos: number; size: number; span: number; dist: number } = best;
+          flashAndScrollNode(ed, b.pos, b.size, flash);
+        }
+      };
+
+      const scrollBlockId = (ed: TiptapEditor, blockId: string, flash = true): boolean => {
+        const needle = `^${blockId.trim().toLowerCase()}`;
+        let found: { pos: number; size: number } | null = null;
+        ed.state.doc.descendants((node, pos) => {
+          if (found) return false;
+          if (node.isTextblock) {
+            const text = node.textContent.trimEnd().toLowerCase();
+            if (text === needle || text.endsWith(` ${needle}`) || text.endsWith(`\t${needle}`)) {
+              found = { pos, size: node.nodeSize };
+              return false;
+            }
+          }
+        });
+        if (found) {
+          const f: { pos: number; size: number } = found;
+          flashAndScrollNode(ed, f.pos, f.size, flash);
+          return true;
+        }
+        return false;
       };
 
       return {
@@ -932,6 +1492,24 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
             return;
           }
           scrollHeading(editor, headingIndex);
+        },
+        jumpToLine(line: number, opts?: { flash?: boolean }) {
+          const flash = opts?.flash !== false;
+          if (!isLiveEditor(editor)) {
+            pendingInitActionRef.current = (ed) => scrollLine(ed, line, flash);
+            return;
+          }
+          scrollLine(editor, line, flash);
+        },
+        jumpToBlockId(blockId: string, opts?: { flash?: boolean }): boolean {
+          const flash = opts?.flash !== false;
+          if (!isLiveEditor(editor)) {
+            pendingInitActionRef.current = (ed) => {
+              scrollBlockId(ed, blockId, flash);
+            };
+            return true;
+          }
+          return scrollBlockId(editor, blockId, flash);
         },
         replaceRangeWithWikilink(from: number, to: number, target: string) {
           if (!isLiveEditor(editor)) return;
@@ -1481,24 +2059,41 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
       cardFindHits: cardFind.hits,
       activeCardFindPos: cardFind.active,
       onOpenWikilink,
+      onOpenNoteAtLine,
       onEditWhiteboard: (wbSrc: string) => onOpenWhiteboard({ editSrc: wbSrc }),
       onConvertMermaid: (code: string, nodePos: number) =>
         onOpenWhiteboard({ initialMermaidCode: code, replaceMermaidPos: nodePos }),
       onHoverWikilink: handleHoverWikilink,
     }),
-    [readOnly, src, vaultId, notePath, allNotes, assetRev, cardFind, onOpenWikilink, onOpenWhiteboard, handleHoverWikilink],
+    [readOnly, src, vaultId, notePath, allNotes, assetRev, cardFind, onOpenWikilink, onOpenNoteAtLine, onOpenWhiteboard, handleHoverWikilink],
   );
 
   const handleReadLinkClick = useCallback(
     (e: React.MouseEvent<HTMLDivElement>) => {
-      if (!readOnlyRef.current || e.defaultPrevented) return;
+      if (e.defaultPrevented) return;
       const target = e.target as HTMLElement | null;
+      const blockBadge = target?.closest<HTMLElement>('.nw-block-id[data-block-id]');
+      if (blockBadge) {
+        const bid = blockBadge.getAttribute('data-block-id');
+        if (bid) {
+          e.preventDefault();
+          e.stopPropagation();
+          const curPath = callbacksRef.current.notePath;
+          const stem = curPath.split('/').pop()?.replace(/\.(md|ipynb|html?)$/i, '') || curPath;
+          const refText = `[[${stem}#^${bid}]]`;
+          void writeClipboard(refText).then(() => toast(t('blockIdCopied', { ref: refText })), errorToast);
+        }
+        return;
+      }
+      if (!readOnlyRef.current) return;
       const a = target?.closest<HTMLAnchorElement>('.nw-prosemirror a[href]');
       if (!a) return;
       const rawHref = (a.getAttribute('href') ?? '').trim();
       if (!rawHref || /^(?:https?|mailto):/i.test(rawHref) || rawHref.startsWith('#')) return;
       // Resolve vault-relative `.md` links cleanly in Read mode (external URLs bubble to global guardLink)
-      const [hrefPath] = rawHref.split('#');
+      const hashIdx = rawHref.indexOf('#');
+      const hrefPath = hashIdx >= 0 ? rawHref.slice(0, hashIdx) : rawHref;
+      const hrefFrag = hashIdx >= 0 ? rawHref.slice(hashIdx + 1) : '';
       if (!/\.md$/i.test(hrefPath)) return;
       e.preventDefault();
       let decoded = hrefPath;
@@ -1517,7 +2112,8 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
         else resolved.push(p);
       }
       if (resolved.length > 0) {
-        callbacksRef.current.onOpenWikilink(resolved.join('/'), { newTab: e.metaKey || e.ctrlKey });
+        const fullTarget = hrefFrag ? `${resolved.join('/')}#${hrefFrag}` : resolved.join('/');
+        callbacksRef.current.onOpenWikilink(fullTarget, { newTab: e.metaKey || e.ctrlKey });
       }
     },
     [],
@@ -1708,6 +2304,8 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
         {wikiPreview && (
           <WikilinkPreviewPopover
             readOnly={readOnly}
+            notesSrc={src}
+            vaultId={vaultId}
             wikiPreview={wikiPreview}
             setWikiPreview={setWikiPreview}
             wikiEditTarget={wikiEditTarget}

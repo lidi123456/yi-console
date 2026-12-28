@@ -1,25 +1,45 @@
-import { useState, type CSSProperties, type DragEvent, type MouseEvent, type ReactNode, type RefObject } from 'react';
+import { useRef, useState, type CSSProperties, type DragEvent, type MouseEvent, type ReactNode, type RefObject } from 'react';
+import { writeClipboard } from '../../../clipboard';
 import { getT } from '../../../i18n';
 import {
   openQuickSwitcher,
+  type NoteBookmark,
   type NoteMeta,
   type NotesListResult,
   type SearchHit,
   type VaultConfig,
 } from '../../../notes';
+import { errorToast, toast } from '../../../store';
 import { timeAgo } from '../../../util';
 import { Icon } from '../../Icon';
 import { openMenu } from '../../Overlay';
 import { MOD } from '../../Palette';
+import { NoteBookmarksPane } from '../NoteBookmarksPane';
 import { statusLabel } from '../PropertiesPanel';
 import { isDraftNotePath } from '../noteDrafts';
 import type { NotesNavMode, NoteTreeFolder, NoteTreeModel, TimelineDensity, TimeNoteGroup } from '../noteNav';
 import { highlightSearchMatches } from '../noteSearch';
-import type { NotePaneId } from '../noteWorkspace';
+import { isVirtualNoteTab, makePdfTabPath, type NotePaneId } from '../noteWorkspace';
+import { formatSearchLineBadge, renderUtf16Highlight } from '../rich/queryBlockView';
 import { NOTE_DRAG_MIME, STATUS_DOT, timeGroupLabel, type ScopeFilter } from './workspaceState';
 import { openNewItemMenu } from './workspaceMenus';
 
 const t = getT('notes');
+
+const CASE_BADGE = 'Aa';
+const REGEX_BADGE = '.*';
+const SEARCH_OPERATORS = [
+  'tag:#',
+  'path:',
+  'file:',
+  'line:()',
+  'block:()',
+  'section:()',
+  'task-todo:',
+  '[status:]',
+  'OR',
+  '-',
+] as const;
 
 function renderHighlightedText(text: string, query: string) {
   const parts = highlightSearchMatches(text, query);
@@ -54,6 +74,11 @@ export interface NoteSidebarPaneProps {
   timeGroups: TimeNoteGroup[];
   visibleNotes: NoteMeta[];
   searchHits: SearchHit[] | null;
+  searchTotalNotes: number;
+  searchTotalMatches: number;
+  searchError: string | null;
+  searchCaseSensitive: boolean;
+  searchRegexMode: boolean;
   listData: NotesListResult | null;
   trashCount: number;
   emptyingTrash: boolean;
@@ -61,9 +86,14 @@ export interface NoteSidebarPaneProps {
   onInstantCreate: (folderOverride?: string) => void;
   onCreateNotebook: (folderOverride?: string) => void;
   onCreateHtml: (folderOverride?: string) => void;
+  onCreateCanvas: (folderOverride?: string) => void;
   onCreateFolder: (parentFolder: string) => void;
   onRevealActiveNote: () => void;
+  onOpenGlobalGraph: () => void;
   onQueryChange: (q: string) => void;
+  onToggleSearchCase: () => void;
+  onToggleSearchRegex: () => void;
+  onBookmarkSearch: (q: string) => void;
   onOpenDaily: () => void;
   onSetScope: (scope: ScopeFilter) => void;
   onOpenKanban: () => void;
@@ -76,10 +106,18 @@ export interface NoteSidebarPaneProps {
   onToggleTagsOpen: () => void;
   onSetExpandedFolders: (folders: string[]) => void;
   onToggleFolderExpanded: (folderPath: string) => void;
-  onOpenNote: (path: string, opts?: { newTab?: boolean; pane?: NotePaneId }) => void;
+  onOpenNote: (path: string, opts?: { newTab?: boolean; pane?: NotePaneId; jumpLine?: number }) => void;
   onOpenNoteContextMenu: (e: MouseEvent, n: NoteMeta) => void;
   onOpenFolderContextMenu: (e: MouseEvent, folder: NoteTreeFolder) => void;
   onMoveNote: (fromPath: string, targetFolder: string) => void;
+  bookmarks: NoteBookmark[];
+  onOpenBookmark: (bm: NoteBookmark, opts?: { newTab?: boolean }) => void;
+  onAddBookmarkGroup: () => void;
+  onBookmarkActiveNote: () => void;
+  onRenameBookmark: (bm: NoteBookmark) => void;
+  onRemoveBookmark: (bm: NoteBookmark) => void;
+  onMoveBookmark: (bm: NoteBookmark, delta: -1 | 1) => void;
+  onReimportObsidianBookmarks?: () => void;
 }
 
 export function NoteSidebarPane({
@@ -102,6 +140,11 @@ export function NoteSidebarPane({
   timeGroups,
   visibleNotes,
   searchHits,
+  searchTotalNotes,
+  searchTotalMatches,
+  searchError,
+  searchCaseSensitive,
+  searchRegexMode,
   listData,
   trashCount,
   emptyingTrash,
@@ -109,9 +152,14 @@ export function NoteSidebarPane({
   onInstantCreate,
   onCreateNotebook,
   onCreateHtml,
+  onCreateCanvas,
   onCreateFolder,
   onRevealActiveNote,
+  onOpenGlobalGraph,
   onQueryChange,
+  onToggleSearchCase,
+  onToggleSearchRegex,
+  onBookmarkSearch,
   onOpenDaily,
   onSetScope,
   onOpenKanban,
@@ -128,15 +176,92 @@ export function NoteSidebarPane({
   onOpenNoteContextMenu,
   onOpenFolderContextMenu,
   onMoveNote,
+  bookmarks,
+  onOpenBookmark,
+  onAddBookmarkGroup,
+  onBookmarkActiveNote,
+  onRenameBookmark,
+  onRemoveBookmark,
+  onMoveBookmark,
+  onReimportObsidianBookmarks,
 }: NoteSidebarPaneProps) {
   const [draggedNotePath, setDraggedNotePath] = useState<string | null>(null);
   const [dropTargetFolder, setDropTargetFolder] = useState<string | null>(null);
+  const [searchFocused, setSearchFocused] = useState(false);
+  const [collapsedSearchPaths, setCollapsedSearchPaths] = useState<Record<string, boolean>>({});
+  const searchInputRef = useRef<HTMLInputElement>(null);
+
+  const insertSearchOperator = (op: string) => {
+    const input = searchInputRef.current;
+    const base = query;
+    const sep = base.length > 0 && !base.endsWith(' ') ? ' ' : '';
+    const next = `${base}${sep}${op}`;
+    onQueryChange(next);
+    window.requestAnimationFrame(() => {
+      if (!input) return;
+      input.focus();
+      const caretOffset = op.endsWith('()') || op.endsWith(']') ? next.length - 1 : next.length;
+      input.setSelectionRange(caretOffset, caretOffset);
+    });
+  };
+
+  const isSearchBookmarked = Boolean(
+    query.trim() && bookmarks.some((b) => b.kind === 'search' && b.query?.trim() === query.trim()),
+  );
+
+  const openSearchExportMenu = (e: MouseEvent) => {
+    const hits = searchHits ?? [];
+    if (hits.length === 0) return;
+    openMenu(e, [
+      {
+        label: t('searchExportLinks'),
+        icon: 'link',
+        run: () => {
+          const text = hits.map((h) => `- [[${h.meta.title}]]`).join('\n');
+          void writeClipboard(text).then(() => toast(t('searchExportCopied')), errorToast);
+        },
+      },
+      {
+        label: t('searchExportPaths'),
+        icon: 'file',
+        run: () => {
+          const text = hits.map((h) => h.meta.path).join('\n');
+          void writeClipboard(text).then(() => toast(t('searchExportCopied')), errorToast);
+        },
+      },
+      {
+        label: t('searchExportExcerpts'),
+        icon: 'copy',
+        run: () => {
+          const blocks = hits.map((h) => {
+            const lines = (h.matches ?? []).map((m) => `  - ${formatSearchLineBadge(m)}: ${m.text}`);
+            return lines.length > 0 ? `- [[${h.meta.title}]]\n${lines.join('\n')}` : `- [[${h.meta.title}]]`;
+          });
+          void writeClipboard(blocks.join('\n')).then(() => toast(t('searchExportCopied')), errorToast);
+        },
+      },
+    ]);
+  };
+
+  const allSearchCollapsed =
+    (searchHits?.length ?? 0) > 0 && (searchHits ?? []).every((h) => Boolean(collapsedSearchPaths[h.meta.path]));
+
+  const toggleAllSearchCollapsed = () => {
+    const hits = searchHits ?? [];
+    if (allSearchCollapsed) {
+      setCollapsedSearchPaths({});
+    } else {
+      const next: Record<string, boolean> = {};
+      for (const h of hits) next[h.meta.path] = true;
+      setCollapsedSearchPaths(next);
+    }
+  };
 
   const onNoteDragStart = (e: DragEvent, n: NoteMeta) => {
     if (n.inTrash) return;
     e.dataTransfer.setData(NOTE_DRAG_MIME, n.path);
-    e.dataTransfer.setData('text/plain', n.path);
-    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.setData('text/plain', `[[${n.title}]]`);
+    e.dataTransfer.effectAllowed = 'copyMove';
     setDraggedNotePath(n.path);
   };
 
@@ -213,7 +338,9 @@ export function NoteSidebarPane({
                   ? 'code'
                   : n.docKind === 'html' || /\.html?$/i.test(n.path)
                     ? 'globe'
-                    : 'note'
+                    : n.docKind === 'canvas' || /\.canvas$/i.test(n.path)
+                      ? 'layers'
+                      : 'note'
               }
               size={12}
             />
@@ -263,6 +390,7 @@ export function NoteSidebarPane({
                 onInstantCreate: () => onInstantCreate(folder.path),
                 onCreateNotebook: () => onCreateNotebook(folder.path),
                 onCreateHtml: () => onCreateHtml(folder.path),
+                onCreateCanvas: () => onCreateCanvas(folder.path),
               });
             }}
           >
@@ -373,7 +501,9 @@ export function NoteSidebarPane({
                   ? 'code'
                   : n.docKind === 'html' || /\.html?$/i.test(n.path)
                     ? 'globe'
-                    : 'note'
+                    : n.docKind === 'canvas' || /\.canvas$/i.test(n.path)
+                      ? 'layers'
+                      : 'note'
               }
               size={12}
             />
@@ -404,6 +534,7 @@ export function NoteSidebarPane({
               onInstantCreate: () => onInstantCreate(),
               onCreateNotebook: () => onCreateNotebook(),
               onCreateHtml: () => onCreateHtml(),
+              onCreateCanvas: () => onCreateCanvas(),
               anchorBottom: true,
             })
           }
@@ -423,12 +554,21 @@ export function NoteSidebarPane({
         <button
           type="button"
           className="icon-btn"
-          disabled={!activePath || isDraftNotePath(activePath)}
+          disabled={!activePath || isDraftNotePath(activePath) || isVirtualNoteTab(activePath)}
           title={t('locateActiveNote')}
           aria-label={t('locateActiveNote')}
           onClick={onRevealActiveNote}
         >
           <Icon name="locate" size={14} />
+        </button>
+        <button
+          type="button"
+          className="icon-btn"
+          title={t('graphOpenGlobal')}
+          aria-label={t('graphOpenGlobal')}
+          onClick={onOpenGlobalGraph}
+        >
+          <Icon name="graph" size={14} />
         </button>
       </div>
 
@@ -439,7 +579,36 @@ export function NoteSidebarPane({
       <div className="nl-search-wrap">
         <div className="nl-search">
           <Icon name="search" size={13} />
-          <input value={query} placeholder={t('searchPlaceholder')} onChange={(e) => onQueryChange(e.target.value)} />
+          <input
+            ref={searchInputRef}
+            value={query}
+            placeholder={t('searchPlaceholder')}
+            onFocus={() => setSearchFocused(true)}
+            onBlur={() => setSearchFocused(false)}
+            onChange={(e) => onQueryChange(e.target.value)}
+          />
+          <button
+            type="button"
+            className={`nl-search-opt mono${searchCaseSensitive ? ' active' : ''}`}
+            title={t('searchMatchCase')}
+            aria-label={t('searchMatchCase')}
+            aria-pressed={searchCaseSensitive}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={onToggleSearchCase}
+          >
+            {CASE_BADGE}
+          </button>
+          <button
+            type="button"
+            className={`nl-search-opt mono${searchRegexMode ? ' active' : ''}`}
+            title={t('searchUseRegex')}
+            aria-label={t('searchUseRegex')}
+            aria-pressed={searchRegexMode}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={onToggleSearchRegex}
+          >
+            {REGEX_BADGE}
+          </button>
           {query ? (
             <button
               type="button"
@@ -456,6 +625,25 @@ export function NoteSidebarPane({
             </button>
           )}
         </div>
+        {(searchFocused || query.trim()) && (
+          <div
+            className="nl-search-ops"
+            onMouseDown={(e) => {
+              e.preventDefault();
+            }}
+          >
+            {SEARCH_OPERATORS.map((op) => (
+              <button
+                key={op}
+                type="button"
+                className="nl-search-op-chip mono"
+                onClick={() => insertSearchOperator(op)}
+              >
+                {op}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* 2x2 Quick Access Strip (always available in both Tree and Timeline modes) */}
@@ -508,6 +696,17 @@ export function NoteSidebarPane({
             >
               <Icon name="clock" size={12} />
               <span>{t('navTimeline')}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={navMode === 'bookmarks'}
+              className={`nl-mode-btn ${navMode === 'bookmarks' ? 'active' : ''}`}
+              onClick={() => onSetNavMode('bookmarks')}
+              title={t('bookmarks')}
+            >
+              <Icon name="star" size={12} />
+              {bookmarks.length > 0 && <span className="nl-mode-cnt">{bookmarks.length}</span>}
             </button>
           </div>
           {navMode === 'timeline' && (
@@ -566,13 +765,145 @@ export function NoteSidebarPane({
       <div ref={scrollRef} className="nl-scroll">
         {query.trim() ? (
           <>
-            <div className="nl-search-summary">{t('searchHitCount', { count: searchHits?.length ?? 0 })}</div>
+            <div className="nl-search-bar">
+              <span className="nl-search-summary truncate">
+                {searchTotalMatches > 0
+                  ? t('searchSummaryMatches', { notes: searchTotalNotes, matches: searchTotalMatches })
+                  : t('searchHitCount', { count: searchHits?.length ?? 0 })}
+              </span>
+              <div className="nl-search-bar-acts">
+                {(searchHits?.length ?? 0) > 0 && (
+                  <>
+                    <button
+                      type="button"
+                      className="icon-btn nl-tree-sec-btn"
+                      title={allSearchCollapsed ? t('expandAllFolders') : t('collapseAllFolders')}
+                      aria-label={allSearchCollapsed ? t('expandAllFolders') : t('collapseAllFolders')}
+                      onClick={toggleAllSearchCollapsed}
+                    >
+                      <Icon name={allSearchCollapsed ? 'chevron' : 'down'} size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-btn nl-tree-sec-btn"
+                      title={t('searchExportResults')}
+                      aria-label={t('searchExportResults')}
+                      onClick={openSearchExportMenu}
+                    >
+                      <Icon name="copy" size={12} />
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  className={`icon-btn nl-tree-sec-btn${isSearchBookmarked ? ' active' : ''}`}
+                  title={t('bookmarkSearch')}
+                  aria-label={t('bookmarkSearch')}
+                  onClick={() => onBookmarkSearch(query.trim())}
+                >
+                  <Icon name="star" size={12} />
+                </button>
+              </div>
+            </div>
+            {searchError && <div className="nl-search-err">{searchError}</div>}
             {(searchHits?.length ?? 0) === 0 ? (
               <div className="nl-empty">
                 <p>{t('emptyList')}</p>
               </div>
             ) : (
-              (searchHits ?? []).map((h) => renderNoteCard(h.meta, true, h.snippet))
+              <div className="nl-search-tree">
+                {(searchHits ?? []).map((h) => {
+                  const isCol = Boolean(collapsedSearchPaths[h.meta.path]);
+                  const lineMatches = h.matches ?? [];
+                  const isPdf = h.meta.docKind === 'pdf';
+                  const openTargetPath = isPdf ? makePdfTabPath(h.meta.path) : h.meta.path;
+                  const isActive = activePath === openTargetPath;
+                  return (
+                    <div key={`${h.meta.vaultId}:${h.meta.path}`} className="nl-sh-group">
+                      <div
+                        className={`nl-sh-hd${isActive ? ' active' : ''}`}
+                        onContextMenu={(e) => {
+                          if (!isPdf) onOpenNoteContextMenu(e, h.meta);
+                        }}
+                      >
+                        <button
+                          type="button"
+                          className="nl-sh-chev"
+                          disabled={lineMatches.length === 0}
+                          onClick={() =>
+                            setCollapsedSearchPaths((cur) => ({ ...cur, [h.meta.path]: !cur[h.meta.path] }))
+                          }
+                          aria-expanded={!isCol}
+                        >
+                          <Icon name={lineMatches.length === 0 ? (isPdf ? 'file' : 'note') : isCol ? 'chevron' : 'down'} size={11} />
+                        </button>
+                        <button
+                          type="button"
+                          className="nl-sh-title-btn truncate"
+                          onClick={(e) => {
+                            onOpenNote(openTargetPath, {
+                              newTab: isPdf || e.metaKey || e.ctrlKey,
+                              jumpLine: lineMatches[0]?.line ?? (isPdf ? 1 : undefined),
+                            });
+                          }}
+                          onAuxClick={(e) => {
+                            if (e.button === 1) {
+                              e.preventDefault();
+                              onOpenNote(openTargetPath, {
+                                newTab: true,
+                                jumpLine: lineMatches[0]?.line ?? (isPdf ? 1 : undefined),
+                              });
+                            }
+                          }}
+                        >
+                          <span className="nl-sh-title truncate">{renderHighlightedText(h.meta.title, query)}</span>
+                          {h.meta.folder && <span className="nl-sh-folder truncate">{h.meta.folder}</span>}
+                        </button>
+                        {(h.matchCount ?? lineMatches.length) > 0 && (
+                          <span className="nl-sh-cnt">{h.matchCount ?? lineMatches.length}</span>
+                        )}
+                      </div>
+                      {!isCol && lineMatches.length > 0 && (
+                        <div className="nl-sh-lines">
+                          {lineMatches.map((m, idx) => (
+                            <button
+                              key={`${h.meta.path}:${m.line}:${idx}`}
+                              type="button"
+                              className="nl-sh-line"
+                              onClick={(e) => {
+                                onOpenNote(openTargetPath, {
+                                  newTab: isPdf || e.metaKey || e.ctrlKey,
+                                  jumpLine: m.line,
+                                });
+                              }}
+                              onAuxClick={(e) => {
+                                if (e.button === 1) {
+                                  e.preventDefault();
+                                  onOpenNote(openTargetPath, { newTab: true, jumpLine: m.line });
+                                }
+                              }}
+                            >
+                              <span className="nl-sh-ln mono">{formatSearchLineBadge(m)}</span>
+                              <span className="nl-sh-txt">{renderUtf16Highlight(m.text, m.ranges)}</span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                      {!isCol && lineMatches.length === 0 && h.snippet && (
+                        <button
+                          type="button"
+                          className="nl-sh-line nl-sh-snip"
+                          onClick={(e) => {
+                            onOpenNote(openTargetPath, { newTab: isPdf || e.metaKey || e.ctrlKey });
+                          }}
+                        >
+                          <span className="nl-sh-txt">{renderHighlightedText(h.snippet, query)}</span>
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
             )}
           </>
         ) : scope.kind === 'trash' ? (
@@ -583,6 +914,20 @@ export function NoteSidebarPane({
           ) : (
             visibleNotes.map((n) => renderNoteCard(n, true))
           )
+        ) : navMode === 'bookmarks' ? (
+          <NoteBookmarksPane
+            bookmarks={bookmarks}
+            activePath={activePath}
+            isObsidianVault={activeVault?.isObsidian}
+            onOpenBookmark={onOpenBookmark}
+            onAddGroup={onAddBookmarkGroup}
+            onBookmarkActiveNote={onBookmarkActiveNote}
+            canBookmarkActiveNote={Boolean(activePath && !isDraftNotePath(activePath) && !isVirtualNoteTab(activePath))}
+            onRenameBookmark={onRenameBookmark}
+            onRemoveBookmark={onRemoveBookmark}
+            onMoveBookmark={onMoveBookmark}
+            onReimportObsidian={onReimportObsidianBookmarks}
+          />
         ) : navMode === 'tree' ? (
           <div className="nl-tree-wrap">
             {noteTree.pinned.length > 0 && (

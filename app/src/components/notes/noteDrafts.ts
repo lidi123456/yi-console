@@ -5,6 +5,7 @@
 // until the user explicitly saves them.
 
 import type { NoteDetail, NoteDocKind, NotePriority, NoteStatus, OutlineHeading } from '../../notes';
+import { createDefaultCanvasRaw, parseCanvasJson } from '../canvas/canvasModel.ts';
 import { extractNotebookOutline, getNotebookLanguage, parseNotebook } from '../notebook/nbModel.ts';
 import { splitFrontmatter } from './noteDiff.ts';
 import { extractNoteHeadings } from './noteSearch.ts';
@@ -156,12 +157,18 @@ function extractHtmlDraftTitleCandidates(raw: string): string[] {
   return candidates;
 }
 
+/** Generate an empty JSON Canvas 1.0 starter document matching backend `canvas::default_canvas_json`. */
+export function buildDefaultCanvasDraftRaw(): string {
+  return createDefaultCanvasRaw();
+}
+
 export function draftUntitledLabel(
   docKind: NoteDocKind | undefined,
-  labels: { markdown: string; notebook: string; html: string },
+  labels: { markdown: string; notebook: string; html: string; canvas?: string },
 ): string {
   if (docKind === 'notebook') return labels.notebook;
   if (docKind === 'html') return labels.html;
+  if (docKind === 'canvas') return labels.canvas ?? labels.markdown;
   return labels.markdown;
 }
 
@@ -169,6 +176,7 @@ export function stripDraftSaveExtension(name: string, docKind: NoteDocKind): str
   const trimmed = name.trim();
   if (docKind === 'notebook') return trimmed.replace(/\.ipynb$/i, '').trim();
   if (docKind === 'html') return trimmed.replace(/\.html?$/i, '').trim();
+  if (docKind === 'canvas') return trimmed.replace(/\.canvas$/i, '').trim();
   return trimmed.replace(/\.md$/i, '').trim();
 }
 
@@ -419,7 +427,7 @@ export function patchDraftFromRaw(
   opts?: { preserveFrontmatterBoundary?: boolean },
 ): NoteDraft {
   if (nextRaw === draft.raw) return draft;
-  if (draft.docKind === 'notebook' || draft.docKind === 'html') {
+  if (draft.docKind === 'notebook' || draft.docKind === 'html' || draft.docKind === 'canvas') {
     return {
       ...draft,
       frontmatterPrefix: '',
@@ -455,7 +463,7 @@ export function patchDraftFromRaw(
 
 /** Apply a PropertiesPanel patch to a draft, keeping `frontmatterPrefix` and `raw` synchronized. */
 export function patchDraftProperties(draft: NoteDraft, patch: Record<string, unknown>): NoteDraft {
-  if (draft.docKind === 'notebook' || draft.docKind === 'html') return draft;
+  if (draft.docKind === 'notebook' || draft.docKind === 'html' || draft.docKind === 'canvas') return draft;
   const merged: Record<string, unknown> = { ...draft.properties };
   for (const [k, v] of Object.entries(patch)) {
     if (v === null || v === undefined || v === '' || (Array.isArray(v) && v.length === 0)) {
@@ -557,6 +565,27 @@ export function deriveDraftDefaultSaveTitle(
     return `${untitledFallback} ${draft.seq}`;
   }
 
+  if (draft.docKind === 'canvas' && draft.raw) {
+    const parsed = parseCanvasJson(draft.raw);
+    if (!parsed.error) {
+      for (const n of parsed.doc.nodes) {
+        if (n.type === 'group' && n.label) {
+          const cleaned = sanitizeSuggestedTitle(n.label);
+          if (cleaned) return cleaned;
+        }
+      }
+      for (const n of parsed.doc.nodes) {
+        if (n.type === 'text' && n.text) {
+          for (const line of n.text.split(/\r?\n/)) {
+            const cleaned = sanitizeSuggestedTitle(line);
+            if (cleaned) return cleaned;
+          }
+        }
+      }
+    }
+    return `${untitledFallback} ${draft.seq}`;
+  }
+
   for (const rawLine of draft.body.split(/\r?\n/)) {
     const cleaned = sanitizeSuggestedTitle(rawLine);
     if (cleaned) {
@@ -633,6 +662,46 @@ export function buildVirtualDraftDetail(draft: NoteDraft): NoteDetail {
         inTrash: false,
         docKind: 'html',
         artifactType: 'html',
+      },
+      raw: draft.raw,
+      body: '',
+      properties: {},
+      outline,
+      outlinks: [],
+      backlinks: [],
+      unlinkedMentions: [],
+      frontmatterLines: 0,
+    };
+  }
+
+  if (draft.docKind === 'canvas') {
+    const parsed = parseCanvasJson(draft.raw);
+    const outline: OutlineHeading[] = [];
+    let ln = 0;
+    for (const n of parsed.doc.nodes) {
+      if (n.type === 'group' && n.label?.trim()) {
+        outline.push({ level: 1, text: n.label.trim(), line: ++ln });
+      }
+    }
+    return {
+      meta: {
+        vaultId: draft.vaultId,
+        path: draft.id,
+        folder: draft.folder,
+        title: draft.title,
+        excerpt: '',
+        pinned: false,
+        tags: [],
+        checksDone: 0,
+        checksTotal: 0,
+        createdAt: draft.createdAt,
+        updatedAt: draft.updatedAt,
+        sizeBytes: draft.raw.length,
+        etag: 'draft',
+        sessions: [],
+        inTrash: false,
+        docKind: 'canvas',
+        cellCount: parsed.doc.nodes.length,
       },
       raw: draft.raw,
       body: '',
@@ -756,6 +825,8 @@ export function createDraft(opts: {
     raw = opts.raw ?? buildDefaultNotebookDraftRaw(opts.kernelLang);
   } else if (docKind === 'html') {
     raw = opts.raw ?? buildDefaultHtmlDraftRaw(title);
+  } else if (docKind === 'canvas') {
+    raw = opts.raw ?? buildDefaultCanvasDraftRaw();
   } else {
     properties = cleanProperties(opts.properties ?? {});
     body = opts.body ?? '';

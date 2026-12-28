@@ -1,8 +1,13 @@
-import { useCallback, useEffect, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from 'react';
+import { hydrateWebImage } from '../../../chatImages';
+import { createNoteReadExtensions } from '../../../chatMarkdownHtml';
 import { getT } from '../../../i18n';
 import { isImeComposing } from '../../../keyboard';
-import { notesCall, type NoteDetail, type NoteMeta } from '../../../notes';
+import { loadNoteAssetUrl, notesCall, type NoteDetail, type NoteMeta } from '../../../notes';
+import { renderDiagramMarkdown } from '../../../util';
 import { Icon } from '../../Icon';
+import { isDraftNotePath } from '../noteDrafts';
+import { formatWikilinkDisplay, parseWikilinkTarget, resolveNoteAnchorLine, resolveNoteMetaByTarget } from '../noteLinks';
 import { wikilinkPreviewCache, type RichEditorContextValue, type WikilinkPreviewState } from './types';
 
 const t = getT('notes');
@@ -11,10 +16,12 @@ export function useWikilinkPreview({
   allNotes,
   src,
   vaultId,
+  currentNotePath,
 }: {
   allNotes: NoteMeta[];
   src?: string;
   vaultId: string;
+  currentNotePath?: string;
 }) {
   const [wikiPreview, setWikiPreview] = useState<WikilinkPreviewState | null>(null);
   const [wikiEditTarget, setWikiEditTarget] = useState('');
@@ -51,23 +58,25 @@ export function useWikilinkPreview({
       }
       const popW = 300;
       const x = Math.max(12, Math.min(req.rect.left, window.innerWidth - popW - 12));
-      const below = req.rect.bottom + 210 < window.innerHeight || req.rect.top < 200;
+      const below = req.rect.bottom + 360 < window.innerHeight || req.rect.top < 260;
       const y = below ? req.rect.bottom + 8 : Math.max(12, req.rect.top - 8);
       if (req.editMode) {
         setWikiEditTarget(req.target);
         setWikiEditAlias(req.alias);
       }
 
-      const clean = req.target.trim().toLowerCase();
-      const match = allNotes.find(
-        (n) =>
-          !n.inTrash &&
-          (n.title.toLowerCase() === clean || n.path.toLowerCase().replace(/\.md$/, '') === clean),
-      );
-      if (!match) {
+      const parsed = parseWikilinkTarget(req.target);
+      const matchPath = parsed.pageTarget
+        ? resolveNoteMetaByTarget(parsed.pageTarget, allNotes)?.path ?? null
+        : currentNotePath && !isDraftNotePath(currentNotePath) && (parsed.heading || parsed.blockId)
+          ? currentNotePath
+          : null;
+      if (!matchPath) {
         setWikiPreview({
           target: req.target,
           alias: req.alias,
+          heading: parsed.heading,
+          blockId: parsed.blockId,
           x,
           y,
           below,
@@ -79,12 +88,14 @@ export function useWikilinkPreview({
         return;
       }
 
-      const cacheKey = `${src ?? ''}::${vaultId}::${match.path}`;
+      const cacheKey = `${src ?? ''}::${vaultId}::${matchPath}`;
       const cached = wikilinkPreviewCache.get(cacheKey);
       if (cached && Date.now() - cached.ts < 30_000) {
         setWikiPreview({
           target: req.target,
           alias: req.alias,
+          heading: parsed.heading,
+          blockId: parsed.blockId,
           x,
           y,
           below,
@@ -99,6 +110,8 @@ export function useWikilinkPreview({
       setWikiPreview({
         target: req.target,
         alias: req.alias,
+        heading: parsed.heading,
+        blockId: parsed.blockId,
         x,
         y,
         below,
@@ -108,7 +121,7 @@ export function useWikilinkPreview({
         onSaveEdit: req.onSaveEdit,
       });
 
-      void notesCall<NoteDetail>('notes.get', { vaultId, path: match.path }, src)
+      void notesCall<NoteDetail>('notes.get', { vaultId, path: matchPath, includeUnlinkedMentions: false }, src)
         .then((det) => {
           if (wikilinkPreviewCache.size > 60) {
             const first = wikilinkPreviewCache.keys().next().value;
@@ -121,7 +134,7 @@ export function useWikilinkPreview({
           setWikiPreview((cur) => (cur && cur.target === req.target ? { ...cur, loading: false } : cur));
         });
     },
-    [allNotes, src, vaultId],
+    [allNotes, src, vaultId, currentNotePath],
   );
 
   return {
@@ -138,6 +151,8 @@ export function useWikilinkPreview({
 
 export interface WikilinkPreviewPopoverProps {
   readOnly?: boolean;
+  notesSrc?: string;
+  vaultId?: string;
   wikiPreview: WikilinkPreviewState;
   setWikiPreview: Dispatch<SetStateAction<WikilinkPreviewState | null>>;
   wikiEditTarget: string;
@@ -151,6 +166,8 @@ export interface WikilinkPreviewPopoverProps {
 
 export function WikilinkPreviewPopover({
   readOnly = false,
+  notesSrc,
+  vaultId,
   wikiPreview,
   setWikiPreview,
   wikiEditTarget,
@@ -161,6 +178,57 @@ export function WikilinkPreviewPopover({
   handleHoverWikilink,
   onOpenWikilink,
 }: WikilinkPreviewPopoverProps) {
+  const previewBodyRef = useRef<HTMLDivElement>(null);
+
+  const previewMarkdown = useMemo(() => {
+    const det = wikiPreview.note;
+    if (!det) return '';
+    const anchorLine =
+      wikiPreview.heading || wikiPreview.blockId
+        ? resolveNoteAnchorLine(
+            { heading: wikiPreview.heading, blockId: wikiPreview.blockId },
+            det.outline,
+            det.blocks,
+          )
+        : null;
+    if (anchorLine && det.raw) {
+      const lines = det.raw.split('\n');
+      const startIdx = Math.max(0, anchorLine - 1);
+      const slice = lines.slice(startIdx, startIdx + 28).join('\n').trim();
+      if (slice) return slice.slice(0, 2400);
+    }
+    return (det.body || det.meta.excerpt).trim().slice(0, 2400);
+  }, [wikiPreview.note, wikiPreview.heading, wikiPreview.blockId]);
+
+  const previewRendered = useMemo(() => {
+    if (!previewMarkdown) return null;
+    return renderDiagramMarkdown(previewMarkdown, { extraExtensions: [createNoteReadExtensions()] });
+  }, [previewMarkdown]);
+
+  useEffect(() => {
+    const root = previewBodyRef.current;
+    const det = wikiPreview.note;
+    if (!root || !det || !previewRendered) return;
+    let alive = true;
+    root.querySelectorAll<HTMLElement>('.md-rimg').forEach((el) => {
+      const srcAttr = el.dataset.src ?? '';
+      if (!srcAttr) return;
+      if (/^https?:\/\//i.test(srcAttr)) {
+        hydrateWebImage(el, srcAttr, el.dataset.alt ?? '');
+        return;
+      }
+      void loadNoteAssetUrl(vaultId || det.meta.vaultId, srcAttr, det.meta.path, notesSrc).then((url) => {
+        if (!alive || !url) return;
+        const img = document.createElement('img');
+        img.src = url;
+        img.className = 'cm-lp-img';
+        el.replaceChildren(img);
+      });
+    });
+    return () => {
+      alive = false;
+    };
+  }, [previewRendered, wikiPreview.note, vaultId, notesSrc]);
   return (
     <div
       className={`nw-wiki-preview ${wikiPreview.below ? 'is-below' : 'is-above'}`}
@@ -242,7 +310,13 @@ export function WikilinkPreviewPopover({
       ) : (
         <>
           <div className="nw-wp-hd">
-            <span className="nw-wp-title truncate">{wikiPreview.note?.meta.title ?? wikiPreview.target}</span>
+            <span className="nw-wp-title truncate">
+              {wikiPreview.note
+                ? `${wikiPreview.note.meta.title}${
+                    wikiPreview.heading ? ` › #${wikiPreview.heading}` : wikiPreview.blockId ? ` › ^${wikiPreview.blockId}` : ''
+                  }`
+                : formatWikilinkDisplay(wikiPreview.target)}
+            </span>
             {wikiPreview.note?.meta.folder && (
               <span className="nw-wp-folder truncate">{wikiPreview.note.meta.folder}</span>
             )}
@@ -254,12 +328,30 @@ export function WikilinkPreviewPopover({
               ))}
             </div>
           )}
-          <div className="nw-wp-body">
-            {wikiPreview.loading
-              ? '...'
-              : wikiPreview.note
-                ? (wikiPreview.note.body || wikiPreview.note.meta.excerpt).trim().slice(0, 260) || t('historyEmptySnapshot')
-                : t('wikilinkPreviewMissing')}
+          <div
+            ref={previewBodyRef}
+            className={`nw-wp-body${previewRendered ? ' is-rich md' : ''}`}
+            onClick={(e) => {
+              const wl = (e.target as HTMLElement).closest<HTMLElement>('[data-wikilink]');
+              if (wl?.dataset.wikilink) {
+                e.preventDefault();
+                e.stopPropagation();
+                setWikiPreview(null);
+                onOpenWikilink(wl.dataset.wikilink, { newTab: e.metaKey || e.ctrlKey });
+              }
+            }}
+          >
+            {wikiPreview.loading ? (
+              '...'
+            ) : wikiPreview.note ? (
+              previewRendered ? (
+                <div dangerouslySetInnerHTML={{ __html: previewRendered.html }} />
+              ) : (
+                t('historyEmptySnapshot')
+              )
+            ) : (
+              t('wikilinkPreviewMissing')
+            )}
           </div>
           <div className="nw-wp-ft">
             <button

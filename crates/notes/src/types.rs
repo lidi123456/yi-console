@@ -119,6 +119,63 @@ pub struct OutlineHeading {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct NoteBlock {
+    pub id: String,
+    /// 1-based start line in the full file (including frontmatter)
+    pub start_line: usize,
+    /// 1-based end line in the full file (inclusive)
+    pub end_line: usize,
+    pub preview: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnchorCandidate {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_id: Option<String>,
+    /// 1-based line number in the full file
+    pub line: usize,
+    pub preview: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockSearchHit {
+    pub path: String,
+    pub title: String,
+    pub folder: String,
+    pub block_id: String,
+    pub line: usize,
+    pub preview: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalLinkRef {
+    /// "web" | "code" | "file"
+    pub kind: String,
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+    #[serde(default)]
+    pub in_frontmatter: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutgoingUnlinkedHit {
+    pub target_path: String,
+    pub target_title: String,
+    pub matched_term: String,
+    /// 1-based line number in the source file
+    pub line: usize,
+    pub snippet: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OutlinkRef {
     pub raw: String,
     pub target: String,
@@ -126,7 +183,13 @@ pub struct OutlinkRef {
     pub alias: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heading: Option<String>,
-    /// Resolved vault-relative `.md` path when target exists in this vault
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_id: Option<String>,
+    #[serde(default)]
+    pub is_embed: bool,
+    #[serde(default)]
+    pub in_frontmatter: bool,
+    /// Resolved vault-relative path when target exists in this vault
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_path: Option<String>,
     /// 1-based line number in the full file
@@ -140,6 +203,18 @@ pub struct BacklinkHit {
     pub source_title: String,
     pub line: usize,
     pub snippet: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+    #[serde(default)]
+    pub is_embed: bool,
+    #[serde(default)]
+    pub in_frontmatter: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heading: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_term: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -162,6 +237,8 @@ pub struct NoteMeta {
     pub pinned: bool,
     #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default)]
+    pub aliases: Vec<String>,
     pub checks_done: usize,
     pub checks_total: usize,
     pub created_at: i64,
@@ -191,11 +268,19 @@ pub struct NoteDetail {
     pub body: String,
     pub properties: Map<String, Value>,
     pub outline: Vec<OutlineHeading>,
+    #[serde(default)]
+    pub blocks: Vec<NoteBlock>,
     pub outlinks: Vec<OutlinkRef>,
     pub backlinks: Vec<BacklinkHit>,
     #[serde(default)]
     pub unlinked_mentions: Vec<BacklinkHit>,
+    #[serde(default)]
+    pub external_links: Vec<ExternalLinkRef>,
     pub frontmatter_lines: usize,
+}
+
+fn default_graph_node_kind() -> String {
+    "note".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -211,6 +296,12 @@ pub struct GraphNode {
     pub link_count: usize,
     #[serde(default)]
     pub is_focus: bool,
+    /// "note" | "unresolved" | "attachment" | "session"
+    #[serde(default = "default_graph_node_kind")]
+    pub kind: String,
+    /// Preferred creation timestamp in ms (YAML `created` first, falling back to file `created_at`)
+    #[serde(default)]
+    pub created_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -224,7 +315,15 @@ pub struct GraphEdge {
 #[serde(rename_all = "camelCase")]
 pub struct VaultGraph {
     pub nodes: Vec<GraphNode>,
+    #[serde(default)]
     pub edges: Vec<GraphEdge>,
+    /// Compact `[sourceIdx, targetIdx]` edge list indexing into `nodes` (populated when `compact: true`)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edge_pairs: Vec<[usize; 2]>,
+    #[serde(default)]
+    pub total_notes: usize,
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -280,10 +379,31 @@ pub struct PendingWrite {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SearchLineMatch {
+    /// 1-based physical line number (for .md / .html) or 1-based page number (for .pdf)
+    pub line: usize,
+    pub text: String,
+    /// Highlight spans as `[startUtf16, endUtf16]` code-unit indices into `text`
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ranges: Vec<[usize; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell_line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SearchHit {
     pub meta: NoteMeta,
     pub score: i64,
     pub snippet: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matches: Vec<SearchLineMatch>,
+    #[serde(default)]
+    pub match_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -304,4 +424,53 @@ pub struct HistoryEntry {
     pub after_asset_base64: Option<String>,
     pub actor: String,
     pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NoteBookmark {
+    pub id: String,
+    pub vault_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    /// "file" | "heading" | "block" | "search" | "folder" | "group"
+    pub kind: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Optional heading (`#Heading`) or block (`#^block-id`) subpath
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subpath: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    pub sort_order: i64,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmbedResolveResult {
+    /// "note" | "image" | "pdf" | "audio" | "video" | "missing" | "cycle"
+    pub kind: String,
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub markdown: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_line: Option<usize>,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<String>,
 }

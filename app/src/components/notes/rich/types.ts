@@ -45,6 +45,8 @@ export const CALLOUT_KINDS: readonly CalloutKind[] = ['note', 'tip', 'important'
 export interface WikilinkPreviewState {
   target: string;
   alias: string;
+  heading?: string;
+  blockId?: string;
   x: number;
   y: number;
   below: boolean;
@@ -65,6 +67,8 @@ export interface RichNoteEditorHandle {
   deleteWhiteboardBySrc: (src: string) => void;
   replaceNodeWithWhiteboard: (pos: number, src: string, alt: string, expectedMermaidCode?: string) => void;
   jumpToHeadingIndex: (headingIndex: number) => void;
+  jumpToLine: (line: number, opts?: { flash?: boolean }) => void;
+  jumpToBlockId: (blockId: string, opts?: { flash?: boolean }) => boolean;
   replaceRangeWithWikilink: (from: number, to: number, target: string) => void;
   getSelectedFindSeed: () => string;
   setFindQuery: (query: NoteFindQuery | null, opts?: { jump?: boolean }) => NoteFindState;
@@ -83,6 +87,7 @@ export interface RichEditorContextValue {
   cardFindHits: ReadonlySet<number>;
   activeCardFindPos: number | null;
   onOpenWikilink: (target: string, opts?: { newTab?: boolean }) => void;
+  onOpenNoteAtLine?: (path: string, opts?: { newTab?: boolean; jumpLine?: number }) => void;
   onEditWhiteboard: (src: string) => void;
   onConvertMermaid: (code: string, nodePos: number) => void;
   onHoverWikilink: (
@@ -130,6 +135,20 @@ export interface FloatingMenuState {
   x: number;
   y: number;
   above: boolean;
+  isEmbed?: boolean;
+}
+
+export interface WikiCompletionOption {
+  key: string;
+  badge: string;
+  badgeTone?: 'link' | 'block' | 'alias';
+  label: string;
+  hint?: string;
+  /** Resulting wikilink target string (e.g. `Note`, `Note#Heading`, `Note#^id`) */
+  target: string;
+  alias?: string | null;
+  /** When set, picking this item auto-stamps a `^block-id` via `notes.ensureBlockId` before inserting */
+  ensureBlock?: { path: string; line: number; pageTarget: string };
 }
 
 export interface RichNoteEditorProps {
@@ -147,6 +166,7 @@ export interface RichNoteEditorProps {
   onChangeBody: (nextBody: string) => void;
   onToggleReadCheck?: (checkboxIndex: number, checked: boolean) => boolean;
   onOpenWikilink: (target: string, opts?: { newTab?: boolean }) => void;
+  onOpenNoteAtLine?: (path: string, opts?: { newTab?: boolean; jumpLine?: number }) => void;
   onOpenWhiteboard: (req: {
     editSrc?: string;
     preset?: WhiteboardPreset;

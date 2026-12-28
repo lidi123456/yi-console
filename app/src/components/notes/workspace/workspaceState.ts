@@ -117,7 +117,7 @@ export function readWorkspaceState(): PersistedWorkspaceState {
   if (typeof raw.vaultId === 'string' && raw.vaultId) out.vaultId = raw.vaultId;
   if (isValidScope(raw.scope)) out.scope = raw.scope;
   if (raw.sort === 'updated' || raw.sort === 'created' || raw.sort === 'title') out.sort = raw.sort;
-  if (raw.navMode === 'tree' || raw.navMode === 'timeline') out.navMode = raw.navMode;
+  if (raw.navMode === 'tree' || raw.navMode === 'timeline' || raw.navMode === 'bookmarks') out.navMode = raw.navMode;
   if (raw.timelineDensity === 'card' || raw.timelineDensity === 'compact') out.timelineDensity = raw.timelineDensity;
   if (Array.isArray(raw.expandedFolders)) {
     out.expandedFolders = raw.expandedFolders.filter((x): x is string => typeof x === 'string' && x.length > 0);

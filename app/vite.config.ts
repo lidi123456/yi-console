@@ -81,6 +81,82 @@ function excalidrawCoreAssets(): Plugin {
   };
 }
 
+// Copy PDF.js offline runtime (`pdf.mjs`, `pdf.worker.mjs`), CJK CMaps, and standard fonts into
+// `/pdfjs-assets/` so `_pdf-shell/viewer.html` renders PDFs (including CJK) 100% offline with zero CDN calls.
+function pdfjsCoreAssets(): Plugin {
+  const pkgRoot = path.resolve(__dirname, 'node_modules/pdfjs-dist');
+  const legacyBuild = path.join(pkgRoot, 'legacy/build');
+  const cmapsDir = path.join(pkgRoot, 'cmaps');
+  const fontsDir = path.join(pkgRoot, 'standard_fonts');
+
+  function copyRecursive(fromDir: string, toDir: string) {
+    if (!fs.existsSync(fromDir)) return;
+    fs.mkdirSync(toDir, { recursive: true });
+    for (const entry of fs.readdirSync(fromDir, { withFileTypes: true })) {
+      const src = path.join(fromDir, entry.name);
+      const dst = path.join(toDir, entry.name);
+      if (entry.isDirectory()) {
+        copyRecursive(src, dst);
+      } else if (entry.isFile()) {
+        fs.copyFileSync(src, dst);
+      }
+    }
+  }
+
+  return {
+    name: 'pdfjs-core-assets',
+    configureServer(server) {
+      server.middlewares.use('/pdfjs-assets/', (req, res) => {
+        const cleanUrl = (req.url ?? '').split('?')[0];
+        let decoded: string;
+        try {
+          decoded = decodeURIComponent(cleanUrl).replace(/^\/+/, '');
+        } catch {
+          res.statusCode = 400;
+          res.end('Bad request');
+          return;
+        }
+        let target: string | null = null;
+        let mime = 'application/octet-stream';
+        if (decoded === 'pdf.mjs') {
+          target = path.join(legacyBuild, 'pdf.min.mjs');
+          mime = 'text/javascript; charset=utf-8';
+        } else if (decoded === 'pdf.worker.mjs') {
+          target = path.join(legacyBuild, 'pdf.worker.min.mjs');
+          mime = 'text/javascript; charset=utf-8';
+        } else if (decoded.startsWith('cmaps/')) {
+          const rel = decoded.slice('cmaps/'.length);
+          const candidate = path.resolve(cmapsDir, rel);
+          if (candidate.startsWith(cmapsDir + path.sep)) target = candidate;
+        } else if (decoded.startsWith('standard_fonts/')) {
+          const rel = decoded.slice('standard_fonts/'.length);
+          const candidate = path.resolve(fontsDir, rel);
+          if (candidate.startsWith(fontsDir + path.sep)) target = candidate;
+        }
+        if (!target || !fs.existsSync(target) || !fs.statSync(target).isFile()) {
+          res.statusCode = 404;
+          res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+          res.end('Not found');
+          return;
+        }
+        res.setHeader('Content-Type', mime);
+        fs.createReadStream(target).pipe(res);
+      });
+    },
+    writeBundle(options) {
+      const outDir = options.dir ? path.resolve(options.dir) : path.resolve(__dirname, 'dist');
+      const dstRoot = path.join(outDir, 'pdfjs-assets');
+      fs.mkdirSync(dstRoot, { recursive: true });
+      const pdfLib = path.join(legacyBuild, 'pdf.min.mjs');
+      const pdfWorker = path.join(legacyBuild, 'pdf.worker.min.mjs');
+      if (fs.existsSync(pdfLib)) fs.copyFileSync(pdfLib, path.join(dstRoot, 'pdf.mjs'));
+      if (fs.existsSync(pdfWorker)) fs.copyFileSync(pdfWorker, path.join(dstRoot, 'pdf.worker.mjs'));
+      copyRecursive(cmapsDir, path.join(dstRoot, 'cmaps'));
+      copyRecursive(fontsDir, path.join(dstRoot, 'standard_fonts'));
+    },
+  };
+}
+
 // Core CodeMirror/Lezer runtime and its leaf dependencies; language grammars in
 // `@codemirror/lang-*` and `@codemirror/legacy-modes/*` stay lazily split by `@codemirror/language-data`.
 const CODEMIRROR_CORE_RE =
@@ -105,7 +181,7 @@ function vendorManualChunks(id: string): string | undefined {
 const host = process.env.TAURI_DEV_HOST;
 
 export default defineConfig({
-  plugins: [react(), katexWoff2Only(), excalidrawCoreAssets()],
+  plugins: [react(), katexWoff2Only(), excalidrawCoreAssets(), pdfjsCoreAssets()],
   clearScreen: false,
   server: {
     port: 1420,

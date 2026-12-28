@@ -9,8 +9,11 @@ import { Icon } from '../Icon';
 import { openMenu } from '../Overlay';
 import { deriveDraftTabTitle, draftUntitledLabel, type NoteDraft } from './noteDrafts';
 import {
+  GRAPH_TAB_PATH,
   computeActiveTabScrollLeft,
+  isVirtualNoteTab,
   measureTabStripOverflow,
+  parsePdfTabPath,
   type NoteTab,
   type TabStripOverflowState,
 } from './noteWorkspace';
@@ -55,26 +58,42 @@ export function NoteTabBar({
     markdown: t('draftUntitledPrefix'),
     notebook: t('newNotebookTitle'),
     html: t('newHtmlTitle'),
+    canvas: t('newCanvasTitle'),
   };
 
   const resolvedTabs = tabs.map((tab) => {
-    const draft = draftById.get(tab.path);
+    const isGraphTab = tab.path === GRAPH_TAB_PATH;
+    const pdfRelPath = parsePdfTabPath(tab.path);
+    const isPdfTab = Boolean(pdfRelPath);
+    const isVirtual = isVirtualNoteTab(tab.path);
+    const draft = isVirtual ? undefined : draftById.get(tab.path);
     const isDraftTab = Boolean(draft);
-    const meta = isDraftTab ? undefined : noteByPath.get(tab.path);
-    const title = draft
-      ? deriveDraftTabTitle(draft, draftUntitledLabel(draft.docKind, untitledLabels))
-      : meta?.title ??
-        tab.path
-          .split('/')
-          .pop()
-          ?.replace(/\.(?:md|ipynb|html?)$/i, '') ??
-        tab.path;
+    const meta = isDraftTab || isVirtual ? undefined : noteByPath.get(tab.path);
+    const title = isGraphTab
+      ? t('graphGlobalTitle')
+      : pdfRelPath
+        ? pdfRelPath.split('/').pop() || pdfRelPath
+        : draft
+          ? deriveDraftTabTitle(draft, draftUntitledLabel(draft.docKind, untitledLabels))
+          : meta?.title ??
+            tab.path
+              .split('/')
+              .pop()
+              ?.replace(/\.(?:md|ipynb|html?|canvas)$/i, '') ??
+            tab.path;
     const tabIsNotebook =
-      draft?.docKind === 'notebook' || meta?.docKind === 'notebook' || tab.path.toLowerCase().endsWith('.ipynb');
+      !isVirtual &&
+      (draft?.docKind === 'notebook' || meta?.docKind === 'notebook' || tab.path.toLowerCase().endsWith('.ipynb'));
     const tabIsHtml =
+      !isVirtual &&
       !tabIsNotebook &&
       (draft?.docKind === 'html' || meta?.docKind === 'html' || /\.html?$/i.test(tab.path));
-    return { tab, isDraftTab, meta, title, tabIsNotebook, tabIsHtml };
+    const tabIsCanvas =
+      !isVirtual &&
+      !tabIsNotebook &&
+      !tabIsHtml &&
+      (draft?.docKind === 'canvas' || meta?.docKind === 'canvas' || /\.canvas$/i.test(tab.path));
+    return { tab, isDraftTab, isGraphTab, isPdfTab, pdfRelPath, meta, title, tabIsNotebook, tabIsHtml, tabIsCanvas };
   });
   const titlesSignature = resolvedTabs.map((r) => `${r.tab.path}:${r.tab.pinned ? 1 : 0}:${r.title}`).join('\0');
 
@@ -132,10 +151,16 @@ export function NoteTabBar({
     const r = e.currentTarget.getBoundingClientRect();
     openMenu(
       { clientX: r.right - 260, clientY: r.bottom + 4 },
-      [...resolvedTabs].reverse().map(({ tab, isDraftTab, meta, title, tabIsNotebook, tabIsHtml }) => ({
+      [...resolvedTabs].reverse().map(({ tab, isDraftTab, isGraphTab, isPdfTab, pdfRelPath, meta, title, tabIsNotebook, tabIsHtml, tabIsCanvas }) => ({
         label: title,
-        icon: tab.pinned ? 'pin' : tabIsNotebook ? 'code' : tabIsHtml ? 'globe' : 'note',
-        hint: isDraftTab ? t('draftUnsaved') : meta?.folder || undefined,
+        icon: tab.pinned ? 'pin' : isGraphTab ? 'graph' : isPdfTab ? 'file' : tabIsCanvas ? 'layers' : tabIsNotebook ? 'code' : tabIsHtml ? 'globe' : 'note',
+        hint: isDraftTab
+          ? t('draftUnsaved')
+          : pdfRelPath
+            ? pdfRelPath.includes('/')
+              ? pdfRelPath.slice(0, pdfRelPath.lastIndexOf('/'))
+              : t('docKindPdf')
+            : meta?.folder || undefined,
         active: tab.path === activeTabPath,
         run: () => {
           onSelectTab(tab.path);
@@ -181,15 +206,15 @@ export function NoteTabBar({
           if (e.target === e.currentTarget) onNewTab();
         }}
       >
-        {resolvedTabs.map(({ tab, isDraftTab, title, tabIsNotebook, tabIsHtml }) => {
+        {resolvedTabs.map(({ tab, isDraftTab, isGraphTab, isPdfTab, pdfRelPath, title, tabIsNotebook, tabIsHtml, tabIsCanvas }) => {
           const isTabActive = tab.path === activeTabPath;
           return (
             <div
               key={tab.path}
               role="tab"
               aria-selected={isTabActive}
-              className={`ne-tab${isTabActive ? ' active' : ''}${tab.pinned ? ' pinned' : ''}${isDraftTab ? ' is-draft' : ''}${tabIsHtml ? ' is-html-tab' : ''}${tabIsNotebook ? ' is-nb-tab' : ''}`}
-              title={isDraftTab ? `${title} (${t('draftUnsaved')})` : tab.path}
+              className={`ne-tab${isTabActive ? ' active' : ''}${tab.pinned ? ' pinned' : ''}${isDraftTab ? ' is-draft' : ''}${isGraphTab ? ' is-graph-tab' : ''}${isPdfTab ? ' is-pdf-tab' : ''}${tabIsCanvas ? ' is-canvas-tab' : ''}${tabIsHtml ? ' is-html-tab' : ''}${tabIsNotebook ? ' is-nb-tab' : ''}`}
+              title={isGraphTab ? title : pdfRelPath ? pdfRelPath : isDraftTab ? `${title} (${t('draftUnsaved')})` : tab.path}
               onClick={() => onSelectTab(tab.path)}
               onAuxClick={(e) => {
                 if (e.button === 1 && !tab.pinned) {
@@ -205,9 +230,9 @@ export function NoteTabBar({
                 </span>
               )}
               {isDraftTab && <span className="ne-tab-dirty-dot" aria-hidden="true" />}
-              {(tabIsHtml || tabIsNotebook) && (
+              {(isGraphTab || isPdfTab || tabIsCanvas || tabIsHtml || tabIsNotebook) && (
                 <span className="ne-tab-doc-ic" aria-hidden="true">
-                  <Icon name={tabIsHtml ? 'globe' : 'code'} size={12} />
+                  <Icon name={isGraphTab ? 'graph' : isPdfTab ? 'file' : tabIsCanvas ? 'layers' : tabIsHtml ? 'globe' : 'code'} size={12} />
                 </span>
               )}
               <span className="ne-tab-title truncate">{title}</span>

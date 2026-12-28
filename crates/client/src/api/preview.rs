@@ -105,6 +105,21 @@ impl ClientHub {
                 })
             }
 
+            ResolvedTarget::PdfShell => {
+                let html = crate::pdf_shell::render_pdf_shell();
+                let total = html.len() as u64;
+                let csp = Some(crate::pdf_shell::pdf_shell_header_csp().to_string());
+                Ok(PreviewResponse {
+                    status: 200,
+                    content_type: "text/html; charset=utf-8".into(),
+                    content_length: total,
+                    body: if head_only { Vec::new() } else { html },
+                    accept_ranges: false,
+                    content_range: None,
+                    csp,
+                })
+            }
+
             ResolvedTarget::Inline {
                 html,
                 content_type,

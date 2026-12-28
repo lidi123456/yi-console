@@ -768,6 +768,32 @@ pub fn index_html_from_raw(
     )
 }
 
+/// Extract visible prose lines from an HTML document, preserving 1-based physical line numbers
+/// while blanking `<script>`/`<style>`/`<svg>`/`<!-- comment -->` blocks and stripping HTML tags
+/// + decoding basic entities so Stage 1 (`body_lower` / FTS5) and Stage 2 line search stay aligned.
+pub fn extract_html_prose_lines(raw: &str) -> Vec<(usize, String)> {
+    let cleaned = strip_non_prose_blocks(raw);
+    let low = cleaned.to_ascii_lowercase();
+    let (body_start_line, body_slice) = if let Some(b_start) = find_tag_open_end(&low, "body") {
+        let b_end = low[b_start..]
+            .find("</body")
+            .map(|r| b_start + r)
+            .unwrap_or(cleaned.len());
+        let prefix_newlines = cleaned[..b_start].bytes().filter(|&b| b == b'\n').count();
+        (prefix_newlines + 1, &cleaned[b_start..b_end])
+    } else {
+        (1, cleaned.as_str())
+    };
+    let mut out = Vec::new();
+    for (idx, line) in body_slice.lines().enumerate() {
+        let prose = collapse_ws(&decode_basic_entities(&strip_all_tags(line)));
+        if !prose.is_empty() {
+            out.push((body_start_line + idx, prose));
+        }
+    }
+    out
+}
+
 pub fn index_html_from_raw_with_times(
     vault_id: &str,
     rel_path: &str,
@@ -839,6 +865,7 @@ pub fn index_html_from_raw_with_times(
         title: title.clone(),
         folder,
         tags,
+        aliases: vec![],
         status: None,
         priority: None,
         project: None,
@@ -863,10 +890,15 @@ pub fn index_html_from_raw_with_times(
         meta,
         properties,
         outline,
+        blocks: vec![],
         outlinks: vec![],
+        outlink_contexts: vec![],
+        external_links: vec![],
+        attachments: vec![],
         frontmatter_lines: 0,
         body_lower: nfc_lower(&plain_text),
         title_lower: nfc_lower(&title),
+        aliases_lower: vec![],
         raw_len: size_bytes,
         mtime_ms: updated_at,
     }

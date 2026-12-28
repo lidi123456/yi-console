@@ -5,11 +5,15 @@
 //! Client MCP server accessible by AI sessions on any connected host.
 
 pub mod board;
+pub mod canvas;
+pub mod embed;
 pub mod engine;
 pub mod html;
 pub mod markdown;
 pub mod mcp;
 pub mod notebook;
+pub mod query;
+pub mod search_db;
 pub mod store;
 pub mod types;
 pub mod vault;

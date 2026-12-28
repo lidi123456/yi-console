@@ -36,9 +36,10 @@ function unescapeHtmlEntities(str: string): string {
  * Convert standalone `$$ ... $$` display-math blocks outside fenced code blocks into sentinel code fences
  * so `marked.lexer` never mangles backslashes, underscores, or line breaks inside LaTeX expressions.
  */
-function preprocessDisplayMath(md: string): string {
+function preprocessDisplayMath(md: string): { markdown: string; mapLine: (preLine: number) => number } {
   const lines = md.replace(/\r\n/g, '\n').split('\n');
   const out: string[] = [];
+  const origLines: number[] = [];
   let inFence = false;
   let fenceChar = '';
   let fenceLen = 0;
@@ -47,6 +48,7 @@ function preprocessDisplayMath(md: string): string {
   while (i < lines.length) {
     const line = lines[i];
     const trimmed = line.trim();
+    const origLine1 = i + 1;
 
     if (!inFence) {
       const openFence = /^(`{3,}|~{3,})/.exec(trimmed);
@@ -55,6 +57,7 @@ function preprocessDisplayMath(md: string): string {
         fenceChar = openFence[1][0];
         fenceLen = openFence[1].length;
         out.push(line);
+        origLines.push(origLine1);
         i++;
         continue;
       }
@@ -62,8 +65,11 @@ function preprocessDisplayMath(md: string): string {
       const singleMath = /^\$\$(.+?)\$\$$/.exec(trimmed);
       if (singleMath && singleMath[1].trim()) {
         out.push(`\`\`\`${MATH_FENCE_LANG}`);
+        origLines.push(origLine1);
         out.push(singleMath[1].trim());
+        origLines.push(origLine1);
         out.push('```');
+        origLines.push(origLine1);
         i++;
         continue;
       }
@@ -78,13 +84,19 @@ function preprocessDisplayMath(md: string): string {
         }
         if (end > i) {
           out.push(`\`\`\`${MATH_FENCE_LANG}`);
-          for (let k = i + 1; k < end; k++) out.push(lines[k]);
+          origLines.push(origLine1);
+          for (let k = i + 1; k < end; k++) {
+            out.push(lines[k]);
+            origLines.push(k + 1);
+          }
           out.push('```');
+          origLines.push(end + 1);
           i = end + 1;
           continue;
         }
       }
       out.push(line);
+      origLines.push(origLine1);
       i++;
     } else {
       const closeRe = new RegExp(`^\\s*${fenceChar}{${fenceLen},}\\s*$`);
@@ -92,19 +104,53 @@ function preprocessDisplayMath(md: string): string {
         inFence = false;
       }
       out.push(line);
+      origLines.push(origLine1);
       i++;
     }
   }
-  return out.join('\n');
+  const mapLine = (preLine: number) => {
+    if (origLines.length === 0) return Math.max(1, preLine);
+    const idx = Math.max(0, Math.min(origLines.length - 1, preLine - 1));
+    return origLines[idx];
+  };
+  return { markdown: out.join('\n'), mapLine };
 }
 
 type InlinePiece =
   | { kind: 'inline'; node: MdNode }
   | { kind: 'block'; node: MdNode };
 
+const IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|svg)$/i;
+const MEDIA_EXT_RE = /\.(?:pdf|mp3|wav|m4a|ogg|flac|mp4|webm|mov)$/i;
+
+/** Parse Obsidian image size notation from alt/pipe metadata (`300`, `300x200`, `Caption|300`, `Caption|300x200`). */
+export function parseImageSizeMeta(raw: string | undefined): { alt: string; width: number | null; height: number | null } {
+  const s = (raw ?? '').trim();
+  if (!s) return { alt: '', width: null, height: null };
+  const parts = s.split('|');
+  const last = parts[parts.length - 1].trim();
+  const dim = /^(\d{2,4})(?:x(\d{2,4}))?$/i.exec(last);
+  if (dim) {
+    const width = Math.max(16, Math.min(4096, Number(dim[1])));
+    const height = dim[2] ? Math.max(16, Math.min(4096, Number(dim[2]))) : null;
+    const alt = parts.slice(0, -1).join('|').trim();
+    return { alt, width, height };
+  }
+  return { alt: s, width: null, height: null };
+}
+
+export function classifyEmbedSyntaxTarget(target: string): 'whiteboard' | 'image' | 'media' | 'note' {
+  const pagePart = target.split('#')[0].trim();
+  if (isExcalidrawPath(pagePart)) return 'whiteboard';
+  if (IMAGE_EXT_RE.test(pagePart)) return 'image';
+  if (MEDIA_EXT_RE.test(pagePart)) return 'media';
+  return 'note';
+}
+
 function pushTextWithWikilinks(raw: string, marks: MdMark[], out: InlinePiece[]) {
   if (!raw) return;
-  const re = /!\[\[([^\]|]+?\.(?:png|jpe?g|gif|webp))(?:\|([^\]]*))?\]\]|\[\[([^\]|]+?)(?:\|([^\]]*))?\]\]|==([^=\n]+?)==/gi;
+  // Match embeds `![[...]]` strictly before wikilinks `[[...]]`
+  const re = /!\[\[([^\]|]+?)(?:\|([^\]]*))?\]\]|\[\[([^\]|]+?)(?:\|([^\]]*))?\]\]|==([^=\n]+?)==/gi;
   let last = 0;
   let m: RegExpExecArray | null;
   while ((m = re.exec(raw)) !== null) {
@@ -115,15 +161,36 @@ function pushTextWithWikilinks(raw: string, marks: MdMark[], out: InlinePiece[])
       }
     }
     if (m[1]) {
-      const src = m[1].trim();
-      const alt = (m[2] ?? '').trim();
-      out.push({
-        kind: 'block',
-        node: {
-          type: isExcalidrawPath(src) ? 'noteWhiteboard' : 'noteImage',
-          attrs: { src, alt, wiki: true },
-        },
-      });
+      const embedTarget = m[1].trim();
+      const pipeMeta = (m[2] ?? '').trim();
+      const kind = classifyEmbedSyntaxTarget(embedTarget);
+      if (kind === 'whiteboard' || kind === 'image') {
+        const src = embedTarget.split('#')[0].trim();
+        const { alt, width, height } = parseImageSizeMeta(pipeMeta);
+        out.push({
+          kind: 'block',
+          node: {
+            type: kind === 'whiteboard' ? 'noteWhiteboard' : 'noteImage',
+            attrs: { src, alt, wiki: true, width, height },
+          },
+        });
+      } else if (kind === 'media') {
+        out.push({
+          kind: 'block',
+          node: {
+            type: 'noteMediaEmbed',
+            attrs: { target: embedTarget, alias: pipeMeta || null },
+          },
+        });
+      } else {
+        out.push({
+          kind: 'block',
+          node: {
+            type: 'noteEmbed',
+            attrs: { target: embedTarget, alias: pipeMeta || null },
+          },
+        });
+      }
     } else if (m[3]) {
       const target = m[3].trim();
       const alias = (m[4] ?? '').trim();
@@ -215,13 +282,14 @@ function walkInlineTokens(tokens: Token[] | undefined, marks: MdMark[], out: Inl
       case 'image': {
         const t = tok as Tokens.Image;
         const src = (t.href ?? '').trim();
-        const alt = unescapeHtmlEntities(t.text ?? '');
+        const rawAlt = unescapeHtmlEntities(t.text ?? '');
+        const { alt, width, height } = parseImageSizeMeta(rawAlt);
         if (src) {
           out.push({
             kind: 'block',
             node: {
               type: isExcalidrawPath(src) ? 'noteWhiteboard' : 'noteImage',
-              attrs: { src, alt, wiki: false },
+              attrs: { src, alt, wiki: false, width, height },
             },
           });
         }
@@ -275,6 +343,24 @@ function piecesToBlocks(pieces: InlinePiece[]): MdNode[] {
   return blocks;
 }
 
+function formatImageMarkdown(attrs: Record<string, unknown> | undefined): string {
+  const src = String(attrs?.src ?? '').trim();
+  const alt = String(attrs?.alt ?? '').trim();
+  const wiki = Boolean(attrs?.wiki);
+  const w = typeof attrs?.width === 'number' && attrs.width > 0 ? Math.round(attrs.width) : null;
+  const h = typeof attrs?.height === 'number' && attrs.height > 0 ? Math.round(attrs.height) : null;
+  const sizePart = w && h ? `${w}x${h}` : w ? `${w}` : '';
+  if (!src) return '';
+  if (wiki) {
+    if (alt && sizePart) return `![[${src}|${alt}|${sizePart}]]`;
+    if (alt) return `![[${src}|${alt}]]`;
+    if (sizePart) return `![[${src}|${sizePart}]]`;
+    return `![[${src}]]`;
+  }
+  const altPart = alt && sizePart ? `${alt}|${sizePart}` : sizePart ? `|${sizePart}` : alt;
+  return `![${altPart}](${src})`;
+}
+
 /** Only keep inline nodes (used inside headings & table cells where block embeds cannot nest). */
 function piecesToInline(pieces: InlinePiece[]): MdNode[] {
   const out: MdNode[] = [];
@@ -282,20 +368,60 @@ function piecesToInline(pieces: InlinePiece[]): MdNode[] {
     if (p.kind === 'inline') {
       out.push(p.node);
     } else if (p.node.type === 'noteImage' || p.node.type === 'noteWhiteboard') {
-      const src = String(p.node.attrs?.src ?? '');
-      const alt = String(p.node.attrs?.alt ?? '');
-      const wiki = Boolean(p.node.attrs?.wiki);
-      out.push({ type: 'text', text: wiki ? `![[${src}]]` : `![${alt}](${src})` });
+      const text = formatImageMarkdown(p.node.attrs);
+      if (text) out.push({ type: 'text', text });
+    } else if (p.node.type === 'noteEmbed' || p.node.type === 'noteMediaEmbed') {
+      const target = String(p.node.attrs?.target ?? '').trim();
+      const alias = String(p.node.attrs?.alias ?? '').trim();
+      if (target) {
+        out.push({
+          type: 'text',
+          text: alias && alias !== target ? `![[${target}|${alias}]]` : `![[${target}]]`,
+        });
+      }
     }
   }
   return out;
 }
 
-function walkBlockTokens(tokens: Token[] | undefined): MdNode[] {
+function countLines(text: string): number {
+  if (!text) return 0;
+  let n = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 10) n++;
+  }
+  return n;
+}
+
+function attachSourceLines(node: MdNode, startLine: number, endLine: number): MdNode {
+  if (startLine <= 0) return node;
+  return {
+    ...node,
+    attrs: {
+      ...(node.attrs ?? {}),
+      srcLineStart: startLine,
+      srcLineEnd: Math.max(startLine, endLine),
+    },
+  };
+}
+
+function walkBlockTokens(tokens: Token[] | undefined, startLine = 1): MdNode[] {
   if (!tokens) return [];
   const blocks: MdNode[] = [];
+  let cursorLine = startLine;
 
   for (const tok of tokens) {
+    const rawStr = 'raw' in tok && typeof tok.raw === 'string' ? tok.raw : '';
+    const tokStart = cursorLine;
+    const rawNewlines = countLines(rawStr);
+    const trimmedRaw = rawStr.replace(/\n+$/, '');
+    const tokEnd = tokStart + countLines(trimmedRaw);
+    cursorLine += rawNewlines;
+
+    const pushStamped = (n: MdNode) => {
+      blocks.push(attachSourceLines(n, tokStart, tokEnd));
+    };
+
     switch (tok.type) {
       case 'space':
         break;
@@ -304,7 +430,7 @@ function walkBlockTokens(tokens: Token[] | undefined): MdNode[] {
         const pieces: InlinePiece[] = [];
         walkInlineTokens(t.tokens, [], pieces);
         const content = piecesToInline(pieces);
-        blocks.push({
+        pushStamped({
           type: 'heading',
           attrs: { level: Math.min(6, Math.max(1, t.depth)) },
           content: content.length ? content : undefined,
@@ -317,9 +443,9 @@ function walkBlockTokens(tokens: Token[] | undefined): MdNode[] {
         walkInlineTokens(t.tokens, [], pieces);
         const produced = piecesToBlocks(pieces);
         if (produced.length > 0) {
-          blocks.push(...produced);
+          for (const p of produced) pushStamped(p);
         } else {
-          blocks.push({ type: 'paragraph' });
+          pushStamped({ type: 'paragraph' });
         }
         break;
       }
@@ -327,11 +453,13 @@ function walkBlockTokens(tokens: Token[] | undefined): MdNode[] {
         const t = tok as Tokens.Code;
         const lang = (t.lang ?? '').trim();
         if (lang === MATH_FENCE_LANG) {
-          blocks.push({ type: 'noteMath', attrs: { tex: t.text } });
+          pushStamped({ type: 'noteMath', attrs: { tex: t.text } });
         } else if (lang.toLowerCase() === 'mermaid') {
-          blocks.push({ type: 'noteMermaid', attrs: { code: t.text } });
+          pushStamped({ type: 'noteMermaid', attrs: { code: t.text } });
+        } else if (lang.toLowerCase() === 'query') {
+          pushStamped({ type: 'noteQuery', attrs: { query: t.text.trimEnd() } });
         } else {
-          blocks.push({
+          pushStamped({
             type: 'codeBlock',
             attrs: { language: lang || null },
             content: t.text ? [{ type: 'text', text: t.text }] : undefined,
@@ -350,24 +478,29 @@ function walkBlockTokens(tokens: Token[] | undefined): MdNode[] {
           const title = (calloutMatch[2] ?? '').trim();
           const restMd = firstNl >= 0 ? text.slice(firstNl + 1) : '';
           const inner = restMd.trim()
-            ? walkBlockTokens(marked.lexer(preprocessDisplayMath(restMd), { gfm: true, breaks: false }))
+            ? (() => {
+                const sub = preprocessDisplayMath(restMd);
+                return walkBlockTokens(marked.lexer(sub.markdown, { gfm: true, breaks: false }), 1).map((n) =>
+                  remapNodeSourceLines(n, sub.mapLine, tokStart),
+                );
+              })()
             : [];
-          blocks.push({
+          pushStamped({
             type: 'noteCallout',
             attrs: { kind, title },
             content: inner.length ? inner : [{ type: 'paragraph' }],
           });
           break;
         }
-        const inner = walkBlockTokens(t.tokens);
-        blocks.push({
+        const inner = walkBlockTokens(t.tokens, tokStart);
+        pushStamped({
           type: 'blockquote',
           content: inner.length ? inner : [{ type: 'paragraph' }],
         });
         break;
       }
       case 'hr': {
-        blocks.push({ type: 'horizontalRule' });
+        pushStamped({ type: 'horizontalRule' });
         break;
       }
       case 'list': {
@@ -378,31 +511,43 @@ function walkBlockTokens(tokens: Token[] | undefined): MdNode[] {
         let runIsTask: boolean | null = null;
         let runStartOffset = 0;
         let runItems: MdNode[] = [];
+        let runStartLine = tokStart;
+        let itemCursor = tokStart;
 
-        const flushRun = () => {
+        const flushRun = (runEndLine: number) => {
           if (runItems.length === 0 || runIsTask === null) return;
           if (runIsTask) {
-            blocks.push({ type: 'taskList', content: runItems });
+            blocks.push(attachSourceLines({ type: 'taskList', content: runItems }, runStartLine, runEndLine));
           } else if (t.ordered) {
             const start = baseStart + runStartOffset;
-            blocks.push({ type: 'orderedList', attrs: { start }, content: runItems });
+            blocks.push(
+              attachSourceLines({ type: 'orderedList', attrs: { start }, content: runItems }, runStartLine, runEndLine),
+            );
           } else {
-            blocks.push({ type: 'bulletList', content: runItems });
+            blocks.push(attachSourceLines({ type: 'bulletList', content: runItems }, runStartLine, runEndLine));
           }
           runItems = [];
         };
 
         t.items.forEach((it, idx) => {
           const isTaskItem = Boolean(it.task);
+          const itemRaw = typeof it.raw === 'string' ? it.raw : '';
+          const itemLineStart = itemCursor;
+          const itemLineEnd = itemLineStart + countLines(itemRaw.replace(/\n+$/, ''));
+          itemCursor += Math.max(1, countLines(itemRaw));
+
           if (runIsTask !== null && runIsTask !== isTaskItem) {
-            flushRun();
+            flushRun(Math.max(runStartLine, itemLineStart - 1));
           }
           if (runItems.length === 0) {
             runIsTask = isTaskItem;
             runStartOffset = idx;
+            runStartLine = itemLineStart;
           }
           const itemBlocks: MdNode[] = [];
+          let subLine = itemLineStart;
           for (const sub of it.tokens ?? []) {
+            const subRaw = 'raw' in sub && typeof sub.raw === 'string' ? sub.raw : '';
             if (sub.type === 'text') {
               const st = sub as Tokens.Text;
               const pieces: InlinePiece[] = [];
@@ -412,30 +557,47 @@ function walkBlockTokens(tokens: Token[] | undefined): MdNode[] {
                 pushTextWithWikilinks(unescapeHtmlEntities(st.text), [], pieces);
               }
               const subBlocks = piecesToBlocks(pieces);
-              if (subBlocks.length > 0) itemBlocks.push(...subBlocks);
-              else itemBlocks.push({ type: 'paragraph' });
+              const subEnd = subLine + countLines(subRaw.replace(/\n+$/, ''));
+              if (subBlocks.length > 0) {
+                for (const sb of subBlocks) itemBlocks.push(attachSourceLines(sb, subLine, subEnd));
+              } else {
+                itemBlocks.push(attachSourceLines({ type: 'paragraph' }, subLine, subEnd));
+              }
             } else {
-              itemBlocks.push(...walkBlockTokens([sub]));
+              itemBlocks.push(...walkBlockTokens([sub], subLine));
             }
+            subLine += countLines(subRaw);
           }
           // ProseMirror listItem / taskItem requires first child to be a paragraph
           if (itemBlocks.length === 0 || itemBlocks[0].type !== 'paragraph') {
-            itemBlocks.unshift({ type: 'paragraph' });
+            itemBlocks.unshift(attachSourceLines({ type: 'paragraph' }, itemLineStart, itemLineStart));
           }
           if (isTaskItem) {
-            runItems.push({
-              type: 'taskItem',
-              attrs: { checked: Boolean(it.checked) },
-              content: itemBlocks,
-            });
+            runItems.push(
+              attachSourceLines(
+                {
+                  type: 'taskItem',
+                  attrs: { checked: Boolean(it.checked) },
+                  content: itemBlocks,
+                },
+                itemLineStart,
+                itemLineEnd,
+              ),
+            );
           } else {
-            runItems.push({
-              type: 'listItem',
-              content: itemBlocks,
-            });
+            runItems.push(
+              attachSourceLines(
+                {
+                  type: 'listItem',
+                  content: itemBlocks,
+                },
+                itemLineStart,
+                itemLineEnd,
+              ),
+            );
           }
         });
-        flushRun();
+        flushRun(tokEnd);
         break;
       }
       case 'table': {
@@ -463,21 +625,21 @@ function walkBlockTokens(tokens: Token[] | undefined): MdNode[] {
           });
           rows.push({ type: 'tableRow', content: bodyCells });
         }
-        blocks.push({ type: 'table', content: rows });
+        pushStamped({ type: 'table', content: rows });
         break;
       }
       case 'html': {
         const t = tok as Tokens.HTML;
         const text = t.raw.replace(/\r?\n$/, '');
         if (text.trim()) {
-          blocks.push({ type: 'paragraph', content: [{ type: 'text', text }] });
+          pushStamped({ type: 'paragraph', content: [{ type: 'text', text }] });
         }
         break;
       }
       default: {
         const raw = 'raw' in tok && typeof tok.raw === 'string' ? tok.raw.trim() : '';
         if (raw) {
-          blocks.push({ type: 'paragraph', content: [{ type: 'text', text: raw }] });
+          pushStamped({ type: 'paragraph', content: [{ type: 'text', text: raw }] });
         }
         break;
       }
@@ -487,11 +649,33 @@ function walkBlockTokens(tokens: Token[] | undefined): MdNode[] {
   return blocks;
 }
 
-/** Parse a Markdown body (without YAML frontmatter) into a Tiptap/ProseMirror JSON document. */
-export function markdownToTiptapDoc(markdown: string): MdNode {
-  const cleaned = preprocessDisplayMath(markdown);
+function remapNodeSourceLines(node: MdNode, mapLine: (preLine: number) => number, fmOffset: number): MdNode {
+  let nextAttrs = node.attrs;
+  if (nextAttrs && typeof nextAttrs.srcLineStart === 'number') {
+    const mappedStart = fmOffset + mapLine(nextAttrs.srcLineStart);
+    const rawEnd = typeof nextAttrs.srcLineEnd === 'number' ? nextAttrs.srcLineEnd : nextAttrs.srcLineStart;
+    const mappedEnd = fmOffset + mapLine(rawEnd);
+    nextAttrs = {
+      ...nextAttrs,
+      srcLineStart: mappedStart,
+      srcLineEnd: Math.max(mappedStart, mappedEnd),
+    };
+  }
+  const nextContent = node.content?.map((child) => remapNodeSourceLines(child, mapLine, fmOffset));
+  return {
+    ...node,
+    ...(nextAttrs !== undefined ? { attrs: nextAttrs } : {}),
+    ...(nextContent !== undefined ? { content: nextContent } : {}),
+  };
+}
+
+/** Parse a Markdown body (without YAML frontmatter) into a Tiptap/ProseMirror JSON document.
+ *  `frontmatterLines` offsets transient 1-based source line spans so arbitrary line jumps work accurately. */
+export function markdownToTiptapDoc(markdown: string, frontmatterLines = 0): MdNode {
+  const { markdown: cleaned, mapLine } = preprocessDisplayMath(markdown);
   const tokens = marked.lexer(cleaned, { gfm: true, breaks: false });
-  const content = walkBlockTokens(tokens);
+  const rawContent = walkBlockTokens(tokens, 1);
+  const content = rawContent.map((n) => remapNodeSourceLines(n, mapLine, frontmatterLines));
   return {
     type: 'doc',
     content: content.length > 0 ? content : [{ type: 'paragraph' }],
@@ -604,7 +788,11 @@ function serializeTable(table: MdNode): string {
   if (rows.length === 0) return '';
   const matrix: string[][] = rows.map((row) =>
     (row.content ?? []).map((cell) => {
-      const parts = (cell.content ?? []).map((p) => serializeInline(p.content, true));
+      const parts = (cell.content ?? []).map((p) =>
+        p.type === 'paragraph'
+          ? serializeInline(p.content, true)
+          : serializeBlock(p).replace(/\|/g, '\\|').replace(/\r?\n/g, '<br>'),
+      );
       return parts.join('<br>').trim();
     }),
   );
@@ -664,16 +852,25 @@ function serializeBlock(node: MdNode, indent = ''): string {
     case 'table':
       return serializeTable(node);
     case 'noteWhiteboard':
-    case 'noteImage': {
-      const src = String(node.attrs?.src ?? '').trim();
-      const alt = String(node.attrs?.alt ?? '');
-      const wiki = Boolean(node.attrs?.wiki);
-      if (!src) return '';
-      return wiki ? `![[${src}]]` : `![${alt}](${src})`;
+    case 'noteImage':
+      return formatImageMarkdown(node.attrs);
+    case 'noteEmbed':
+    case 'noteMediaEmbed': {
+      const target = String(node.attrs?.target ?? '').trim();
+      const alias = String(node.attrs?.alias ?? '').trim();
+      if (!target) return '';
+      return alias && alias !== target ? `![[${target}|${alias}]]` : `![[${target}]]`;
     }
     case 'noteMermaid': {
       const code = String(node.attrs?.code ?? '').trimEnd();
       return `\`\`\`mermaid\n${code}\n\`\`\``;
+    }
+    case 'noteQuery': {
+      const q = String(node.attrs?.query ?? '').trimEnd();
+      const runs = q.match(/`{3,}/g);
+      const fenceLen = runs ? Math.max(3, ...runs.map((r) => r.length + 1)) : 3;
+      const fence = '`'.repeat(fenceLen);
+      return `${fence}query\n${q}\n${fence}`;
     }
     case 'noteMath': {
       const tex = String(node.attrs?.tex ?? '').trim();

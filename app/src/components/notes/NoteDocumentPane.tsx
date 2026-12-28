@@ -23,6 +23,7 @@ import { MOD } from '../Palette';
 import type { NoteEditorHandle, NoteEditorMode, NoteSelectionContext } from './NoteEditor';
 import type { NotebookViewHandle, NotebookViewMode } from '../notebook/NotebookView';
 import { parseNotebook } from '../notebook/nbModel';
+import type { CanvasViewMode } from '../canvas/CanvasView';
 import type { HtmlArtifactMode } from './HtmlArtifactView';
 import { NoteFindBar, type NoteFindBarHandle } from './NoteFindBar';
 import { NoteFloatingToc } from './NoteFloatingToc';
@@ -40,11 +41,13 @@ import {
   type NoteDraft,
 } from './noteDrafts';
 import { EMPTY_FIND_STATE, type NoteFindQuery, type NoteFindState } from './noteSearch';
+import { resolveNoteAnchorLine, type NoteJumpRequest } from './noteLinks';
 import { computeNoteStats, planInlineNoteRename } from './noteWorkspace';
 
 const NoteEditor = lazy(() => import('./NoteEditor').then((m) => ({ default: m.NoteEditor })));
 const NotebookView = lazy(() => import('../notebook/NotebookView').then((m) => ({ default: m.NotebookView })));
 const HtmlArtifactView = lazy(() => import('./HtmlArtifactView').then((m) => ({ default: m.HtmlArtifactView })));
+const CanvasView = lazy(() => import('../canvas/CanvasView').then((m) => ({ default: m.CanvasView })));
 
 const t = getT('notes');
 
@@ -57,6 +60,7 @@ export interface NoteDocumentPaneHandle {
   openFind: (expandReplace?: boolean) => void;
   closeFind: () => void;
   jumpToLine: (line: number) => void;
+  jumpTo: (req: Omit<NoteJumpRequest, 'seq'>) => void;
   triggerWhiteboard: () => void;
   focusTitle: () => void;
   reload: (force?: boolean) => void;
@@ -73,6 +77,7 @@ export interface NoteDocumentPaneProps {
   notePath: string | null;
   anchor?: string | null;
   anchorSeq?: number;
+  pendingJump?: { path: string; req: NoteJumpRequest } | null;
   draft?: NoteDraft | null;
   savingDraft?: boolean;
   onUpdateDraft?: (draftId: string, updater: (cur: NoteDraft) => NoteDraft) => void;
@@ -83,6 +88,8 @@ export interface NoteDocumentPaneProps {
   onHtmlModeChange?: (mode: HtmlArtifactMode) => void;
   notebookMode?: NotebookViewMode;
   onNotebookModeChange?: (mode: NotebookViewMode) => void;
+  canvasMode?: CanvasViewMode;
+  onCanvasModeChange?: (mode: CanvasViewMode) => void;
   wideCanvas: boolean;
   narrow: boolean;
   showListToggle?: boolean;
@@ -101,7 +108,10 @@ export interface NoteDocumentPaneProps {
   focusTitleSignal?: { path: string; seq: number } | null;
   onFocusPane: () => void;
   onDetailChange?: (detail: NoteDetail | null) => void;
-  onOpenNote: (path: string, opts?: { newTab?: boolean }) => void;
+  onOpenNote: (
+    path: string,
+    opts?: { newTab?: boolean; jumpLine?: number; jumpHeading?: string; jumpBlockId?: string },
+  ) => void;
   onOpenWikilink: (target: string, opts?: { newTab?: boolean }) => void;
   onClickBreadcrumbVault: () => void;
   onClickBreadcrumbFolder: (folder: string) => void;
@@ -121,6 +131,7 @@ export interface NoteDocumentPaneProps {
   onNewNote?: () => void;
   onNewNotebook?: () => void;
   onNewHtml?: () => void;
+  onNewCanvas?: () => void;
 }
 
 export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentPaneProps>(function NoteDocumentPane(
@@ -134,6 +145,7 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
     notePath,
     anchor = null,
     anchorSeq = 0,
+    pendingJump = null,
     draft = null,
     savingDraft = false,
     onUpdateDraft,
@@ -144,6 +156,8 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
     onHtmlModeChange,
     notebookMode,
     onNotebookModeChange,
+    canvasMode,
+    onCanvasModeChange,
     wideCanvas,
     narrow,
     showListToggle = false,
@@ -182,6 +196,7 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
     onNewNote,
     onNewNotebook,
     onNewHtml,
+    onNewCanvas,
   },
   ref,
 ) {
@@ -197,9 +212,13 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
     canRedo: false,
   });
   const [whiteboardTrigger, setWhiteboardTrigger] = useState(0);
-  const [jumpLine, setJumpLine] = useState<{ line: number; seq: number } | null>(null);
+  const [jumpLine, setJumpLine] = useState<NoteJumpRequest | null>(null);
+  const jumpSeqRef = useRef(0);
   const [nbJump, setNbJump] = useState<{ cellIndex: number; seq: number } | null>(null);
   const lastAppliedAnchorRef = useRef<string>('');
+  const lastAppliedPendingJumpRef = useRef<string>('');
+  const [footBacklinksOpen, setFootBacklinksOpen] = useState(true);
+  const [footExpandedCtx, setFootExpandedCtx] = useState<Record<string, boolean>>({});
   const [findOpen, setFindOpen] = useState(false);
   const [findReplaceOpen, setFindReplaceOpen] = useState(false);
   const [findQuery, setFindQuery] = useState<NoteFindQuery>({
@@ -423,7 +442,11 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
       }
       const reqKey = `${src}::${vaultId}::${targetPath}`;
       try {
-        const d = await notesCall<NoteDetail>('notes.get', { vaultId, path: targetPath }, src);
+        const d = await notesCall<NoteDetail>(
+          'notes.get',
+          { vaultId, path: targetPath, includeUnlinkedMentions: false },
+          src,
+        );
         if (seq !== loadSeqRef.current || activeKeyRef.current !== reqKey) return;
         if (!force) {
           if (
@@ -457,6 +480,8 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
     if (prevTargetKeyRef.current !== nextKey) {
       prevTargetKeyRef.current = nextKey;
       setEditingCrumbTitle(false);
+      setJumpLine(null);
+      setNbJump(null);
       void flushPendingSaveAsync();
     }
     void loadDetail(notePath);
@@ -480,7 +505,11 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
       draftRawRef.current.vaultId === vaultId &&
       draftRawRef.current.path === notePath
     ) {
-      void notesCall<NoteDetail>('notes.get', { vaultId, path: notePath }, src)
+      void notesCall<NoteDetail>(
+        'notes.get',
+        { vaultId, path: notePath, includeUnlinkedMentions: false },
+        src,
+      )
         .then((disk) => {
           if (activeKeyRef.current !== reqKey) return;
           const curDraft = draftRawRef.current;
@@ -521,7 +550,8 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
     const isIdeDoc =
       activeDetail.meta.docKind === 'notebook' ||
       activeDetail.meta.docKind === 'html' ||
-      /\.(?:ipynb|html?)$/i.test(activeDetail.meta.path);
+      activeDetail.meta.docKind === 'canvas' ||
+      /\.(?:ipynb|html?|canvas)$/i.test(activeDetail.meta.path);
     if (isIdeDoc) {
       setEditingCrumbTitle(true);
       return;
@@ -556,6 +586,9 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
       if (!expandReplace) notebookRef.current?.openFind();
       return;
     }
+    if (det.meta.docKind === 'canvas' || det.meta.path.toLowerCase().endsWith('.canvas')) {
+      return;
+    }
     const seed = editorRef.current?.getSelectedFindSeed() ?? '';
     const canReplace = editorModeRef.current !== 'read';
     const wantReplace = expandReplace && canReplace;
@@ -578,6 +611,9 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
     const det = detailRef.current;
     if (det && (det.meta.docKind === 'notebook' || det.meta.path.toLowerCase().endsWith('.ipynb'))) {
       notebookRef.current?.closeFind();
+      return;
+    }
+    if (det && (det.meta.docKind === 'canvas' || det.meta.path.toLowerCase().endsWith('.canvas'))) {
       return;
     }
     setFindOpen(false);
@@ -646,9 +682,18 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
         const det = detailRef.current;
         const isNb = Boolean(det && (det.meta.docKind === 'notebook' || det.meta.path.toLowerCase().endsWith('.ipynb')));
         if (isNb) {
-          setNbJump({ cellIndex: Math.max(0, line - 1), seq: Date.now() });
+          setNbJump({ cellIndex: Math.max(0, line - 1), seq: ++jumpSeqRef.current });
         } else {
-          setJumpLine({ line, seq: Date.now() });
+          setJumpLine({ line, seq: ++jumpSeqRef.current });
+        }
+      },
+      jumpTo(req: Omit<NoteJumpRequest, 'seq'>) {
+        const det = detailRef.current;
+        const isNb = Boolean(det && (det.meta.docKind === 'notebook' || det.meta.path.toLowerCase().endsWith('.ipynb')));
+        if (isNb && typeof req.line === 'number') {
+          setNbJump({ cellIndex: Math.max(0, req.line - 1), seq: ++jumpSeqRef.current });
+        } else {
+          setJumpLine({ ...req, seq: ++jumpSeqRef.current });
         }
       },
       triggerWhiteboard() {
@@ -660,7 +705,8 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
           det &&
             (det.meta.docKind === 'notebook' ||
               det.meta.docKind === 'html' ||
-              /\.(?:ipynb|html?)$/i.test(det.meta.path)),
+              det.meta.docKind === 'canvas' ||
+              /\.(?:ipynb|html?|canvas)$/i.test(det.meta.path)),
         );
         if (isIdeDoc) {
           setEditingCrumbTitle(true);
@@ -704,10 +750,14 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
           ? curDraft.etag
           : curDetail.meta.etag;
       draftRawRef.current = { src, vaultId: vid, path, raw: nextRaw, etag };
-      const isNb = curDetail.meta.docKind === 'notebook' || path.toLowerCase().endsWith('.ipynb');
+      const isStructuredNonMd =
+        curDetail.meta.docKind === 'notebook' ||
+        curDetail.meta.docKind === 'canvas' ||
+        path.toLowerCase().endsWith('.ipynb') ||
+        path.toLowerCase().endsWith('.canvas');
       setDetail((prev) =>
         prev && prev.meta.path === path
-          ? { ...prev, raw: nextRaw, body: isNb ? '' : splitFrontmatter(nextRaw).body }
+          ? { ...prev, raw: nextRaw, body: isStructuredNonMd ? '' : splitFrontmatter(nextRaw).body }
           : prev,
       );
       setSaveState('saving');
@@ -886,14 +936,17 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
       curDetail.meta.docKind === 'notebook' || curPath.toLowerCase().endsWith('.ipynb');
     const curIsHtml =
       !curIsNotebook && (curDetail.meta.docKind === 'html' || /\.html?$/i.test(curPath));
-    const curDocKind = curIsNotebook ? 'notebook' : curIsHtml ? 'html' : 'markdown';
+    const curIsCanvas =
+      !curIsNotebook && !curIsHtml && (curDetail.meta.docKind === 'canvas' || /\.canvas$/i.test(curPath));
+    const curDocKind = curIsNotebook ? 'notebook' : curIsHtml ? 'html' : curIsCanvas ? 'canvas' : 'markdown';
     const plan = planInlineNoteRename({
       rawInput: rawTitleInput,
       curPath,
       curFolder: curDetail.meta.folder,
       curTitle: oldTitle,
       docKind: curDocKind,
-      hasMarkdownFrontmatterTitle: !curIsHtml && !curIsNotebook && typeof curDetail.properties.title === 'string',
+      hasMarkdownFrontmatterTitle:
+        !curIsHtml && !curIsNotebook && !curIsCanvas && typeof curDetail.properties.title === 'string',
     });
     if (plan.kind === 'noop') {
       setTitleDraft(oldTitle);
@@ -973,6 +1026,12 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
   const isHtml = Boolean(
     !isNotebook && activeDetail && (activeDetail.meta.docKind === 'html' || /\.html?$/i.test(activeDetail.meta.path)),
   );
+  const isCanvas = Boolean(
+    !isNotebook &&
+      !isHtml &&
+      activeDetail &&
+      (activeDetail.meta.docKind === 'canvas' || /\.canvas$/i.test(activeDetail.meta.path)),
+  );
 
   // Apply deep-link anchors (heading text, L<N>, cell-N, or cell ID) once per target/seq
   useEffect(() => {
@@ -1010,24 +1069,63 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
       }
       return;
     }
-    const lm = /^(?:L|line-)(\d+)$/i.exec(cleanAnchor);
-    if (lm) {
-      setJumpLine({ line: Math.max(1, Number(lm[1])), seq: Date.now() });
+    if (cleanAnchor.startsWith('^')) {
+      const bid = cleanAnchor.slice(1).trim();
+      if (bid) {
+        const resolved = resolveNoteAnchorLine({ blockId: bid }, activeDetail.outline, activeDetail.blocks);
+        setJumpLine({ blockId: bid, line: resolved ?? undefined, seq: ++jumpSeqRef.current });
+      }
       return;
     }
-    const needle = cleanAnchor.toLowerCase().replace(/\s+/g, ' ');
-    const hit = activeDetail.outline.find(
-      (h) => h.text.trim().toLowerCase().replace(/\s+/g, ' ') === needle,
-    );
-    if (hit) {
-      setJumpLine({ line: hit.line, seq: Date.now() });
+    const lm = /^(?:L|line-)(\d+)$/i.exec(cleanAnchor);
+    if (lm) {
+      setJumpLine({ line: Math.max(1, Number(lm[1])), seq: ++jumpSeqRef.current });
+      return;
+    }
+    const resolved = resolveNoteAnchorLine({ heading: cleanAnchor }, activeDetail.outline, activeDetail.blocks);
+    if (resolved !== null) {
+      setJumpLine({ heading: cleanAnchor, line: resolved, seq: ++jumpSeqRef.current });
     }
   }, [anchor, anchorSeq, activeDetail, isDraft, isNotebook]);
 
+  // Apply queued cross-note line/heading/block jump once the target note finishes loading
+  useEffect(() => {
+    if (!pendingJump || !activeDetail || isDraft) return;
+    if (activeDetail.meta.vaultId !== vaultId || activeDetail.meta.path !== pendingJump.path) return;
+    const key = `${vaultId}::${pendingJump.path}::${pendingJump.req.seq}`;
+    if (lastAppliedPendingJumpRef.current === key) return;
+    const req = pendingJump.req;
+    if (isNotebook && typeof req.line === 'number') {
+      lastAppliedPendingJumpRef.current = key;
+      setNbJump({ cellIndex: Math.max(0, req.line - 1), seq: ++jumpSeqRef.current });
+      return;
+    }
+    const raf = window.requestAnimationFrame(() => {
+      lastAppliedPendingJumpRef.current = key;
+      setJumpLine({ ...req, seq: ++jumpSeqRef.current });
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [pendingJump, activeDetail, isDraft, vaultId, isNotebook]);
+
+  const groupedFootBacklinks = useMemo(() => {
+    const groups: Array<{ sourcePath: string; sourceTitle: string; hits: NoteDetail['backlinks'] }> = [];
+    const byPath = new Map<string, { sourcePath: string; sourceTitle: string; hits: NoteDetail['backlinks'] }>();
+    for (const bl of activeDetail?.backlinks ?? []) {
+      let g = byPath.get(bl.sourcePath);
+      if (!g) {
+        g = { sourcePath: bl.sourcePath, sourceTitle: bl.sourceTitle, hits: [] };
+        byPath.set(bl.sourcePath, g);
+        groups.push(g);
+      }
+      g.hits.push(bl);
+    }
+    return groups;
+  }, [activeDetail?.backlinks]);
+
   const activeDiffSummary = useMemo(() => {
-    if (!activeDetail || !pendingWrite || !pendingProposedRaw || isNotebook || isHtml) return null;
+    if (!activeDetail || !pendingWrite || !pendingProposedRaw || isNotebook || isHtml || isCanvas) return null;
     return computeNoteDiff(activeDetail.raw, pendingProposedRaw);
-  }, [activeDetail, pendingWrite, pendingProposedRaw, isNotebook]);
+  }, [activeDetail, pendingWrite, pendingProposedRaw, isNotebook, isHtml, isCanvas]);
 
   const assetRev = useNotesState((s) => s.assetRev);
   const isBoardPending = Boolean(
@@ -1065,13 +1163,21 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
     markdown: t('draftUntitledPrefix'),
     notebook: t('newNotebookTitle'),
     html: t('newHtmlTitle'),
+    canvas: t('newCanvasTitle'),
   });
   const displayCrumbTitle = isDraft && draft ? deriveDraftTabTitle(draft, draftUntitledPrefix) : activeDetail?.meta.title ?? '';
   const draftDisplayPath =
     isDraft && draft
       ? (() => {
           const stem = stripDraftSaveExtension(displayCrumbTitle, draft.docKind) || displayCrumbTitle;
-          const ext = draft.docKind === 'notebook' ? 'ipynb' : draft.docKind === 'html' ? 'html' : 'md';
+          const ext =
+            draft.docKind === 'notebook'
+              ? 'ipynb'
+              : draft.docKind === 'html'
+                ? 'html'
+                : draft.docKind === 'canvas'
+                  ? 'canvas'
+                  : 'md';
           return `${draft.folder ? `${draft.folder}/` : ''}${stem}.${ext}`;
         })()
       : undefined;
@@ -1082,7 +1188,7 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
 
   return (
     <div
-      className={`note-doc-pane${isSplit ? ' is-split' : ''}${isSplit && isActivePane ? ' is-pane-active' : ''}${isNotebook || isHtml ? ' is-ide-doc' : ''}`}
+      className={`note-doc-pane${isSplit ? ' is-split' : ''}${isSplit && isActivePane ? ' is-pane-active' : ''}${isNotebook || isHtml || isCanvas ? ' is-ide-doc' : ''}`}
       data-pane={paneId}
       onMouseDown={onFocusPane}
     >
@@ -1117,7 +1223,7 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
           <div className="ne-empty">
             <Icon name="note" size={28} />
             <p>{t('selectNoteHint', { mod: MOD })}</p>
-            {(onNewNote || onNewNotebook || onNewHtml) && (
+            {(onNewNote || onNewNotebook || onNewHtml || onNewCanvas) && (
               <div className="ne-empty-actions">
                 {onNewNote && (
                   <button type="button" className="btn soft small" onClick={onNewNote}>
@@ -1132,6 +1238,11 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
                 {onNewHtml && (
                   <button type="button" className="btn soft small" onClick={onNewHtml}>
                     <Icon name="globe" size={13} /> {t('docKindHtml')}
+                  </button>
+                )}
+                {onNewCanvas && (
+                  <button type="button" className="btn soft small" onClick={onNewCanvas}>
+                    <Icon name="layers" size={13} /> {t('docKindCanvas')}
                   </button>
                 )}
               </div>
@@ -1212,7 +1323,7 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
                 );
               })}
               {(!isSplit || folderParts.length > 0) && <span className="ne-crumb-sep hide-mobile">/</span>}
-              {(isNotebook || isHtml) && editingCrumbTitle ? (
+              {(isNotebook || isHtml || isCanvas) && editingCrumbTitle ? (
                 <input
                   ref={crumbInputRef}
                   type="text"
@@ -1259,7 +1370,7 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
                   className="ne-crumb-btn ne-crumb-cur truncate hide-mobile"
                   title={isDraft ? displayCrumbTitle : activeDetail.meta.path}
                   onClick={() => {
-                    if (isNotebook || isHtml) {
+                    if (isNotebook || isHtml || isCanvas) {
                       crumbClosingRef.current = null;
                       if (!isDraft) setTitleDraft(activeDetail.meta.title);
                       setEditingCrumbTitle(true);
@@ -1296,7 +1407,7 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
             )}
 
             <div className="ne-hist-group">
-              {!isNotebook && !isHtml && !isReadOnlyMode && (
+              {!isNotebook && !isHtml && !isCanvas && !isReadOnlyMode && (
                 <>
                   <button
                     type="button"
@@ -1320,7 +1431,7 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
                   </button>
                 </>
               )}
-              {!isNotebook && !isHtml && (
+              {!isNotebook && !isHtml && !isCanvas && (
                 <button
                   type="button"
                   className={`icon-btn ne-hist-btn ne-find-btn${findOpen ? ' active' : ''}`}
@@ -1642,6 +1753,31 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
                 </Suspense>
               </div>
             </div>
+          ) : isCanvas ? (
+            <div className="ne-body-wrap ne-notebook-wrap ne-canvas-wrap">
+              <div className="ne-notebook-body">
+                <Suspense fallback={null}>
+                  <CanvasView
+                    key={`${activeDetail.meta.vaultId}::${activeDetail.meta.path}`}
+                    vaultId={activeDetail.meta.vaultId}
+                    canvasPath={activeDetail.meta.path}
+                    raw={activeDetail.raw}
+                    notesSrc={src}
+                    mode={canvasMode}
+                    onModeChange={onCanvasModeChange}
+                    hideModeToggle={canvasMode !== undefined}
+                    allNotes={allNotes}
+                    pendingWrite={isDraft ? null : pendingWrite}
+                    pendingProposedRaw={isDraft ? null : pendingProposedRaw}
+                    onChangeRaw={handleChangeRaw}
+                    onOpenNote={onOpenNote}
+                    onOpenWikilink={onOpenWikilink}
+                    onAcceptAllPending={onAcceptAllPending}
+                    onRejectAllPending={onRejectAllPending}
+                  />
+                </Suspense>
+              </div>
+            </div>
           ) : (
           <div className="ne-body-wrap">
             {findOpen && (
@@ -1742,6 +1878,7 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
                   properties={activeDetail.properties}
                   allTags={allTags}
                   readOnly={isReadOnlyMode}
+                  onOpenWikilink={onOpenWikilink}
                   onPatch={(p) => void handlePatchProperties(p)}
                 />
 
@@ -1758,6 +1895,7 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
                   pendingProposedRaw={!isDraft ? pendingProposedRaw : null}
                   onChangeRaw={handleChangeRaw}
                   onOpenWikilink={onOpenWikilink}
+                  onOpenNoteAtLine={onOpenNote}
                   onToggleReadCheck={(line, checked) => {
                     if (isDraft && draft && onUpdateDraft) {
                       onUpdateDraft(draft.id, (cur) => toggleDraftCheckboxLine(cur, line, checked));
@@ -1807,27 +1945,85 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
 
                 {!isDraft && activeDetail.backlinks.length > 0 && (
                   <section className="ne-backlinks-foot">
-                    <div className="ne-bl-hd">{`${t('backlinks')} · ${activeDetail.backlinks.length}`}</div>
-                    <div className="ne-bl-list">
-                      {activeDetail.backlinks.map((bl, idx) => (
-                        <button
-                          key={`${bl.sourcePath}:${bl.line}:${idx}`}
-                          type="button"
-                          className="ne-bl-row"
-                          onClick={(e) => onOpenNote(bl.sourcePath, { newTab: e.metaKey || e.ctrlKey })}
-                          onAuxClick={(e) => {
-                            if (e.button === 1) {
-                              e.preventDefault();
-                              onOpenNote(bl.sourcePath, { newTab: true });
-                            }
-                          }}
-                        >
-                          <Icon name="note" size={13} />
-                          <span className="ne-bl-src">{bl.sourceTitle}</span>
-                          <span className="ne-bl-snip truncate">{bl.snippet}</span>
-                        </button>
-                      ))}
-                    </div>
+                    <button
+                      type="button"
+                      className="ne-bl-hd ne-bl-hd-btn"
+                      onClick={() => setFootBacklinksOpen((v) => !v)}
+                      aria-expanded={footBacklinksOpen}
+                    >
+                      <Icon name={footBacklinksOpen ? 'down' : 'chevron'} size={12} />
+                      <span>{`${t('backlinks')} · ${activeDetail.backlinks.length}`}</span>
+                    </button>
+                    {footBacklinksOpen && (
+                      <div className="ne-bl-groups">
+                        {groupedFootBacklinks.map((grp) => (
+                          <div key={grp.sourcePath} className="ne-bl-group">
+                            <div className="ne-bl-group-hd">
+                              <button
+                                type="button"
+                                className="ne-bl-group-title truncate"
+                                onClick={(e) =>
+                                  onOpenNote(grp.sourcePath, {
+                                    newTab: e.metaKey || e.ctrlKey,
+                                    jumpLine: grp.hits[0]?.line,
+                                  })
+                                }
+                              >
+                                <Icon name="note" size={12} />
+                                <span className="truncate">{grp.sourceTitle}</span>
+                              </button>
+                              <span className="ne-bl-group-cnt">{grp.hits.length}</span>
+                            </div>
+                            <div className="ne-bl-list">
+                              {grp.hits.map((bl, idx) => {
+                                const ctxKey = `${bl.sourcePath}:${bl.line}:${idx}`;
+                                const hasCtx = Boolean(bl.context && bl.context.trim() && bl.context.trim() !== bl.snippet.trim());
+                                const expanded = Boolean(footExpandedCtx[ctxKey]);
+                                return (
+                                  <div key={ctxKey} className="ne-bl-item">
+                                    <button
+                                      type="button"
+                                      className="ne-bl-row"
+                                      onClick={(e) =>
+                                        onOpenNote(bl.sourcePath, {
+                                          newTab: e.metaKey || e.ctrlKey,
+                                          jumpLine: bl.line,
+                                        })
+                                      }
+                                      onAuxClick={(e) => {
+                                        if (e.button === 1) {
+                                          e.preventDefault();
+                                          onOpenNote(bl.sourcePath, { newTab: true, jumpLine: bl.line });
+                                        }
+                                      }}
+                                    >
+                                      <span className="ne-bl-ln mono">{`L${bl.line}`}</span>
+                                      {bl.isEmbed && <span className="ne-bl-badge">{t('linkBadgeEmbed')}</span>}
+                                      {bl.inFrontmatter && <span className="ne-bl-badge">{t('linkBadgeYaml')}</span>}
+                                      <span className="ne-bl-snip truncate">{bl.snippet}</span>
+                                    </button>
+                                    {hasCtx && (
+                                      <>
+                                        <button
+                                          type="button"
+                                          className="ne-bl-ctx-btn"
+                                          onClick={() =>
+                                            setFootExpandedCtx((cur) => ({ ...cur, [ctxKey]: !cur[ctxKey] }))
+                                          }
+                                        >
+                                          {expanded ? t('showLessContext') : t('showMoreContext')}
+                                        </button>
+                                        {expanded && <pre className="ne-bl-ctx">{bl.context}</pre>}
+                                      </>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </section>
                 )}
               </div>
@@ -1835,8 +2031,8 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
           </div>
           )}
 
-          {/* Minimal Bottom Status Bar (Markdown only; HTML & Notebook render their own Pro IDE Status Bar) */}
-          {!isNotebook && !isHtml && (
+          {/* Minimal Bottom Status Bar (Markdown only; HTML, Notebook & Canvas render their own controls) */}
+          {!isNotebook && !isHtml && !isCanvas && (
           <footer className="ne-status-bar hide-mobile">
             <div className="ne-status-left">
               <span>{t('statusWords', { count: docStats.words })}</span>

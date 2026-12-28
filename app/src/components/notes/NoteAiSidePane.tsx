@@ -839,6 +839,12 @@ export function NoteAiSidePane({
             { label: t('quickHtmlResponsive'), prompt: t('quickHtmlResponsivePrompt') },
             { label: t('quickHtmlCheck'), prompt: t('quickHtmlCheckPrompt') },
           ]
+      : docKind === 'canvas'
+        ? [
+            { label: t('quickCanvasOrganize'), prompt: t('quickCanvasOrganizePrompt') },
+            { label: t('quickCanvasConnect'), prompt: t('quickCanvasConnectPrompt') },
+            { label: t('quickCanvasSummary'), prompt: t('quickCanvasSummaryPrompt') },
+          ]
       : docKind === 'notebook'
         ? selection
           ? [

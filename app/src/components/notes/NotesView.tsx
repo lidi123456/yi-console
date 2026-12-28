@@ -10,7 +10,7 @@ import { useBack } from '../../back';
 import { unmapHost } from '../../bots';
 import { addContextRefToChat } from '../../contextRefs';
 import { clearNotesStatusBar, setNotesStatusBar } from '../../globalStatusBarState';
-import { getT, useLang } from '../../i18n';
+import { formatErrorDetail, getT, useLang } from '../../i18n';
 import { isImeComposing, isMacPlatform, isPrimaryMod } from '../../keyboard';
 import {
   effectiveNotesSrc,
@@ -19,22 +19,28 @@ import {
   openQuickSwitcher,
   refreshNotesBootstrap,
   useNotesState,
+  type NoteBookmark,
   type NoteDetail,
   type NoteDocKind,
   type NoteMeta,
   type NotesListResult,
   type NoteStatus,
   type SearchHit,
+  type SearchResponse,
 } from '../../notes';
 import { errorToast, navigate, openNewSession, toast, useStore } from '../../store';
 import { isHostSession, sessionAgentId, type SessionInfo } from '../../types';
 import { lsGet, lsSet } from '../../util';
+import { Icon } from '../Icon';
 import { askChoice, askText, type MenuItem } from '../Overlay';
 import { NoteDocumentPane, type NoteDocumentPaneHandle } from './NoteDocumentPane';
+import { NoteGraphView } from './NoteGraphView';
 import type { HtmlArtifactMode } from './HtmlArtifactView';
 import type { NotebookViewMode } from '../notebook/NotebookView';
+import type { CanvasViewMode } from '../canvas/CanvasView';
 import type { NoteEditorMode, NoteSelectionContext } from './NoteEditor';
 import { NoteRightDock } from './NoteRightDock';
+import type { NoteJumpRequest } from './noteLinks';
 import { splitFrontmatter } from './noteDiff';
 import { buildPromoteSessionBody } from './noteCopilotContext';
 import {
@@ -66,12 +72,17 @@ import {
 } from './noteNav';
 import { discoverVaultTemplates, expandTemplateVars, type NoteTemplateDef } from './noteTemplates';
 import {
+  GRAPH_TAB_PATH,
   closeNoteTab,
   closeOtherNoteTabs,
   closeRightNoteTabs,
   emptyHistory,
+  isPdfVirtualTab,
+  isVirtualNoteTab,
+  makePdfTabPath,
   mapPathOnRename,
   openNoteTab,
+  parsePdfTabPath,
   pushHistory,
   rewriteHistoryOnRename,
   rewriteTabsOnRename,
@@ -83,6 +94,8 @@ import {
   type NotePaneId,
   type NoteTab,
 } from './noteWorkspace';
+import { parsePdfFragment } from './pdf/pdfFragment';
+import { PdfSandboxView, type PdfNavSignal } from './pdf/PdfSandboxView';
 import { NoteHistoryModal, NotesOfflineState, NotesSettingsModal } from './workspace/NoteModals';
 import { NoteSidebarPane } from './workspace/NoteSidebarPane';
 import { NoteMobileDockBar, NotesKanbanShell, NoteTabsBar } from './workspace/NoteWorkspaceBars';
@@ -205,6 +218,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
     () => lsGet('notes-html-mode', 'preview') as HtmlArtifactMode,
   );
   const [notebookMode, setNotebookMode] = useState<NotebookViewMode>('notebook');
+  const [canvasMode, setCanvasMode] = useState<CanvasViewMode>('canvas');
   const [sort, setSort] = useState<'updated' | 'created' | 'title'>(savedWs.sort ?? 'updated');
   const [navMode, setNavMode] = useState<NotesNavMode>(savedWs.navMode ?? 'tree');
   const [timelineDensity, setTimelineDensity] = useState<TimelineDensity>(savedWs.timelineDensity ?? 'card');
@@ -231,6 +245,18 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
   const indexGenRef = useRef(0);
   const lastLocalMutationGenRef = useRef(0);
   const [searchHits, setSearchHits] = useState<SearchHit[] | null>(null);
+  const [searchTotalNotes, setSearchTotalNotes] = useState(0);
+  const [searchTotalMatches, setSearchTotalMatches] = useState(0);
+  const [searchErrorRaw, setSearchErrorRaw] = useState<{
+    message?: string;
+    detail?: SearchResponse['errorDetail'];
+  } | null>(null);
+  const [searchCaseSensitive, setSearchCaseSensitive] = useState(false);
+  const [searchRegexMode, setSearchRegexMode] = useState(false);
+  const searchReqSeqRef = useRef(0);
+  const searchError = searchErrorRaw
+    ? formatErrorDetail(searchErrorRaw.detail, searchErrorRaw.message ?? '') || null
+    : null;
 
   const listData =
     listSnapshot && listSnapshot.src === src && listSnapshot.vaultId === vaultId ? listSnapshot.data : null;
@@ -256,6 +282,15 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
   const [primaryDetail, setPrimaryDetail] = useState<NoteDetail | null>(null);
   const [secondaryDetail, setSecondaryDetail] = useState<NoteDetail | null>(null);
   const [focusTitleSignal, setFocusTitleSignal] = useState<{ path: string; seq: number } | null>(null);
+  const [primaryPendingJump, setPrimaryPendingJump] = useState<{ path: string; req: NoteJumpRequest } | null>(null);
+  const [secondaryPendingJump, setSecondaryPendingJump] = useState<{ path: string; req: NoteJumpRequest } | null>(null);
+  const [primaryPdfNav, setPrimaryPdfNav] = useState<{ path: string; nav: PdfNavSignal; fragment?: string } | null>(
+    null,
+  );
+  const [secondaryPdfNav, setSecondaryPdfNav] = useState<{ path: string; nav: PdfNavSignal; fragment?: string } | null>(
+    null,
+  );
+  const jumpSeqRef = useRef(0);
 
   // Reactive in-memory unsaved drafts for the active (src, vaultId)
   const draftStoreRev = useSyncExternalStore(subscribeDrafts, getDraftStoreVersion, getDraftStoreVersion);
@@ -278,6 +313,8 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
   // Modals & AI state
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [aiSelection, setAiSelection] = useState<NoteSelectionContext | null>(null);
+  const [bookmarks, setBookmarks] = useState<NoteBookmark[]>([]);
+  const bookmarksReqSeqRef = useRef(0);
 
   const splitRef = useRef<HTMLDivElement>(null);
   const panesRowRef = useRef<HTMLDivElement>(null);
@@ -286,7 +323,14 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
   const secondaryPaneRef = useRef<NoteDocumentPaneHandle>(null);
 
   const effectiveSplit = splitOpen && !narrow;
-  const activeDetail = effectiveSplit && activePane === 'secondary' ? secondaryDetail ?? primaryDetail : primaryDetail;
+  const activeDetail =
+    effectiveSplit && activePane === 'secondary'
+      ? isVirtualNoteTab(secondaryPath)
+        ? null
+        : secondaryDetail ?? primaryDetail
+      : isVirtualNoteTab(primaryPath)
+        ? null
+        : primaryDetail;
   const activePath = effectiveSplit && activePane === 'secondary' ? secondaryPath ?? primaryPath : primaryPath;
 
   const activePaneRef = () => (effectiveSplit && activePane === 'secondary' ? secondaryPaneRef : primaryPaneRef);
@@ -337,6 +381,8 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
       setTabs(nextTabs);
       setPrimaryHistory(emptyHistory());
       setSecondaryHistory(emptyHistory());
+      setPrimaryPdfNav(null);
+      setSecondaryPdfNav(null);
       if (!remembered) setMobileDetailOpen(false);
     },
     [src],
@@ -366,8 +412,22 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
       setPrimaryPath(initPath);
       setTabs((cur) => openNoteTab(cur, initPath, { inNewTab: true }));
       setMobileDetailOpen(true);
+      if (isPdfVirtualTab(initPath) && anchorSignal.anchor) {
+        const parsed = parsePdfFragment(anchorSignal.anchor);
+        setPrimaryPdfNav({
+          path: initPath,
+          fragment: anchorSignal.anchor,
+          nav: {
+            page: parsed.page,
+            selection: parsed.selection,
+            rect: parsed.rect,
+            search: parsed.search,
+            seq: ++jumpSeqRef.current,
+          },
+        });
+      }
     }
-  }, [initPath]);
+  }, [initPath, anchorSignal.anchor, anchorSignal.seq]);
 
   useEffect(() => {
     lastMobileDetailOpen = mobileDetailOpen;
@@ -391,10 +451,12 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
       const nextSec = { ...(cur.secondaryPathByVault ?? {}) };
       const nextTabs = { ...(cur.tabsByVault ?? {}) };
       if (canPersist) {
-        const savedTabsForPersist = tabs.filter((tb) => !isDraftNotePath(tb.path));
-        if (primaryPath && !isDraftNotePath(primaryPath)) nextLast[vk] = primaryPath;
+        const isPersistable = (p: string | null | undefined) =>
+          Boolean(p && !isDraftNotePath(p) && !isVirtualNoteTab(p));
+        const savedTabsForPersist = tabs.filter((tb) => isPersistable(tb.path));
+        if (isPersistable(primaryPath)) nextLast[vk] = primaryPath!;
         else if (!primaryPath || !savedTabsForPersist.some((tb) => tb.path === nextLast[vk])) delete nextLast[vk];
-        if (secondaryPath && !isDraftNotePath(secondaryPath)) nextSec[vk] = secondaryPath;
+        if (isPersistable(secondaryPath)) nextSec[vk] = secondaryPath!;
         else if (!secondaryPath || !savedTabsForPersist.some((tb) => tb.path === nextSec[vk])) delete nextSec[vk];
         if (savedTabsForPersist.length > 0 || suppressAutoSelectRef.current) {
           nextTabs[vk] = savedTabsForPersist;
@@ -450,7 +512,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
 
   // Auto-expand ancestor folders whenever active note changes
   useEffect(() => {
-    if (!activePath || isDraftNotePath(activePath)) return;
+    if (!activePath || isDraftNotePath(activePath) || isVirtualNoteTab(activePath)) return;
     const ancs = ancestorFolders(activePath);
     if (ancs.length === 0) return;
     setExpandedFolders((cur) => {
@@ -527,6 +589,160 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
     void loadList(false);
   }, [loadList, ns.version]);
 
+  // Load vault bookmarks (one-time read-only .obsidian/bookmarks.json import handled on backend)
+  const loadBookmarks = useCallback(async () => {
+    if (!bootstrap) return;
+    const reqSeq = ++bookmarksReqSeqRef.current;
+    try {
+      const res = await notesCall<{ bookmarks: NoteBookmark[] }>(
+        'notes.bookmarks.list',
+        { vaultId },
+        src,
+      );
+      if (reqSeq !== bookmarksReqSeqRef.current) return;
+      setBookmarks(res.bookmarks ?? []);
+    } catch {
+      if (reqSeq === bookmarksReqSeqRef.current) setBookmarks([]);
+    }
+  }, [bootstrap, vaultId, src]);
+
+  useEffect(() => {
+    void loadBookmarks();
+  }, [loadBookmarks, ns.version]);
+
+  const isPathBookmarked = useCallback(
+    (relPath: string | null | undefined) =>
+      Boolean(relPath && bookmarks.some((b) => b.kind === 'file' && b.path === relPath)),
+    [bookmarks],
+  );
+
+  const handleToggleBookmarkNote = useCallback(
+    async (meta: { path: string; title: string }) => {
+      if (isDraftNotePath(meta.path)) return;
+      const existing = bookmarks.find((b) => b.kind === 'file' && b.path === meta.path);
+      try {
+        if (existing) {
+          await notesCall('notes.bookmarks.remove', { vaultId, id: existing.id }, src);
+          toast(t('bookmarkRemoved'));
+        } else {
+          await notesCall(
+            'notes.bookmarks.add',
+            { vaultId, kind: 'file', path: meta.path, title: meta.title },
+            src,
+          );
+          toast(t('bookmarkAdded'));
+        }
+        await loadBookmarks();
+      } catch (e) {
+        errorToast(e);
+      }
+    },
+    [bookmarks, vaultId, src, loadBookmarks],
+  );
+
+  const handleBookmarkHeading = useCallback(
+    async (headingText: string) => {
+      if (!activeDetail || isDraftNotePath(activeDetail.meta.path)) return;
+      const subpath = `#${headingText}`;
+      const existing = bookmarks.find(
+        (b) => b.kind === 'heading' && b.path === activeDetail.meta.path && b.subpath === subpath,
+      );
+      try {
+        if (existing) {
+          await notesCall('notes.bookmarks.remove', { vaultId, id: existing.id }, src);
+          toast(t('bookmarkRemoved'));
+        } else {
+          await notesCall(
+            'notes.bookmarks.add',
+            {
+              vaultId,
+              kind: 'heading',
+              path: activeDetail.meta.path,
+              subpath,
+              title: `${activeDetail.meta.title} › ${headingText}`,
+            },
+            src,
+          );
+          toast(t('bookmarkAdded'));
+        }
+        await loadBookmarks();
+      } catch (e) {
+        errorToast(e);
+      }
+    },
+    [activeDetail, bookmarks, vaultId, src, loadBookmarks],
+  );
+
+  const handleAddBookmarkGroup = useCallback(async () => {
+    const title = (await askText({ title: t('bookmarkNewGroup'), placeholder: t('bookmarkGroupPlaceholder') }))?.trim();
+    if (!title) return;
+    try {
+      await notesCall('notes.bookmarks.add', { vaultId, kind: 'group', title }, src);
+      await loadBookmarks();
+    } catch (e) {
+      errorToast(e);
+    }
+  }, [vaultId, src, loadBookmarks]);
+
+  const handleRenameBookmark = useCallback(
+    async (bm: NoteBookmark) => {
+      const next = (await askText({ title: t('bookmarkRename'), value: bm.title }))?.trim();
+      if (!next || next === bm.title) return;
+      try {
+        await notesCall('notes.bookmarks.update', { vaultId, id: bm.id, title: next }, src);
+        await loadBookmarks();
+      } catch (e) {
+        errorToast(e);
+      }
+    },
+    [vaultId, src, loadBookmarks],
+  );
+
+  const handleRemoveBookmark = useCallback(
+    async (bm: NoteBookmark) => {
+      try {
+        await notesCall('notes.bookmarks.remove', { vaultId, id: bm.id }, src);
+        await loadBookmarks();
+      } catch (e) {
+        errorToast(e);
+      }
+    },
+    [vaultId, src, loadBookmarks],
+  );
+
+  const handleMoveBookmark = useCallback(
+    async (bm: NoteBookmark, delta: -1 | 1) => {
+      const siblings = bookmarks.filter((x) => (x.parentId ?? '') === (bm.parentId ?? ''));
+      const idx = siblings.findIndex((x) => x.id === bm.id);
+      const nextIdx = idx + delta;
+      if (idx < 0 || nextIdx < 0 || nextIdx >= siblings.length) return;
+      const reordered = [...siblings];
+      const [moved] = reordered.splice(idx, 1);
+      reordered.splice(nextIdx, 0, moved);
+      try {
+        await notesCall(
+          'notes.bookmarks.reorder',
+          { vaultId, parentId: bm.parentId ?? null, orderedIds: reordered.map((x) => x.id) },
+          src,
+        );
+        await loadBookmarks();
+      } catch (e) {
+        errorToast(e);
+      }
+    },
+    [bookmarks, vaultId, src, loadBookmarks],
+  );
+
+  const handleReimportObsidianBookmarks = useCallback(async () => {
+    try {
+      const res = await notesCall<{ imported: number }>('notes.bookmarks.reimportObsidian', { vaultId }, src);
+      toast(t('bookmarkReimported', { count: res.imported ?? 0 }));
+      await loadBookmarks();
+    } catch (e) {
+      errorToast(e);
+    }
+  }, [vaultId, src, loadBookmarks]);
+
   // Keep an unfiltered vault-wide index hydrated when viewing a filtered scope (for templates, wikilinks, and tab titles)
   useEffect(() => {
     if (!bootstrap || scope.kind === 'all') return;
@@ -542,27 +758,78 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
       .catch(() => {});
   }, [bootstrap, vaultId, src, scope.kind, ns.version]);
 
-  // Debounced full-text search preserving snippets for highlight rendering
+  // Debounced full-text FTS5 + structural search preserving line-level matches & error hints
   useEffect(() => {
     const q = query.trim();
     if (!q) {
+      searchReqSeqRef.current += 1;
       setSearchHits(null);
+      setSearchTotalNotes(0);
+      setSearchTotalMatches(0);
+      setSearchErrorRaw(null);
       return;
     }
     let alive = true;
+    const reqSeq = ++searchReqSeqRef.current;
     const timer = window.setTimeout(async () => {
       try {
-        const res = await notesCall<{ hits: SearchHit[] }>('notes.search', { vaultId, query: q, limit: 50 }, src);
-        if (alive) setSearchHits(res.hits ?? []);
+        const res = await notesCall<SearchResponse>(
+          'notes.search',
+          {
+            vaultId,
+            query: q,
+            caseSensitive: searchCaseSensitive,
+            regex: searchRegexMode,
+            limit: 60,
+          },
+          src,
+        );
+        if (!alive || reqSeq !== searchReqSeqRef.current) return;
+        const hits = res.hits ?? [];
+        setSearchHits(hits);
+        setSearchTotalNotes(res.totalNotes ?? hits.length);
+        setSearchTotalMatches(res.totalMatches ?? 0);
+        setSearchErrorRaw(
+          res.errorDetail || res.error ? { detail: res.errorDetail, message: res.error } : null,
+        );
       } catch {
-        if (alive) setSearchHits([]);
+        if (!alive || reqSeq !== searchReqSeqRef.current) return;
+        setSearchHits([]);
+        setSearchTotalNotes(0);
+        setSearchTotalMatches(0);
+        setSearchErrorRaw(null);
       }
     }, 140);
     return () => {
       alive = false;
       window.clearTimeout(timer);
     };
-  }, [query, vaultId, src, ns.version]);
+  }, [query, searchCaseSensitive, searchRegexMode, vaultId, src, ns.version]);
+
+  const handleBookmarkSearch = useCallback(
+    async (q: string) => {
+      const clean = q.trim();
+      if (!clean) return;
+      const existing = bookmarks.find((b) => b.kind === 'search' && b.query?.trim() === clean);
+      try {
+        if (existing) {
+          await notesCall('notes.bookmarks.remove', { vaultId, id: existing.id }, src);
+          toast(t('bookmarkRemoved'));
+        } else {
+          await notesCall(
+            'notes.bookmarks.add',
+            { vaultId, kind: 'search', query: clean, title: clean },
+            src,
+          );
+          toast(t('bookmarkAdded'));
+        }
+        await loadBookmarks();
+      } catch (e) {
+        errorToast(e);
+      }
+    },
+    [bookmarks, vaultId, src, loadBookmarks],
+  );
 
   const visibleNotes = useMemo(
     () => (searchHits ? searchHits.map((h) => h.meta) : listData?.notes ?? []),
@@ -581,13 +848,22 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
     }
   }, [sourceReady, hydratedVaultKey, src, vaultId, visibleNotes, primaryPath, narrow]);
 
+  // Clear stale pane details whenever a pane switches to a virtual tab (e.g. `__graph__`)
+  useEffect(() => {
+    if (isVirtualNoteTab(primaryPath)) setPrimaryDetail(null);
+  }, [primaryPath]);
+  useEffect(() => {
+    if (isVirtualNoteTab(secondaryPath)) setSecondaryDetail(null);
+  }, [secondaryPath]);
+
   // Prune stale tab paths only when a fresh full-vault index arrives for the active (src, vaultId)
-  // after the last local create/rename/vault-switch mutation. Keep only live in-memory drafts.
+  // after the last local create/rename/vault-switch mutation. Keep live in-memory drafts and virtual tabs (`__graph__`).
   useEffect(() => {
     if (!vaultIndex || vaultIndex.src !== src || vaultIndex.vaultId !== vaultId) return;
     if (vaultIndex.gen <= lastLocalMutationGenRef.current) return;
     const valid = new Set(vaultIndex.notes.map((n) => n.path));
-    const isAlive = (p: string) => (isDraftNotePath(p) ? Boolean(getDraft(p)) : valid.has(p));
+    const isAlive = (p: string) =>
+      isVirtualNoteTab(p) ? true : isDraftNotePath(p) ? Boolean(getDraft(p)) : valid.has(p);
     const survivingTabs = tabsRef.current.filter((tb) => isAlive(tb.path));
     if (survivingTabs.length !== tabsRef.current.length) {
       setTabs(survivingTabs);
@@ -612,7 +888,16 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
   const openNote = useCallback(
     (
       path: string,
-      opts?: { newTab?: boolean; pane?: NotePaneId; skipHistory?: boolean; inSplit?: boolean },
+      opts?: {
+        newTab?: boolean;
+        pane?: NotePaneId;
+        skipHistory?: boolean;
+        inSplit?: boolean;
+        jumpLine?: number;
+        jumpHeading?: string;
+        jumpBlockId?: string;
+        pdfFragment?: string;
+      },
     ) => {
       if (displayMode === 'kanban') {
         setDisplayMode('notes');
@@ -622,12 +907,48 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
       setAiSelection(null);
       setMobileDetailOpen(true);
 
+      const isPdfTarget = isPdfVirtualTab(path);
+      const hasExplicitPdfNav = opts?.pdfFragment !== undefined || typeof opts?.jumpLine === 'number';
+      const pdfNavPayload: { path: string; nav: PdfNavSignal; fragment?: string } | null =
+        isPdfTarget && hasExplicitPdfNav
+          ? (() => {
+              const parsed = parsePdfFragment(opts?.pdfFragment);
+              const page = parsed.hasExplicitPage ? parsed.page : Math.max(1, opts?.jumpLine ?? 1);
+              const frag = opts?.pdfFragment?.trim() || (page > 1 ? `page=${page}` : undefined);
+              return {
+                path,
+                fragment: frag,
+                nav: {
+                  page,
+                  selection: parsed.selection,
+                  rect: parsed.rect,
+                  search: parsed.search,
+                  seq: ++jumpSeqRef.current,
+                },
+              };
+            })()
+          : null;
+
+      const hasJump =
+        !isPdfTarget &&
+        (typeof opts?.jumpLine === 'number' || Boolean(opts?.jumpHeading) || Boolean(opts?.jumpBlockId));
+      const jumpReq: NoteJumpRequest | null = hasJump
+        ? {
+            line: opts?.jumpLine,
+            heading: opts?.jumpHeading,
+            blockId: opts?.jumpBlockId,
+            seq: ++jumpSeqRef.current,
+          }
+        : null;
+
       if (opts?.inSplit && !narrow) {
         setSplitOpen(true);
         if (!opts.skipHistory) setSecondaryHistory((h) => pushHistory(h, secondaryPath, path));
         setSecondaryPath(path);
         setActivePane('secondary');
         setTabs((cur) => openNoteTab(cur, path, { inNewTab: true }));
+        if (pdfNavPayload) setSecondaryPdfNav(pdfNavPayload);
+        if (jumpReq) setSecondaryPendingJump({ path, req: jumpReq });
         return;
       }
 
@@ -639,10 +960,20 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
         if (!opts?.skipHistory) setSecondaryHistory((h) => pushHistory(h, secondaryPath, path));
         setSecondaryPath(path);
         setTabs((cur) => openNoteTab(cur, path, { inNewTab: true }));
+        if (pdfNavPayload) setSecondaryPdfNav(pdfNavPayload);
+        if (jumpReq) {
+          if (secondaryPath === path) secondaryPaneRef.current?.jumpTo(jumpReq);
+          else setSecondaryPendingJump({ path, req: jumpReq });
+        }
       } else {
         if (!opts?.skipHistory) setPrimaryHistory((h) => pushHistory(h, primaryPath, path));
         setPrimaryPath(path);
         setTabs((cur) => openNoteTab(cur, path, { inNewTab: true }));
+        if (pdfNavPayload) setPrimaryPdfNav(pdfNavPayload);
+        if (jumpReq) {
+          if (primaryPath === path) primaryPaneRef.current?.jumpTo(jumpReq);
+          else setPrimaryPendingJump({ path, req: jumpReq });
+        }
       }
     },
     [displayMode, narrow, effectiveSplit, activePane, primaryPath, secondaryPath],
@@ -748,6 +1079,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
         markdown: t('draftUntitledPrefix'),
         notebook: t('newNotebookTitle'),
         html: t('newHtmlTitle'),
+        canvas: t('newCanvasTitle'),
       }),
     [],
   );
@@ -1084,7 +1416,9 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
     setSecondaryPath(p);
     setPrimaryHistory(secondaryHistory);
     setSecondaryHistory(primaryHistory);
-  }, [splitOpen, primaryPath, secondaryPath, primaryHistory, secondaryHistory]);
+    setPrimaryPdfNav(secondaryPdfNav);
+    setSecondaryPdfNav(primaryPdfNav);
+  }, [splitOpen, primaryPath, secondaryPath, primaryHistory, secondaryHistory, primaryPdfNav, secondaryPdfNav]);
 
   const toggleRightDock = useCallback(
     (tab: NoteDockTab) => {
@@ -1164,7 +1498,11 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
           activeDetail.meta.docKind === 'notebook' || activeDetail.meta.path.toLowerCase().endsWith('.ipynb');
         const activeIsHtml =
           !activeIsNotebook && (activeDetail.meta.docKind === 'html' || /\.html?$/i.test(activeDetail.meta.path));
-        if (!activeIsHtml && k === 'f' && !e.shiftKey && !e.altKey) {
+        const activeIsCanvas =
+          !activeIsNotebook &&
+          !activeIsHtml &&
+          (activeDetail.meta.docKind === 'canvas' || activeDetail.meta.path.toLowerCase().endsWith('.canvas'));
+        if (!activeIsHtml && !activeIsCanvas && k === 'f' && !e.shiftKey && !e.altKey) {
           e.preventDefault();
           activePaneRef().current?.openFind(false);
           return;
@@ -1172,6 +1510,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
         if (
           !activeIsNotebook &&
           !activeIsHtml &&
+          !activeIsCanvas &&
           ((!mac && !e.altKey && !e.shiftKey && k === 'h') ||
             (mac && e.altKey && !e.shiftKey && (k === 'f' || e.code === 'KeyF')))
         ) {
@@ -1202,14 +1541,29 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
         openQuickSwitcher();
       } else if (k === 'e' && !e.shiftKey && !hasModal) {
         e.preventDefault();
-        setEditorMode((cur) => {
-          const next: NoteEditorMode = cur === 'live' ? 'source' : 'live';
-          lsSet('notes-ed-mode', next);
-          return next;
-        });
+        const isActiveCanvas = Boolean(
+          activeDetail &&
+            (activeDetail.meta.docKind === 'canvas' || activeDetail.meta.path.toLowerCase().endsWith('.canvas')),
+        );
+        if (isActiveCanvas) {
+          setCanvasMode((cur) => (cur === 'canvas' ? 'raw' : 'canvas'));
+        } else {
+          setEditorMode((cur) => {
+            const next: NoteEditorMode = cur === 'live' ? 'source' : 'live';
+            lsSet('notes-ed-mode', next);
+            return next;
+          });
+        }
       } else if (k === 'j' && !e.shiftKey && !hasModal) {
         e.preventDefault();
         toggleRightDock('ai');
+      } else if (k === 'b' && e.shiftKey && !hasModal && activeDetail && !isDraftNotePath(activeDetail.meta.path)) {
+        // Use Ctrl/Cmd+Shift+B so Ctrl/Cmd+B stays free for Bold formatting inside the editor
+        e.preventDefault();
+        void handleToggleBookmarkNote(activeDetail.meta);
+      } else if (k === 'g' && e.shiftKey && !hasModal) {
+        e.preventDefault();
+        openNote(GRAPH_TAB_PATH, { newTab: true });
       } else if (k === 't' && e.shiftKey && !hasModal) {
         e.preventDefault();
         handleReopenClosedTab();
@@ -1228,7 +1582,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
       window.removeEventListener('keydown', onKey);
       window.removeEventListener('yi-console:close-active-tab', onCloseActiveTab);
     };
-  }, [activeDetail, activePath, effectiveSplit, activePane, primaryHistory, secondaryHistory, handleStepBack, handleStepForward, handleCloseTab, toggleRightDock, handleReopenClosedTab, handleSaveDraft]);
+  }, [activeDetail, activePath, effectiveSplit, activePane, primaryHistory, secondaryHistory, handleStepBack, handleStepForward, handleCloseTab, toggleRightDock, handleReopenClosedTab, handleSaveDraft, handleToggleBookmarkNote, openNote]);
 
   const toggleFolderExpanded = useCallback((folderPath: string) => {
     setExpandedFolders((cur) =>
@@ -1237,7 +1591,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
   }, []);
 
   const revealActiveNoteInTree = useCallback(() => {
-    if (!activePath || isDraftNotePath(activePath)) return;
+    if (!activePath || isDraftNotePath(activePath) || isVirtualNoteTab(activePath)) return;
     setNavMode('tree');
     setListCollapsed(false);
     setScope({ kind: 'all' });
@@ -1285,6 +1639,8 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
       });
       if (docKind === 'notebook') {
         setNotebookMode('notebook');
+      } else if (docKind === 'canvas') {
+        setCanvasMode('canvas');
       } else if (docKind === 'html') {
         // Opening a brand-new HTML draft should expose source editing immediately:
         // force Source under compact (narrow / split-pane) layouts where Split degrades to Preview,
@@ -1319,6 +1675,10 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
     openNewDraft({ folder: folderOverride, docKind: 'html' });
   };
 
+  const handleCreateCanvas = (folderOverride?: string) => {
+    openNewDraft({ folder: folderOverride, docKind: 'canvas' });
+  };
+
   const activeVault = vaults.find((v) => v.id === vaultId) ?? vaults[0];
   const trashCount = listData?.counts.trash ?? 0;
 
@@ -1337,28 +1697,37 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
       return;
     }
     const rawPath = displayMode === 'notes' ? (matchedActiveDetailPath || activePath || '') : '';
-    const relPath = rawPath && !isDraftNotePath(rawPath) ? rawPath : '';
+    const pdfRelPath = parsePdfTabPath(rawPath);
+    const isVirtual = isVirtualNoteTab(rawPath);
+    const relPath = pdfRelPath ?? (rawPath && !isDraftNotePath(rawPath) && !isVirtual ? rawPath : '');
     const lowerRel = relPath.toLowerCase();
     const kind =
-      displayMode === 'notes'
+      displayMode === 'notes' && !isVirtual
         ? (matchedActiveDetailKind ??
           activeDraftDocKind ??
           (lowerRel.endsWith('.ipynb')
             ? 'notebook'
             : lowerRel.endsWith('.html') || lowerRel.endsWith('.htm')
               ? 'html'
-              : relPath
-                ? 'markdown'
-                : undefined))
+              : lowerRel.endsWith('.canvas')
+                ? 'canvas'
+                : relPath
+                  ? 'markdown'
+                  : undefined))
         : undefined;
-    const metaText =
-      kind === 'html'
-        ? 'HTML'
-        : kind === 'notebook'
-          ? 'Notebook'
-          : kind === 'markdown'
-            ? 'Markdown'
-            : undefined;
+    const metaText = pdfRelPath
+      ? t('docKindPdf')
+      : isVirtual
+        ? t('graphGlobalTitle')
+        : kind === 'canvas'
+          ? t('docKindCanvas')
+          : kind === 'html'
+            ? 'HTML'
+            : kind === 'notebook'
+              ? 'Notebook'
+              : kind === 'markdown'
+                ? 'Markdown'
+                : undefined;
     if (activeVaultName || relPath) {
       setNotesStatusBar({ ownerKey: notesBarOwnerKey, vaultName: activeVaultName, relPath, metaText });
     } else {
@@ -1373,6 +1742,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
     matchedActiveDetailPath,
     matchedActiveDetailKind,
     activeDraftDocKind,
+    lang,
   ]);
 
   useEffect(() => () => clearNotesStatusBar(notesBarOwnerKey), [notesBarOwnerKey]);
@@ -1396,6 +1766,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
     handleOpenDaily,
     handleOpenWikilink,
     handleLinkUnlinkedMention,
+    handleLinkOutgoingMention,
     handleMountVault,
     handleUnmountVault,
     handleExtractSelection,
@@ -1655,6 +2026,8 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
       onDuplicateNote: (m) => void handleDuplicateNote(m),
       onRenameNote: (m) => void handleRenameNotePrompt(m),
       onDeleteNote: (m) => void handleDelete(m, false),
+      isBookmarked: isPathBookmarked(det.meta.path),
+      onToggleBookmark: (m) => void handleToggleBookmarkNote(m),
     });
   };
 
@@ -1722,17 +2095,20 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
     lsSet('notes-html-mode', next);
   };
 
-  const activeDocKind: 'notebook' | 'html' | 'markdown' = (() => {
+  const activeDocKind: 'notebook' | 'html' | 'canvas' | 'markdown' = (() => {
     const k = activeDetail?.meta.docKind ?? (activePath ? draftById.get(activePath)?.docKind : undefined);
     if (k === 'notebook') return 'notebook';
     if (k === 'html') return 'html';
+    if (k === 'canvas') return 'canvas';
     const p = (activeDetail?.meta.path ?? activePath ?? '').toLowerCase();
     if (p.endsWith('.ipynb')) return 'notebook';
     if (p.endsWith('.html') || p.endsWith('.htm')) return 'html';
+    if (p.endsWith('.canvas')) return 'canvas';
     return 'markdown';
   })();
 
   const renderModeSwitcher = (compact: boolean) => {
+    if (isVirtualNoteTab(activePath)) return null;
     if (activeDocKind === 'html') {
       return (
         <div className="ne-mode-seg" role="group" aria-label={t('htmlViewMode')}>
@@ -1758,6 +2134,26 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
             onClick={() => setHtmlModePersisted('source')}
           >
             {t('htmlModeSource')}
+          </button>
+        </div>
+      );
+    }
+    if (activeDocKind === 'canvas') {
+      return (
+        <div className="ne-mode-seg" role="group" aria-label={t('canvasViewMode')}>
+          <button
+            type="button"
+            className={`ne-mode-btn ${canvasMode === 'canvas' ? 'active' : ''}`}
+            onClick={() => setCanvasMode('canvas')}
+          >
+            {t('canvasModeBoard')}
+          </button>
+          <button
+            type="button"
+            className={`ne-mode-btn ${canvasMode === 'raw' ? 'active' : ''}`}
+            onClick={() => setCanvasMode('raw')}
+          >
+            {t('canvasModeRaw')}
           </button>
         </div>
       );
@@ -1867,6 +2263,11 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
                 timeGroups={timeGroups}
                 visibleNotes={visibleNotes}
                 searchHits={searchHits}
+                searchTotalNotes={searchTotalNotes}
+                searchTotalMatches={searchTotalMatches}
+                searchError={searchError}
+                searchCaseSensitive={searchCaseSensitive}
+                searchRegexMode={searchRegexMode}
                 listData={listData}
                 trashCount={trashCount}
                 emptyingTrash={emptyingTrash}
@@ -1874,9 +2275,14 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
                 onInstantCreate={handleInstantCreate}
                 onCreateNotebook={(f) => handleCreateNotebook(f)}
                 onCreateHtml={(f) => handleCreateHtml(f)}
+                onCreateCanvas={(f) => handleCreateCanvas(f)}
                 onCreateFolder={(parent) => void handleCreateFolder(parent)}
                 onRevealActiveNote={revealActiveNoteInTree}
+                onOpenGlobalGraph={() => openNote(GRAPH_TAB_PATH, { newTab: true })}
                 onQueryChange={setQuery}
+                onToggleSearchCase={() => setSearchCaseSensitive((v) => !v)}
+                onToggleSearchRegex={() => setSearchRegexMode((v) => !v)}
+                onBookmarkSearch={(q) => void handleBookmarkSearch(q)}
                 onOpenDaily={() => void handleOpenDaily()}
                 onSetScope={setScope}
                 onOpenKanban={() => {
@@ -1913,6 +2319,8 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
                     onMoveNote: handleMoveNote,
                     onCreateFolder: handleCreateFolder,
                     onDispatchNote: (meta) => dispatchNoteToNewSession(meta, false),
+                    isBookmarked: isPathBookmarked(n.path),
+                    onToggleBookmark: (meta) => void handleToggleBookmarkNote(meta),
                   })
                 }
                 onOpenFolderContextMenu={(e, folder) =>
@@ -1921,6 +2329,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
                     onInstantCreate: (fp) => handleInstantCreate(fp),
                     onCreateNotebook: (fp) => handleCreateNotebook(fp),
                     onCreateHtml: (fp) => handleCreateHtml(fp),
+                    onCreateCanvas: (fp) => handleCreateCanvas(fp),
                     onCreateFolder: (fp) => void handleCreateFolder(fp),
                     onRenameFolder: (f) => void handleRenameFolder(f),
                     onToggleExpanded: toggleFolderExpanded,
@@ -1932,6 +2341,42 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
                   })
                 }
                 onMoveNote={(from, targetFolder) => void handleMoveNote(from, targetFolder)}
+                bookmarks={bookmarks}
+                onOpenBookmark={(bm, openOpts) => {
+                  if (bm.kind === 'search' && bm.query) {
+                    setQuery(bm.query);
+                    return;
+                  }
+                  if (bm.kind === 'folder' && bm.path) {
+                    expandFolderPath(bm.path);
+                    setScope({ kind: 'folder', folder: bm.path });
+                    setNavMode('tree');
+                    return;
+                  }
+                  if (bm.path) {
+                    const cleanSub = bm.subpath?.trim().replace(/^#/, '').trim();
+                    if (/\.pdf$/i.test(bm.path)) {
+                      openNote(makePdfTabPath(bm.path), {
+                        newTab: true,
+                        pdfFragment: cleanSub || undefined,
+                      });
+                      return;
+                    }
+                    const jumpBlockId = cleanSub?.startsWith('^') ? cleanSub.slice(1).trim() : undefined;
+                    const jumpHeading = cleanSub && !cleanSub.startsWith('^') ? cleanSub : undefined;
+                    openNote(bm.path, { newTab: openOpts?.newTab, jumpHeading, jumpBlockId });
+                  }
+                }}
+                onAddBookmarkGroup={() => void handleAddBookmarkGroup()}
+                onBookmarkActiveNote={() => {
+                  if (activeDetail && !isDraftNotePath(activeDetail.meta.path)) {
+                    void handleToggleBookmarkNote(activeDetail.meta);
+                  }
+                }}
+                onRenameBookmark={(bm) => void handleRenameBookmark(bm)}
+                onRemoveBookmark={(bm) => void handleRemoveBookmark(bm)}
+                onMoveBookmark={(bm, d) => void handleMoveBookmark(bm, d)}
+                onReimportObsidianBookmarks={() => void handleReimportObsidianBookmarks()}
               />
             )}
 
@@ -1984,6 +2429,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
                       onInstantCreate: () => handleInstantCreate(),
                       onCreateNotebook: () => handleCreateNotebook(),
                       onCreateHtml: () => handleCreateHtml(),
+                      onCreateCanvas: () => handleCreateCanvas(),
                     })
                   }
                   onToggleSplit={toggleSplitView}
@@ -2007,6 +2453,46 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
                   className="ne-pane-slot"
                   style={effectiveSplit ? { flex: `0 0 ${splitRatio * 100}%` } : undefined}
                 >
+                  {primaryPath === GRAPH_TAB_PATH ? (
+                    <div className="ng-tab-pane" onPointerDown={() => setActivePane('primary')}>
+                      {narrow && (
+                        <div className="ng-mobile-hd">
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            aria-label={t('back')}
+                            onClick={() => setMobileDetailOpen(false)}
+                          >
+                            <Icon name="back" size={15} />
+                          </button>
+                          <span className="truncate">{t('graphGlobalTitle')}</span>
+                        </div>
+                      )}
+                      <NoteGraphView
+                        vaultId={vaultId}
+                        focusPath={null}
+                        src={src}
+                        version={ns.version}
+                        variant="global"
+                        onOpenNote={(p, opts) => openNote(p, { ...opts, pane: 'primary' })}
+                        onOpenWikilink={(target, opts) => void handleOpenWikilink(target, opts, 'primary')}
+                      />
+                    </div>
+                  ) : parsePdfTabPath(primaryPath) ? (
+                    <div className="npdf-tab-pane" onPointerDown={() => setActivePane('primary')}>
+                      <PdfSandboxView
+                        key={`p:${src}:${vaultId}:${parsePdfTabPath(primaryPath)}`}
+                        vaultId={vaultId}
+                        relPath={parsePdfTabPath(primaryPath)!}
+                        notesSrc={src}
+                        fragment={primaryPdfNav?.path === primaryPath ? primaryPdfNav.fragment : undefined}
+                        navSignal={primaryPdfNav?.path === primaryPath ? primaryPdfNav.nav : null}
+                        variant="full"
+                        assetRev={ns.assetRev}
+                        onMobileBack={narrow ? () => setMobileDetailOpen(false) : undefined}
+                      />
+                    </div>
+                  ) : (
                   <NoteDocumentPane
                     ref={primaryPaneRef}
                     paneId="primary"
@@ -2018,6 +2504,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
                     notePath={primaryPath}
                     anchor={anchorSignal.path && anchorSignal.path === primaryPath ? anchorSignal.anchor ?? null : null}
                     anchorSeq={anchorSignal.path && anchorSignal.path === primaryPath ? anchorSignal.seq : 0}
+                    pendingJump={primaryPendingJump}
                     draft={primaryPath ? draftById.get(primaryPath) ?? null : null}
                     savingDraft={Boolean(primaryPath && savingDraftIds.includes(primaryPath))}
                     onUpdateDraft={(id, updater) => {
@@ -2030,6 +2517,8 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
                     onHtmlModeChange={setHtmlModePersisted}
                     notebookMode={notebookMode}
                     onNotebookModeChange={setNotebookMode}
+                    canvasMode={canvasMode}
+                    onCanvasModeChange={setCanvasMode}
                     wideCanvas={wideCanvas}
                     narrow={narrow}
                     showListToggle
@@ -2089,7 +2578,9 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
                     onNewNote={() => handleInstantCreate()}
                     onNewNotebook={() => handleCreateNotebook()}
                     onNewHtml={() => handleCreateHtml()}
+                    onNewCanvas={() => handleCreateCanvas()}
                   />
+                  )}
                 </div>
 
                 {effectiveSplit && (
@@ -2104,6 +2595,32 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
                       onDoubleClick={() => setSplitRatio(0.5)}
                     />
                     <div className="ne-pane-slot grow">
+                      {secondaryPath === GRAPH_TAB_PATH ? (
+                        <div className="ng-tab-pane" onPointerDown={() => setActivePane('secondary')}>
+                          <NoteGraphView
+                            vaultId={vaultId}
+                            focusPath={null}
+                            src={src}
+                            version={ns.version}
+                            variant="global"
+                            onOpenNote={(p, opts) => openNote(p, { ...opts, pane: 'secondary' })}
+                            onOpenWikilink={(target, opts) => void handleOpenWikilink(target, opts, 'secondary')}
+                          />
+                        </div>
+                      ) : parsePdfTabPath(secondaryPath) ? (
+                        <div className="npdf-tab-pane" onPointerDown={() => setActivePane('secondary')}>
+                          <PdfSandboxView
+                            key={`s:${src}:${vaultId}:${parsePdfTabPath(secondaryPath)}`}
+                            vaultId={vaultId}
+                            relPath={parsePdfTabPath(secondaryPath)!}
+                            notesSrc={src}
+                            fragment={secondaryPdfNav?.path === secondaryPath ? secondaryPdfNav.fragment : undefined}
+                            navSignal={secondaryPdfNav?.path === secondaryPath ? secondaryPdfNav.nav : null}
+                            variant="full"
+                            assetRev={ns.assetRev}
+                          />
+                        </div>
+                      ) : (
                       <NoteDocumentPane
                         ref={secondaryPaneRef}
                         paneId="secondary"
@@ -2113,6 +2630,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
                         vaultId={vaultId}
                         vaultName={activeVault?.name ?? t('defaultVault')}
                         notePath={secondaryPath}
+                        pendingJump={secondaryPendingJump}
                         draft={secondaryPath ? draftById.get(secondaryPath) ?? null : null}
                         savingDraft={Boolean(secondaryPath && savingDraftIds.includes(secondaryPath))}
                         onUpdateDraft={(id, updater) => {
@@ -2125,6 +2643,8 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
                         onHtmlModeChange={setHtmlModePersisted}
                         notebookMode={notebookMode}
                         onNotebookModeChange={setNotebookMode}
+                        canvasMode={canvasMode}
+                        onCanvasModeChange={setCanvasMode}
                         wideCanvas={false}
                         narrow={false}
                         canBack={secondaryHistory.back.length > 0}
@@ -2184,6 +2704,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
                           setModePersisted(editorMode === 'live' ? 'source' : editorMode === 'source' ? 'read' : 'live')
                         }
                       />
+                      )}
                     </div>
                   </>
                 )}
@@ -2223,6 +2744,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
                 onUndoActivity={(uid, aid) => void handleUndoActivity(uid, aid)}
                 onOpenNote={(p, opts) => openNote(p, opts)}
                 onOpenWikilink={(target, opts) => void handleOpenWikilink(target, opts)}
+                onOpenGlobalGraph={() => openNote(GRAPH_TAB_PATH, { newTab: true })}
                 onJumpLine={(line) => activePaneRef().current?.jumpToLine(line)}
                 onNewLinkedSession={() => dispatchNoteToNewSession(activeDetail, false)}
                 onUnlinkSession={async (link) => {
@@ -2243,6 +2765,8 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc, 
                   }
                 }}
                 onLinkMention={(hit) => void handleLinkUnlinkedMention(hit)}
+                onLinkOutgoingMention={(hit) => void handleLinkOutgoingMention(hit)}
+                onBookmarkHeading={(h) => void handleBookmarkHeading(h)}
                 onSaveDraft={
                   activePath && isDraftNotePath(activePath) ? () => void handleSaveDraft(activePath) : undefined
                 }

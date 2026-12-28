@@ -12,9 +12,9 @@ pub use export_mcp::{
     summarize_notebook_for_mcp,
 };
 pub use parse_serialize::{
-    index_notebook_from_raw, index_notebook_from_raw_with_times, is_notebook_path,
-    is_valid_cell_id, normalize_source_text, strip_notebook_ext, to_nbformat_source_lines,
-    validate_notebook_json, DetachedOutput,
+    extract_notebook_search_cells, index_notebook_from_raw, index_notebook_from_raw_with_times,
+    is_notebook_path, is_valid_cell_id, normalize_source_text, strip_notebook_ext,
+    to_nbformat_source_lines, validate_notebook_json, DetachedOutput,
 };
 pub use patch_ops::{
     apply_notebook_cell_ops, apply_notebook_properties, build_notebook_json,

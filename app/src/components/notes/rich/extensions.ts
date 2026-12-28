@@ -1,6 +1,9 @@
 import { Mark, markInputRule, textblockTypeInputRule } from '@tiptap/core';
 import { InputRule, Node, ReactNodeViewRenderer } from '@tiptap/react';
 import { CodeBlockNodeView } from './codeBlockView';
+import { EmbedNodeView, MediaEmbedNodeView } from './embedView';
+import { QueryBlockNodeView } from './queryBlockView';
+import { classifyEmbedSyntaxTarget, parseImageSizeMeta } from '../noteMarkdown';
 import {
   CalloutNodeView,
   ImageNodeView,
@@ -128,6 +131,8 @@ export const NoteWhiteboardNode = Node.create({
       src: { default: '' },
       alt: { default: '' },
       wiki: { default: false },
+      width: { default: null },
+      height: { default: null },
     };
   },
   parseHTML() {
@@ -152,6 +157,8 @@ export const NoteImageNode = Node.create({
       src: { default: '' },
       alt: { default: '' },
       wiki: { default: false },
+      width: { default: null },
+      height: { default: null },
     };
   },
   parseHTML() {
@@ -207,6 +214,115 @@ export const NoteMathNode = Node.create({
   },
 });
 
+export const NoteQueryNode = Node.create({
+  name: 'noteQuery',
+  group: 'block',
+  atom: true,
+  draggable: true,
+  selectable: true,
+  addAttributes() {
+    return {
+      query: { default: '' },
+    };
+  },
+  parseHTML() {
+    return [{ tag: 'div[data-note-query]' }];
+  },
+  renderHTML({ HTMLAttributes }) {
+    return ['div', { 'data-note-query': '', ...HTMLAttributes }];
+  },
+  addNodeView() {
+    return ReactNodeViewRenderer(QueryBlockNodeView);
+  },
+});
+
+export const NoteEmbedNode = Node.create({
+  name: 'noteEmbed',
+  group: 'block',
+  atom: true,
+  draggable: true,
+  selectable: true,
+  addAttributes() {
+    return {
+      target: { default: '' },
+      alias: { default: null },
+    };
+  },
+  parseHTML() {
+    return [{ tag: 'div[data-note-embed]' }];
+  },
+  renderHTML({ HTMLAttributes }) {
+    return ['div', { 'data-note-embed': '', ...HTMLAttributes }];
+  },
+  addNodeView() {
+    return ReactNodeViewRenderer(EmbedNodeView);
+  },
+  addInputRules() {
+    return [
+      new InputRule({
+        find: /!\[\[([^\]|]+?)(?:\|([^\]]*))?\]\]$/,
+        handler: ({ state, range, match }) => {
+          const target = (match[1] ?? '').trim();
+          const pipeMeta = (match[2] ?? '').trim();
+          if (!target) return null;
+          // Do not promote block embed atoms inside headings or table cells where block nodes break Markdown serialization
+          const $from = state.doc.resolve(range.from);
+          for (let d = $from.depth; d > 0; d--) {
+            const name = $from.node(d).type.name;
+            if (name === 'heading' || name === 'tableCell' || name === 'tableHeader') {
+              return null;
+            }
+          }
+          const kind = classifyEmbedSyntaxTarget(target);
+          if (kind === 'image' || kind === 'whiteboard') {
+            const { alt, width, height } = parseImageSizeMeta(pipeMeta);
+            const nodeType = state.schema.nodes[kind === 'whiteboard' ? 'noteWhiteboard' : 'noteImage'];
+            if (nodeType) {
+              state.tr.replaceWith(
+                range.from,
+                range.to,
+                nodeType.create({ src: target.split('#')[0].trim(), alt, wiki: true, width, height }),
+              );
+            }
+            return;
+          }
+          if (kind === 'media') {
+            const mediaType = state.schema.nodes.noteMediaEmbed;
+            if (mediaType) {
+              state.tr.replaceWith(range.from, range.to, mediaType.create({ target, alias: pipeMeta || null }));
+            }
+            return;
+          }
+          state.tr.replaceWith(range.from, range.to, this.type.create({ target, alias: pipeMeta || null }));
+        },
+      }),
+    ];
+  },
+});
+
+export const NoteMediaEmbedNode = Node.create({
+  name: 'noteMediaEmbed',
+  group: 'block',
+  atom: true,
+  draggable: true,
+  selectable: true,
+  addAttributes() {
+    return {
+      target: { default: '' },
+      alias: { default: null },
+    };
+  },
+  parseHTML() {
+    return [{ tag: 'div[data-note-media-embed]' }];
+  },
+  renderHTML({ HTMLAttributes }) {
+    return ['div', { 'data-note-media-embed': '', ...HTMLAttributes }];
+  },
+  addNodeView() {
+    return ReactNodeViewRenderer(MediaEmbedNodeView);
+  },
+});
+
 export const NoteWikilinkNode = Node.create({
   name: 'noteWikilink',
   group: 'inline',
@@ -231,15 +347,41 @@ export const NoteWikilinkNode = Node.create({
   addInputRules() {
     return [
       new InputRule({
-        find: /\[\[([^\]|]+?)(?:\|([^\]]*))?\]\]$/,
+        find: /(?:^|[^!])\[\[([^\]|]+?)(?:\|([^\]]*))?\]\]$/,
         handler: ({ state, range, match }) => {
           const target = (match[1] ?? '').trim();
           const alias = (match[2] ?? '').trim() || null;
           if (!target) return null;
-          state.tr.replaceWith(range.from, range.to, this.type.create({ target, alias }));
+          const full = match[0] ?? '';
+          const leadOffset = full.startsWith('[[') ? 0 : 1;
+          state.tr.replaceWith(range.from + leadOffset, range.to, this.type.create({ target, alias }));
         },
       }),
     ];
+  },
+  addKeyboardShortcuts() {
+    return {
+      Backspace: ({ editor }) => {
+        const { state } = editor;
+        const { empty, $from } = state.selection;
+        if (!empty) return false;
+        const before = $from.nodeBefore;
+        if (before && before.type.name === this.name) {
+          const target = String(before.attrs.target ?? '').trim();
+          const alias = String(before.attrs.alias ?? '').trim();
+          const raw = alias && alias !== target ? `[[${target}|${alias}` : `[[${target}`;
+          const from = $from.pos - before.nodeSize;
+          return editor
+            .chain()
+            .command(({ tr }) => {
+              tr.replaceWith(from, $from.pos, state.schema.text(raw));
+              return true;
+            })
+            .run();
+        }
+        return false;
+      },
+    };
   },
 });
 

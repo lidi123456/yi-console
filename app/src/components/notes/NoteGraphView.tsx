@@ -1,388 +1,776 @@
-// Interactive SVG force-directed Local & Vault Relation Graph for Yi Console Notes.
-// Zero third-party graph dependencies and 100% CSP-safe; supports wheel zoom, drag pan,
-// node dragging, hover neighbor highlighting, Local (1/2-hop) vs Vault toggle, and click-to-open.
+// Canvas 2D + Barnes-Hut Relation Graph supporting both Right Dock Local/Vault mode (`variant="dock"`)
+// and full-pane Global Graph Virtual Tab (`variant="global"`, `__graph__`) with live Search Pro query filter,
+// persistent custom color groups (`notes.graph.{getPrefs,savePrefs}`), 4 physics sliders, 4 node-type toggles,
+// directional arrows, and chronological Timelapse growth playback.
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { mapHost } from '../../bots';
 import { getT, useLang } from '../../i18n';
-import { wheelZoomMultiplier } from '../../wheelZoom';
-import { notesCall, type GraphNode, type VaultGraph } from '../../notes';
+import {
+  notesCall,
+  type GraphColorGroup,
+  type GraphNode,
+  type GraphPrefs,
+  type VaultGraph,
+} from '../../notes';
+import { navigate, useStore } from '../../store';
+import { useTheme } from '../../theme';
 import { Icon } from '../Icon';
+import { makePdfTabPath } from './noteWorkspace';
+import {
+  DEFAULT_GRAPH_PHYSICS,
+  GraphCanvasRenderer,
+  type GraphPhysicsConfig,
+} from './graph/GraphCanvasRenderer';
 
 const t = getT('notes');
+
+const COLOR_SWATCHES = ['#3b82f6', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#ec4899', '#06b6d4', '#84cc16'] as const;
+
+const clampFinite = (val: unknown, fallback: number, min: number, max: number) =>
+  typeof val === 'number' && Number.isFinite(val) ? Math.max(min, Math.min(max, val)) : fallback;
+
+function normalizeColorGroups(raw: unknown): GraphColorGroup[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: GraphColorGroup[] = [];
+  raw.forEach((item, idx) => {
+    if (!item || typeof item !== 'object') return;
+    const rec = item as Record<string, unknown>;
+    let id = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : `cg-init-${idx}`;
+    while (seen.has(id)) id = `${id}-${idx}`;
+    seen.add(id);
+    const query = typeof rec.query === 'string' ? rec.query : '';
+    const rawColor = typeof rec.color === 'string' ? rec.color.trim() : '';
+    const color = /^#[0-9a-fA-F]{6}$/.test(rawColor)
+      ? rawColor
+      : COLOR_SWATCHES[out.length % COLOR_SWATCHES.length];
+    out.push({ id, query, color });
+  });
+  return out;
+}
 
 export interface NoteGraphViewProps {
   vaultId: string;
   focusPath: string | null;
   src: string;
   version: number;
+  variant?: 'dock' | 'global';
   onOpenNote: (path: string, opts?: { newTab?: boolean }) => void;
+  onOpenWikilink?: (target: string, opts?: { newTab?: boolean }) => void;
+  onOpenGlobalGraph?: () => void;
 }
 
-interface SimNode extends GraphNode {
-  x: number;
-  y: number;
-  vx: number;
-  vy: number;
-}
-
-const VIEW_W = 320;
-const VIEW_H = 340;
-
-function layoutGraph(graph: VaultGraph): SimNode[] {
-  const n = graph.nodes.length;
-  if (n === 0) return [];
-  const cx = VIEW_W / 2;
-  const cy = VIEW_H / 2;
-  const radius = Math.min(VIEW_W, VIEW_H) * 0.34;
-
-  const nodes: SimNode[] = graph.nodes.map((g, i) => {
-    if (g.isFocus) {
-      return { ...g, x: cx, y: cy, vx: 0, vy: 0 };
-    }
-    const angle = (2 * Math.PI * i) / Math.max(1, n) - Math.PI / 2;
-    const r = radius * (0.72 + ((i * 37) % 10) * 0.04);
-    return {
-      ...g,
-      x: cx + Math.cos(angle) * r,
-      y: cy + Math.sin(angle) * r,
-      vx: 0,
-      vy: 0,
-    };
-  });
-
-  if (n <= 1) return nodes;
-
-  const idxByPath = new Map<string, number>();
-  nodes.forEach((nd, i) => idxByPath.set(nd.path, i));
-  const edgePairs: Array<[number, number]> = [];
-  for (const e of graph.edges) {
-    const a = idxByPath.get(e.source);
-    const b = idxByPath.get(e.target);
-    if (a !== undefined && b !== undefined && a !== b) {
-      edgePairs.push([a, b]);
-    }
-  }
-
-  const idealLen = n <= 8 ? 116 : n <= 24 ? 86 : 58;
-  const repulsion = n <= 12 ? 6800 : 3200;
-  const iterations = Math.min(100, Math.max(48, 120 - n));
-
-  for (let step = 0; step < iterations; step++) {
-    const decay = 1 - step / (iterations + 10);
-    // Pairwise repulsion
-    for (let i = 0; i < n; i++) {
-      for (let j = i + 1; j < n; j++) {
-        const dx = nodes[i].x - nodes[j].x;
-        const dy = nodes[i].y - nodes[j].y;
-        const dist2 = dx * dx + dy * dy + 24;
-        const dist = Math.sqrt(dist2);
-        const f = (repulsion / dist2) * decay;
-        const fx = (dx / dist) * f;
-        const fy = (dy / dist) * f;
-        nodes[i].vx += fx;
-        nodes[i].vy += fy;
-        nodes[j].vx -= fx;
-        nodes[j].vy -= fy;
-      }
-    }
-    // Spring attraction along edges
-    for (const [a, b] of edgePairs) {
-      const dx = nodes[b].x - nodes[a].x;
-      const dy = nodes[b].y - nodes[a].y;
-      const dist = Math.sqrt(dx * dx + dy * dy) || 1;
-      const delta = dist - idealLen;
-      const k = 0.048 * decay;
-      const fx = (dx / dist) * delta * k;
-      const fy = (dy / dist) * delta * k;
-      nodes[a].vx += fx;
-      nodes[a].vy += fy;
-      nodes[b].vx -= fx;
-      nodes[b].vy -= fy;
-    }
-    // Gentle center gravity + damping
-    for (let i = 0; i < n; i++) {
-      const nd = nodes[i];
-      if (nd.isFocus) {
-        nd.x = cx;
-        nd.y = cy;
-        nd.vx = 0;
-        nd.vy = 0;
-        continue;
-      }
-      nd.vx += (cx - nd.x) * 0.014 * decay;
-      nd.vy += (cy - nd.y) * 0.014 * decay;
-      nd.vx *= 0.72;
-      nd.vy *= 0.72;
-      nd.x = Math.max(24, Math.min(VIEW_W - 24, nd.x + Math.max(-14, Math.min(14, nd.vx))));
-      nd.y = Math.max(24, Math.min(VIEW_H - 24, nd.y + Math.max(-14, Math.min(14, nd.vy))));
-    }
-  }
-  return nodes;
-}
-
-export function NoteGraphView({ vaultId, focusPath, src, version, onOpenNote }: NoteGraphViewProps) {
+export function NoteGraphView({
+  vaultId,
+  focusPath,
+  src,
+  version,
+  variant = 'dock',
+  onOpenNote,
+  onOpenWikilink,
+  onOpenGlobalGraph,
+}: NoteGraphViewProps) {
   useLang();
-  const [scope, setScope] = useState<'local' | 'vault'>('local');
-  const [depth, setDepth] = useState<1 | 2>(1);
+  const [, appDark] = useTheme();
+  const hosts = useStore((s) => s.hosts);
+  const isGlobal = variant === 'global';
+
+  // Dock-mode local graph controls
+  const [scope, setScope] = useState<'local' | 'vault'>(isGlobal ? 'vault' : 'local');
+  const [depth, setDepth] = useState<1 | 2 | 3>(1);
+  const [direction, setDirection] = useState<'both' | 'in' | 'out'>('both');
+
+  // Global-mode filters, color groups, physics & timelapse
+  const [controlsOpen, setControlsOpen] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth > 760 : true,
+  );
+  const [filterQuery, setFilterQuery] = useState('');
+  const [debouncedQuery, setDebouncedQuery] = useState('');
+  const [includeOrphans, setIncludeOrphans] = useState(true);
+  const [includeUnresolved, setIncludeUnresolved] = useState(false);
+  const [includeAttachments, setIncludeAttachments] = useState(false);
+  const [includeSessions, setIncludeSessions] = useState(false);
+  const [physics, setPhysics] = useState<GraphPhysicsConfig>({ ...DEFAULT_GRAPH_PHYSICS });
+  const [colorGroups, setColorGroups] = useState<GraphColorGroup[]>([]);
+  const [prefsLoadedVault, setPrefsLoadedVault] = useState<string | null>(null);
+
+  // Timelapse state
+  const [timelapseActive, setTimelapseActive] = useState(false);
+  const [timelapsePlaying, setTimelapsePlaying] = useState(false);
+  const [timelapsePct, setTimelapsePct] = useState(100);
+
+  // Loaded graph & runtime stats
   const [graph, setGraph] = useState<VaultGraph>({ nodes: [], edges: [] });
   const [loading, setLoading] = useState(false);
-  const [hoveredPath, setHoveredPath] = useState<string | null>(null);
-  const [viewBox, setViewBox] = useState({ x: 0, y: 0, zoom: 1 });
-  const [nodeOverrides, setNodeOverrides] = useState<Record<string, { x: number; y: number }>>({});
+  const [hoveredNode, setHoveredNode] = useState<GraphNode | null>(null);
+  const [stats, setStats] = useState({ visibleNodes: 0, visibleEdges: 0 });
 
-  const svgRef = useRef<SVGSVGElement | null>(null);
-  const suppressClickRef = useRef(false);
-  const dragRef = useRef<
-    | { kind: 'pan'; startX: number; startY: number; origX: number; origY: number }
-    | { kind: 'node'; path: string; startX: number; startY: number; origX: number; origY: number; moved: boolean }
-    | null
-  >(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const rendererRef = useRef<GraphCanvasRenderer | null>(null);
+  const graphReqSeqRef = useRef(0);
+  const savePrefsTimerRef = useRef<number | null>(null);
+  const prefsDirtyRef = useRef(false);
+  const pendingSaveRef = useRef<{ vaultId: string; src: string; prefs: GraphPrefs } | null>(null);
+  const lastFitSigRef = useRef('');
 
+  const callbacksRef = useRef({ src, hosts, onOpenNote, onOpenWikilink });
+  callbacksRef.current = { src, hosts, onOpenNote, onOpenWikilink };
+
+  const flushPendingPrefs = useCallback(() => {
+    if (savePrefsTimerRef.current !== null) {
+      window.clearTimeout(savePrefsTimerRef.current);
+      savePrefsTimerRef.current = null;
+    }
+    const pending = pendingSaveRef.current;
+    if (!pending) return;
+    pendingSaveRef.current = null;
+    void notesCall('notes.graph.savePrefs', { vaultId: pending.vaultId, prefs: pending.prefs }, pending.src).catch(
+      () => {},
+    );
+  }, []);
+
+  // Debounce search filter query in Global Graph
   useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedQuery(filterQuery.trim()), 180);
+    return () => window.clearTimeout(timer);
+  }, [filterQuery]);
+
+  // Load persisted per-vault graph preferences (`colorGroups`, physics, toggles);
+  // never mark loaded on error so stale/default state can never overwrite another vault's saved prefs.
+  useEffect(() => {
+    if (!isGlobal) return;
+    flushPendingPrefs();
+    prefsDirtyRef.current = false;
+    setPrefsLoadedVault(null);
     let alive = true;
-    setLoading(true);
-    const args: Record<string, unknown> = { vaultId, depth };
-    if (scope === 'local' && focusPath) args.path = focusPath;
-    void notesCall<VaultGraph>('notes.graph', args, src)
+    const key = `${src}::${vaultId}`;
+    void notesCall<{ prefs?: GraphPrefs }>('notes.graph.getPrefs', { vaultId }, src)
       .then((res) => {
         if (!alive) return;
-        setGraph(res ?? { nodes: [], edges: [] });
-        setNodeOverrides({});
+        const p = res?.prefs ?? {};
+        setColorGroups(normalizeColorGroups(p.colorGroups));
+        setPhysics({
+          centerForce: clampFinite(p.centerForce, DEFAULT_GRAPH_PHYSICS.centerForce, 0.05, 1),
+          repelForce: clampFinite(p.repelForce, DEFAULT_GRAPH_PHYSICS.repelForce, 60, 1000),
+          linkForce: clampFinite(p.linkForce, DEFAULT_GRAPH_PHYSICS.linkForce, 0.05, 1),
+          linkDistance: clampFinite(p.linkDistance, DEFAULT_GRAPH_PHYSICS.linkDistance, 24, 200),
+          showArrows: typeof p.showArrows === 'boolean' ? p.showArrows : DEFAULT_GRAPH_PHYSICS.showArrows,
+        });
+        setIncludeOrphans(typeof p.includeOrphans === 'boolean' ? p.includeOrphans : true);
+        setIncludeUnresolved(Boolean(p.includeUnresolved));
+        setIncludeAttachments(Boolean(p.includeAttachments));
+        setIncludeSessions(Boolean(p.includeSessions));
+        setPrefsLoadedVault(key);
       })
       .catch(() => {
-        if (alive) setGraph({ nodes: [], edges: [] });
+        // Keep prefsLoadedVault null on load failure so auto-save stays disabled until a clean load succeeds
+      });
+    return () => {
+      alive = false;
+      flushPendingPrefs();
+    };
+  }, [isGlobal, vaultId, src, flushPendingPrefs]);
+
+  // Persist user-edited graph preferences with 350ms debounce (flushed automatically on unmount / vault switch)
+  const scheduleSavePrefs = useCallback(
+    (next: GraphPrefs) => {
+      if (!isGlobal) return;
+      pendingSaveRef.current = { vaultId, src, prefs: next };
+      if (savePrefsTimerRef.current !== null) window.clearTimeout(savePrefsTimerRef.current);
+      savePrefsTimerRef.current = window.setTimeout(() => {
+        flushPendingPrefs();
+      }, 350);
+    },
+    [isGlobal, vaultId, src, flushPendingPrefs],
+  );
+
+  useEffect(
+    () => () => {
+      flushPendingPrefs();
+    },
+    [flushPendingPrefs],
+  );
+
+  useEffect(() => {
+    if (!isGlobal || !prefsDirtyRef.current || prefsLoadedVault !== `${src}::${vaultId}`) return;
+    scheduleSavePrefs({
+      colorGroups,
+      ...physics,
+      includeOrphans,
+      includeUnresolved,
+      includeAttachments,
+      includeSessions,
+    });
+  }, [
+    isGlobal,
+    prefsLoadedVault,
+    src,
+    vaultId,
+    colorGroups,
+    physics,
+    includeOrphans,
+    includeUnresolved,
+    includeAttachments,
+    includeSessions,
+    scheduleSavePrefs,
+  ]);
+
+  // Fetch compact graph payload from backend (`compact: true` -> `edgePairs: [srcIdx, dstIdx][]`)
+  useEffect(() => {
+    let alive = true;
+    const reqSeq = ++graphReqSeqRef.current;
+    setLoading(true);
+    const effectiveScope = isGlobal ? 'vault' : scope;
+    const args: Record<string, unknown> = {
+      vaultId,
+      compact: true,
+      limit: isGlobal ? 5000 : 160,
+    };
+    if (effectiveScope === 'local' && focusPath) {
+      args.path = focusPath;
+      args.depth = depth;
+      args.direction = direction;
+    } else if (isGlobal) {
+      if (debouncedQuery) args.query = debouncedQuery;
+      args.includeOrphans = includeOrphans;
+      args.includeUnresolved = includeUnresolved;
+      args.includeAttachments = includeAttachments;
+      args.includeSessions = includeSessions;
+    }
+
+    void notesCall<VaultGraph>('notes.graph', args, src)
+      .then((res) => {
+        if (!alive || reqSeq !== graphReqSeqRef.current) return;
+        setGraph(res ?? { nodes: [], edges: [], edgePairs: [] });
+      })
+      .catch(() => {
+        if (alive && reqSeq === graphReqSeqRef.current) setGraph({ nodes: [], edges: [], edgePairs: [] });
       })
       .finally(() => {
-        if (alive) setLoading(false);
+        if (alive && reqSeq === graphReqSeqRef.current) setLoading(false);
       });
     return () => {
       alive = false;
     };
-  }, [vaultId, focusPath, src, scope, depth, version]);
+  }, [
+    isGlobal,
+    vaultId,
+    focusPath,
+    src,
+    scope,
+    depth,
+    direction,
+    debouncedQuery,
+    includeOrphans,
+    includeUnresolved,
+    includeAttachments,
+    includeSessions,
+    version,
+  ]);
 
-  const baseNodes = useMemo(() => layoutGraph(graph), [graph]);
-  const nodes = useMemo(
-    () =>
-      baseNodes.map((nd) => {
-        const ov = nodeOverrides[nd.path];
-        return ov ? { ...nd, x: ov.x, y: ov.y } : nd;
-      }),
-    [baseNodes, nodeOverrides],
-  );
-  const nodeMap = useMemo(() => {
-    const m = new Map<string, SimNode>();
-    for (const n of nodes) m.set(n.path, n);
-    return m;
-  }, [nodes]);
-
-  const connectedSet = useMemo(() => {
-    if (!hoveredPath) return null;
-    const s = new Set<string>([hoveredPath]);
-    for (const e of graph.edges) {
-      if (e.source === hoveredPath) s.add(e.target);
-      else if (e.target === hoveredPath) s.add(e.source);
-    }
-    return s;
-  }, [hoveredPath, graph.edges]);
-
-  const resetView = () => {
-    setViewBox({ x: 0, y: 0, zoom: 1 });
-    setNodeOverrides({});
-  };
-
-  const toGraphDelta = (dxPx: number, dyPx: number) => {
-    const rect = svgRef.current?.getBoundingClientRect();
-    if (!rect || rect.width === 0 || rect.height === 0) return { dx: dxPx, dy: dyPx };
-    const vw = VIEW_W / viewBox.zoom;
-    const vh = VIEW_H / viewBox.zoom;
-    return { dx: (dxPx / rect.width) * vw, dy: (dyPx / rect.height) * vh };
-  };
-
-  const handlePointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
-    const d = dragRef.current;
-    if (!d) return;
-    const { dx, dy } = toGraphDelta(e.clientX - d.startX, e.clientY - d.startY);
-    if (d.kind === 'pan') {
-      setViewBox((cur) => ({ ...cur, x: d.origX - dx, y: d.origY - dy }));
-    } else {
-      if (Math.abs(e.clientX - d.startX) > 3 || Math.abs(e.clientY - d.startY) > 3) {
-        d.moved = true;
+  // Compute chronological time span for Timelapse playback
+  const timeBounds = useMemo(() => {
+    let min = Infinity;
+    let max = -Infinity;
+    for (const nd of graph.nodes) {
+      const ts = nd.createdAt ?? 0;
+      if (ts > 0) {
+        if (ts < min) min = ts;
+        if (ts > max) max = ts;
       }
-      setNodeOverrides((cur) => ({ ...cur, [d.path]: { x: d.origX + dx, y: d.origY + dy } }));
     }
-  };
+    if (!Number.isFinite(min) || min >= max) return null;
+    return { min, max };
+  }, [graph.nodes]);
 
-  const handlePointerUp = () => {
-    if (dragRef.current?.kind === 'node' && dragRef.current.moved) {
-      suppressClickRef.current = true;
-      // Clear on the next macrotask so a drag ending outside the node never poisons a later legitimate click
-      window.setTimeout(() => {
-        suppressClickRef.current = false;
-      }, 0);
-    }
-    dragRef.current = null;
-  };
+  const timelapseTs = useMemo(() => {
+    if (!timelapseActive || !timeBounds) return null;
+    return Math.round(timeBounds.min + ((timeBounds.max - timeBounds.min) * timelapsePct) / 100);
+  }, [timelapseActive, timeBounds, timelapsePct]);
 
-  const vbW = VIEW_W / viewBox.zoom;
-  const vbH = VIEW_H / viewBox.zoom;
-  const vbX = viewBox.x + (VIEW_W - vbW) / 2;
-  const vbY = viewBox.y + (VIEW_H - vbH) / 2;
+  // Timelapse animation timer
+  useEffect(() => {
+    if (!timelapsePlaying || !timelapseActive || !timeBounds) return;
+    const id = window.setInterval(() => {
+      setTimelapsePct((cur) => {
+        if (cur >= 100) {
+          setTimelapsePlaying(false);
+          return 100;
+        }
+        return Math.min(100, cur + 1.5);
+      });
+    }, 60);
+    return () => window.clearInterval(id);
+  }, [timelapsePlaying, timelapseActive, timeBounds]);
+
+  // Mount & manage the Canvas 2D Barnes-Hut renderer
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const renderer = new GraphCanvasRenderer(canvas, {
+      onSelectNode: (node, opts) => {
+        const kind = node.kind ?? 'note';
+        if (kind === 'note') {
+          callbacksRef.current.onOpenNote(node.path, { newTab: opts.newTab });
+        } else if (kind === 'attachment' && /\.pdf$/i.test(node.path)) {
+          callbacksRef.current.onOpenNote(makePdfTabPath(node.path), { newTab: true });
+        } else if (kind === 'unresolved') {
+          callbacksRef.current.onOpenWikilink?.(node.title, { newTab: opts.newTab });
+        } else if (kind === 'session') {
+          const parts = node.path.split(':');
+          const rawHostId = node.folder || parts[1] || '';
+          const prefix = `session:${rawHostId}:`;
+          const sessionId = node.path.startsWith(prefix) ? node.path.slice(prefix.length) : parts.slice(2).join(':');
+          if (rawHostId && sessionId) {
+            const curSrc = callbacksRef.current.src;
+            const knownHosts = callbacksRef.current.hosts;
+            const localHostId = curSrc
+              ? mapHost(curSrc, rawHostId, (id) => knownHosts.some((h) => h.config.id === id))
+              : rawHostId;
+            if (localHostId) {
+              navigate({ kind: 'session', hostId: localHostId, sessionId });
+            }
+          }
+        }
+      },
+      onHoverChange: (nd) => setHoveredNode(nd),
+      onStatsChange: (s) => setStats(s),
+    });
+    rendererRef.current = renderer;
+    renderer.setDark(appDark);
+    renderer.setPhysics(physics, false);
+    renderer.setColorGroups(colorGroups);
+    return () => {
+      renderer.destroy();
+      rendererRef.current = null;
+    };
+    // Renderer instance lives for component lifetime; dynamic updates flow through effects below
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
-    const el = svgRef.current;
-    if (!el) return;
-    const onNativeWheel = (e: WheelEvent) => {
-      e.preventDefault();
-      const factor = wheelZoomMultiplier(e);
-      setViewBox((cur) => ({ ...cur, zoom: Math.max(0.5, Math.min(2.8, cur.zoom * factor)) }));
-    };
-    el.addEventListener('wheel', onNativeWheel, { passive: false });
-    return () => el.removeEventListener('wheel', onNativeWheel);
-  }, [nodes.length, graph.edges.length, loading]);
+    rendererRef.current?.setDark(appDark);
+  }, [appDark]);
+
+  const fitSig = `${src}\0${vaultId}\0${isGlobal ? 'global' : scope}\0${focusPath ?? ''}\0${depth}\0${direction}\0${debouncedQuery}\0${includeOrphans ? 1 : 0}${includeUnresolved ? 1 : 0}${includeAttachments ? 1 : 0}${includeSessions ? 1 : 0}`;
+  useEffect(() => {
+    const shouldFit = lastFitSigRef.current !== fitSig;
+    lastFitSigRef.current = fitSig;
+    rendererRef.current?.setGraph(graph, shouldFit);
+  }, [graph, fitSig]);
+
+  useEffect(() => {
+    rendererRef.current?.setPhysics(physics, true);
+  }, [physics]);
+
+  useEffect(() => {
+    rendererRef.current?.setColorGroups(colorGroups);
+  }, [colorGroups]);
+
+  useEffect(() => {
+    rendererRef.current?.setVisibleUntilMs(timelapseTs);
+  }, [timelapseTs]);
+
+  const edgeCount = graph.edgePairs?.length ?? graph.edges.length;
+  const isEmpty = graph.nodes.length === 0 && !loading;
+
+  const cycleDepth = () => setDepth((d) => (d === 1 ? 2 : d === 2 ? 3 : 1));
+  const cycleDirection = () => setDirection((d) => (d === 'both' ? 'out' : d === 'out' ? 'in' : 'both'));
+  const dirLabel =
+    direction === 'out' ? t('graphDirOut') : direction === 'in' ? t('graphDirIn') : t('graphDirBoth');
+
+  const addColorGroup = () => {
+    prefsDirtyRef.current = true;
+    const color = COLOR_SWATCHES[colorGroups.length % COLOR_SWATCHES.length];
+    setColorGroups((cur) => [...cur, { id: `cg-${Date.now()}-${cur.length}`, query: 'tag:#', color }]);
+  };
+
+  const formattedTimelapseDate = timelapseTs ? new Date(timelapseTs).toISOString().slice(0, 10) : '';
 
   return (
-    <div className="ng-wrap">
-      <div className="ng-bar">
-        <div className="ng-seg">
+    <div className={`ng-wrap${isGlobal ? ' is-global' : ''}`}>
+      {!isGlobal && (
+        <div className="ng-bar">
+          <div className="ng-seg">
+            <button
+              type="button"
+              className={`ng-seg-btn ${scope === 'local' ? 'active' : ''}`}
+              onClick={() => setScope('local')}
+            >
+              {t('graphLocal')}
+            </button>
+            <button
+              type="button"
+              className={`ng-seg-btn ${scope === 'vault' ? 'active' : ''}`}
+              onClick={() => setScope('vault')}
+            >
+              {t('graphVault')}
+            </button>
+          </div>
+          {scope === 'local' && (
+            <>
+              <button type="button" className="ng-pill-btn" onClick={cycleDepth}>
+                {t('graphDepth', { n: depth })}
+              </button>
+              <button
+                type="button"
+                className="ng-pill-btn"
+                title={t('graphDirection')}
+                onClick={cycleDirection}
+              >
+                {dirLabel}
+              </button>
+            </>
+          )}
           <button
             type="button"
-            className={`ng-seg-btn ${scope === 'local' ? 'active' : ''}`}
-            onClick={() => setScope('local')}
+            className="icon-btn ng-reset-btn"
+            title={t('graphReset')}
+            aria-label={t('graphReset')}
+            onClick={() => rendererRef.current?.fitToView()}
           >
-            {t('graphLocal')}
+            <Icon name="refresh" size={12} />
           </button>
-          <button
-            type="button"
-            className={`ng-seg-btn ${scope === 'vault' ? 'active' : ''}`}
-            onClick={() => setScope('vault')}
-          >
-            {t('graphVault')}
-          </button>
-        </div>
-        {scope === 'local' && (
-          <button
-            type="button"
-            className="ng-pill-btn"
-            onClick={() => setDepth((d) => (d === 1 ? 2 : 1))}
-          >
-            {t('graphDepth', { n: depth })}
-          </button>
-        )}
-        <button
-          type="button"
-          className="icon-btn ng-reset-btn"
-          title={t('graphReset')}
-          aria-label={t('graphReset')}
-          onClick={resetView}
-        >
-          <Icon name="refresh" size={12} />
-        </button>
-      </div>
-
-      {nodes.length <= 1 && graph.edges.length === 0 && !loading ? (
-        <div className="ng-empty">
-          <Icon name="graph" size={24} />
-          <p>{t('graphEmpty')}</p>
-        </div>
-      ) : (
-        <div className="ng-stage">
-          <svg
-            ref={svgRef}
-            className="ng-svg"
-            viewBox={`${vbX} ${vbY} ${vbW} ${vbH}`}
-            onPointerDown={(e) => {
-              if ((e.target as Element).closest('.ng-node')) return;
-              e.currentTarget.setPointerCapture(e.pointerId);
-              dragRef.current = {
-                kind: 'pan',
-                startX: e.clientX,
-                startY: e.clientY,
-                origX: viewBox.x,
-                origY: viewBox.y,
-              };
-            }}
-            onPointerMove={handlePointerMove}
-            onPointerUp={handlePointerUp}
-            onPointerCancel={handlePointerUp}
-          >
-            <g className="ng-edges">
-              {graph.edges.map((edge) => {
-                const a = nodeMap.get(edge.source);
-                const b = nodeMap.get(edge.target);
-                if (!a || !b) return null;
-                const active = hoveredPath === edge.source || hoveredPath === edge.target;
-                const dimmed = Boolean(connectedSet && !active);
-                return (
-                  <line
-                    key={`${edge.source}->${edge.target}`}
-                    x1={a.x}
-                    y1={a.y}
-                    x2={b.x}
-                    y2={b.y}
-                    className={`ng-edge${active ? ' active' : ''}${dimmed ? ' dim' : ''}`}
-                  />
-                );
-              })}
-            </g>
-            <g className="ng-nodes">
-              {nodes.map((nd) => {
-                const r = nd.isFocus ? 7.5 : Math.min(7, 4 + nd.linkCount * 0.65);
-                const isActive = hoveredPath === nd.path;
-                const dimmed = Boolean(connectedSet && !connectedSet.has(nd.path));
-                const showLabel = nd.isFocus || isActive || nodes.length <= 18 || nd.linkCount >= 2;
-                const label = nd.title.length > 16 ? `${nd.title.slice(0, 15)}…` : nd.title;
-                return (
-                  <g
-                    key={nd.path}
-                    className={`ng-node${nd.isFocus ? ' focus' : ''}${isActive ? ' active' : ''}${dimmed ? ' dim' : ''}`}
-                    transform={`translate(${nd.x}, ${nd.y})`}
-                    onMouseEnter={() => setHoveredPath(nd.path)}
-                    onMouseLeave={() => setHoveredPath((cur) => (cur === nd.path ? null : cur))}
-                    onPointerDown={(e) => {
-                      e.stopPropagation();
-                      suppressClickRef.current = false;
-                      e.currentTarget.setPointerCapture(e.pointerId);
-                      dragRef.current = {
-                        kind: 'node',
-                        path: nd.path,
-                        startX: e.clientX,
-                        startY: e.clientY,
-                        origX: nd.x,
-                        origY: nd.y,
-                        moved: false,
-                      };
-                    }}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      if (suppressClickRef.current) {
-                        suppressClickRef.current = false;
-                        return;
-                      }
-                      onOpenNote(nd.path, { newTab: e.metaKey || e.ctrlKey });
-                    }}
-                    onAuxClick={(e) => {
-                      if (e.button === 1) {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        onOpenNote(nd.path, { newTab: true });
-                      }
-                    }}
-                  >
-                    {nd.isFocus && <circle r={r + 4.5} className="ng-focus-ring" />}
-                    <circle r={r} className="ng-dot" />
-                    {showLabel && (
-                      <text y={r + 12} textAnchor="middle" className="ng-label">
-                        {label}
-                      </text>
-                    )}
-                    <title>{nd.folder ? `${nd.folder}/${nd.title}` : nd.title}</title>
-                  </g>
-                );
-              })}
-            </g>
-          </svg>
+          {onOpenGlobalGraph && (
+            <button
+              type="button"
+              className="icon-btn ng-reset-btn"
+              title={t('graphOpenGlobal')}
+              aria-label={t('graphOpenGlobal')}
+              onClick={onOpenGlobalGraph}
+            >
+              <Icon name="external" size={12} />
+            </button>
+          )}
         </div>
       )}
+
+      <div className="ng-stage">
+        <canvas ref={canvasRef} className="ng-canvas" />
+
+        {isEmpty && (
+          <div className="ng-empty ng-empty-overlay">
+            <Icon name="graph" size={24} />
+            <p>{t('graphEmpty')}</p>
+          </div>
+        )}
+
+        {/* Hover node badge */}
+        {hoveredNode && (
+          <div className="ng-hover-pill">
+            <span className="truncate">{hoveredNode.title}</span>
+            {hoveredNode.folder && <span className="ng-hover-folder truncate">{hoveredNode.folder}</span>}
+          </div>
+        )}
+
+        {/* Global Graph floating controls & HUD */}
+        {isGlobal && (
+          <>
+            <div className="ng-hud-bl">
+              <span className="ng-stat-pill">
+                {t('graphStats', {
+                  nodes: timelapseActive ? stats.visibleNodes : graph.nodes.length,
+                  edges: timelapseActive ? stats.visibleEdges : edgeCount,
+                })}
+              </span>
+              {graph.truncated && <span className="ng-stat-pill is-warn">{t('graphTruncated')}</span>}
+              <div className="ng-zoom-btns">
+                <button
+                  type="button"
+                  className="icon-btn"
+                  title={t('graphZoomIn')}
+                  aria-label={t('graphZoomIn')}
+                  onClick={() => rendererRef.current?.zoomBy(1.25)}
+                >
+                  <Icon name="plus" size={12} />
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  title={t('graphZoomOut')}
+                  aria-label={t('graphZoomOut')}
+                  onClick={() => rendererRef.current?.zoomBy(0.8)}
+                >
+                  <Icon name="minus" size={12} />
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  title={t('graphReset')}
+                  aria-label={t('graphReset')}
+                  onClick={() => rendererRef.current?.fitToView()}
+                >
+                  <Icon name="locate" size={12} />
+                </button>
+              </div>
+            </div>
+
+            <div className={`ng-ctrl-wrap${controlsOpen ? ' open' : ''}`}>
+              <button
+                type="button"
+                className="ng-ctrl-toggle"
+                title={t('graphControls')}
+                aria-expanded={controlsOpen}
+                onClick={() => setControlsOpen((v) => !v)}
+              >
+                <Icon name="settings" size={13} />
+                <span>{t('graphControls')}</span>
+              </button>
+
+              {controlsOpen && (
+                <div className="ng-ctrl-panel">
+                  <section className="ng-ctrl-sec">
+                    <div className="ng-ctrl-hd">{t('graphFilterSection')}</div>
+                    <div className="ng-ctrl-search">
+                      <Icon name="search" size={12} />
+                      <input
+                        value={filterQuery}
+                        placeholder={t('graphFilterPlaceholder')}
+                        onChange={(e) => setFilterQuery(e.target.value)}
+                      />
+                      {filterQuery && (
+                        <button
+                          type="button"
+                          className="icon-btn xs"
+                          aria-label={t('close')}
+                          onClick={() => setFilterQuery('')}
+                        >
+                          <Icon name="x" size={10} />
+                        </button>
+                      )}
+                    </div>
+                    <label className="ng-toggle-row">
+                      <span>{t('graphShowOrphans')}</span>
+                      <input
+                        type="checkbox"
+                        checked={includeOrphans}
+                        onChange={(e) => {
+                          prefsDirtyRef.current = true;
+                          setIncludeOrphans(e.target.checked);
+                        }}
+                      />
+                    </label>
+                    <label className="ng-toggle-row">
+                      <span>{t('graphShowUnresolved')}</span>
+                      <input
+                        type="checkbox"
+                        checked={includeUnresolved}
+                        onChange={(e) => {
+                          prefsDirtyRef.current = true;
+                          setIncludeUnresolved(e.target.checked);
+                        }}
+                      />
+                    </label>
+                    <label className="ng-toggle-row">
+                      <span>{t('graphShowAttachments')}</span>
+                      <input
+                        type="checkbox"
+                        checked={includeAttachments}
+                        onChange={(e) => {
+                          prefsDirtyRef.current = true;
+                          setIncludeAttachments(e.target.checked);
+                        }}
+                      />
+                    </label>
+                    <label className="ng-toggle-row">
+                      <span>{t('graphShowSessions')}</span>
+                      <input
+                        type="checkbox"
+                        checked={includeSessions}
+                        onChange={(e) => {
+                          prefsDirtyRef.current = true;
+                          setIncludeSessions(e.target.checked);
+                        }}
+                      />
+                    </label>
+                    <label className="ng-toggle-row">
+                      <span>{t('graphShowArrows')}</span>
+                      <input
+                        type="checkbox"
+                        checked={physics.showArrows}
+                        onChange={(e) => {
+                          prefsDirtyRef.current = true;
+                          setPhysics((p) => ({ ...p, showArrows: e.target.checked }));
+                        }}
+                      />
+                    </label>
+                  </section>
+
+                  <section className="ng-ctrl-sec">
+                    <div className="ng-ctrl-hd-row">
+                      <span className="ng-ctrl-hd">{t('graphGroupsSection')}</span>
+                      <button type="button" className="btn ghost xs" onClick={addColorGroup}>
+                        <Icon name="plus" size={10} /> {t('graphAddGroup')}
+                      </button>
+                    </div>
+                    {colorGroups.length === 0 ? (
+                      <p className="ng-ctrl-hint">{t('graphGroupsEmpty')}</p>
+                    ) : (
+                      <div className="ng-groups-list">
+                        {colorGroups.map((g) => (
+                          <div key={g.id} className="ng-group-row">
+                            <input
+                              type="color"
+                              className="ng-color-pick"
+                              value={g.color}
+                              aria-label={t('graphGroupColor')}
+                              onChange={(e) => {
+                                prefsDirtyRef.current = true;
+                                setColorGroups((cur) =>
+                                  cur.map((x) => (x.id === g.id ? { ...x, color: e.target.value } : x)),
+                                );
+                              }}
+                            />
+                            <input
+                              className="ng-group-input mono"
+                              value={g.query}
+                              placeholder={t('graphGroupPlaceholder')}
+                              onChange={(e) => {
+                                prefsDirtyRef.current = true;
+                                setColorGroups((cur) =>
+                                  cur.map((x) => (x.id === g.id ? { ...x, query: e.target.value } : x)),
+                                );
+                              }}
+                            />
+                            <button
+                              type="button"
+                              className="icon-btn xs"
+                              aria-label={t('deleteBlock')}
+                              onClick={() => {
+                                prefsDirtyRef.current = true;
+                                setColorGroups((cur) => cur.filter((x) => x.id !== g.id));
+                              }}
+                            >
+                              <Icon name="x" size={10} />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </section>
+
+                  <section className="ng-ctrl-sec">
+                    <div className="ng-ctrl-hd">{t('graphForcesSection')}</div>
+                    <label className="ng-slider-row">
+                      <span>{t('graphForceCenter')}</span>
+                      <input
+                        type="range"
+                        min={0.05}
+                        max={1}
+                        step={0.05}
+                        value={physics.centerForce}
+                        onChange={(e) => {
+                          prefsDirtyRef.current = true;
+                          setPhysics((p) => ({ ...p, centerForce: Number(e.target.value) }));
+                        }}
+                      />
+                    </label>
+                    <label className="ng-slider-row">
+                      <span>{t('graphForceRepel')}</span>
+                      <input
+                        type="range"
+                        min={60}
+                        max={1000}
+                        step={20}
+                        value={physics.repelForce}
+                        onChange={(e) => {
+                          prefsDirtyRef.current = true;
+                          setPhysics((p) => ({ ...p, repelForce: Number(e.target.value) }));
+                        }}
+                      />
+                    </label>
+                    <label className="ng-slider-row">
+                      <span>{t('graphForceLink')}</span>
+                      <input
+                        type="range"
+                        min={0.05}
+                        max={1}
+                        step={0.05}
+                        value={physics.linkForce}
+                        onChange={(e) => {
+                          prefsDirtyRef.current = true;
+                          setPhysics((p) => ({ ...p, linkForce: Number(e.target.value) }));
+                        }}
+                      />
+                    </label>
+                    <label className="ng-slider-row">
+                      <span>{t('graphForceDistance')}</span>
+                      <input
+                        type="range"
+                        min={24}
+                        max={200}
+                        step={4}
+                        value={physics.linkDistance}
+                        onChange={(e) => {
+                          prefsDirtyRef.current = true;
+                          setPhysics((p) => ({ ...p, linkDistance: Number(e.target.value) }));
+                        }}
+                      />
+                    </label>
+                  </section>
+
+                  {timeBounds && (
+                    <section className="ng-ctrl-sec">
+                      <div className="ng-ctrl-hd-row">
+                        <span className="ng-ctrl-hd">{t('graphTimelapse')}</span>
+                        <button
+                          type="button"
+                          className={`btn ghost xs${timelapseActive ? ' active' : ''}`}
+                          onClick={() => {
+                            if (!timelapseActive) {
+                              setTimelapseActive(true);
+                              setTimelapsePct(5);
+                              setTimelapsePlaying(true);
+                            } else if (timelapsePlaying) {
+                              setTimelapsePlaying(false);
+                            } else {
+                              if (timelapsePct >= 100) setTimelapsePct(5);
+                              setTimelapsePlaying(true);
+                            }
+                          }}
+                        >
+                          <Icon name={timelapsePlaying ? 'pause' : 'play'} size={10} />
+                          <span>{timelapsePlaying ? t('graphTimelapsePause') : t('graphTimelapsePlay')}</span>
+                        </button>
+                      </div>
+                      {timelapseActive && (
+                        <div className="ng-tl-bar">
+                          <input
+                            type="range"
+                            min={0}
+                            max={100}
+                            step={0.5}
+                            value={timelapsePct}
+                            onChange={(e) => {
+                              setTimelapsePlaying(false);
+                              setTimelapsePct(Number(e.target.value));
+                            }}
+                          />
+                          <div className="ng-tl-meta">
+                            <span className="mono">{formattedTimelapseDate}</span>
+                            <button
+                              type="button"
+                              className="btn ghost xs"
+                              onClick={() => {
+                                setTimelapsePlaying(false);
+                                setTimelapseActive(false);
+                                setTimelapsePct(100);
+                              }}
+                            >
+                              {t('graphTimelapseReset')}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </section>
+                  )}
+                </div>
+              )}
+            </div>
+          </>
+        )}
+      </div>
     </div>
   );
 }

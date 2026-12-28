@@ -16,6 +16,7 @@ import {
   refreshNotesBootstrap,
   unmapHost,
   useNotesState,
+  type AssetStreamInfo,
   type NoteDetail,
   type NoteMeta,
   type NoteSessionLink,
@@ -30,6 +31,7 @@ import { Icon } from '../Icon';
 import { openImage } from '../Lightbox';
 import { askChoice } from '../Overlay';
 import type { NotebookViewHandle, NotebookViewMode } from '../notebook/NotebookView';
+import type { CanvasViewMode } from '../canvas/CanvasView';
 import type { HtmlArtifactMode } from './HtmlArtifactView';
 import {
   extractNotebookOutline,
@@ -45,11 +47,18 @@ import {
   rejectSingleDiffHunk,
   splitFrontmatter,
 } from './noteDiff';
-import { isTrashNotePath } from './noteWorkspace';
+import { isPdfVirtualTab, isTrashNotePath, makePdfTabPath } from './noteWorkspace';
+import {
+  parseWikilinkTarget,
+  resolveNoteAnchorLine,
+  resolveNoteMetaByTarget,
+  type NoteJumpRequest,
+} from './noteLinks';
 import { capHtmlContextText } from './noteCopilotContext';
 
 const NotebookView = lazy(() => import('../notebook/NotebookView').then((m) => ({ default: m.NotebookView })));
 const HtmlArtifactView = lazy(() => import('./HtmlArtifactView').then((m) => ({ default: m.HtmlArtifactView })));
+const CanvasView = lazy(() => import('../canvas/CanvasView').then((m) => ({ default: m.CanvasView })));
 const NoteEditor = lazy(() => import('./NoteEditor').then((m) => ({ default: m.NoteEditor })));
 
 const t = getT('notes');
@@ -88,6 +97,10 @@ function isNotebookPath(path: string): boolean {
 
 function isHtmlPath(path: string): boolean {
   return /\.html?$/i.test(path.trim());
+}
+
+function isCanvasPath(path: string): boolean {
+  return /\.canvas$/i.test(path.trim());
 }
 
 function isNotFoundError(e: unknown): boolean {
@@ -281,9 +294,10 @@ export function NoteTabPane({
   const [editorMode, setEditorMode] = useState<NoteEditorMode>('live');
   const [htmlMode, setHtmlMode] = useState<HtmlArtifactMode>('preview');
   const [notebookMode, setNotebookMode] = useState<NotebookViewMode>('notebook');
+  const [canvasMode, setCanvasMode] = useState<CanvasViewMode>('canvas');
   const [allNotes, setAllNotes] = useState<NoteMeta[]>([]);
   const [allTags, setAllTags] = useState<string[]>([]);
-  const [jumpLine, setJumpLine] = useState<{ line: number; seq: number } | null>(null);
+  const [jumpLine, setJumpLine] = useState<NoteJumpRequest | null>(null);
   const [nbJump, setNbJump] = useState<{ cellIndex: number; seq: number } | null>(null);
   const [pendingBeforeBoardUrl, setPendingBeforeBoardUrl] = useState<string | null>(null);
 
@@ -326,6 +340,13 @@ export function NoteTabPane({
       (detail?.meta.docKind === 'html' ||
         pendingCreate?.docKind === 'html' ||
         isHtmlPath(notePath)),
+  );
+  const isCanvas = Boolean(
+    !isNotebook &&
+      !isHtml &&
+      (detail?.meta.docKind === 'canvas' ||
+        pendingCreate?.docKind === 'canvas' ||
+        isCanvasPath(notePath)),
   );
 
   // Report resolved note title to parent FilePanel tab bar (gated on matching note and keyed by tabPath)
@@ -482,7 +503,14 @@ export function NoteTabPane({
       const direct =
         (pendRes.pending ?? []).find((pw) => pw.op !== 'create') ?? pendRes.pending?.[0] ?? null;
       if (direct) return direct;
-      if (det.meta.docKind === 'notebook' || isNotebookPath(det.meta.path)) return null;
+      if (
+        det.meta.docKind === 'notebook' ||
+        isNotebookPath(det.meta.path) ||
+        det.meta.docKind === 'canvas' ||
+        isCanvasPath(det.meta.path)
+      ) {
+        return null;
+      }
       const imgRefs = extractNoteImageRefs(det.body).map((r) => r.replace(/\\/g, '/').trim().toLowerCase());
       if (imgRefs.length === 0) return null;
       return (
@@ -529,7 +557,7 @@ export function NoteTabPane({
       try {
         const res = await notesCall<NoteDetailResponse>(
           'notes.get',
-          { vaultId, path: notePath, includePendingCreate: true },
+          { vaultId, path: notePath, includePendingCreate: true, includeUnlinkedMentions: false },
           srcStr,
         );
         if (seq !== loadSeqRef.current || activeKeyRef.current !== reqKey) return;
@@ -789,14 +817,37 @@ export function NoteTabPane({
       return;
     }
 
-    const line = resolveMarkdownAnchorLine(anchor, detail.outline);
+    const cleanAnchor = stripLeadingHash(anchor);
+    if (cleanAnchor.startsWith('^')) {
+      const bid = cleanAnchor.slice(1).trim();
+      const line = bid ? resolveNoteAnchorLine({ blockId: bid }, detail.outline, detail.blocks) : null;
+      const raf = window.requestAnimationFrame(() => {
+        lastAppliedAnchorKeyRef.current = key;
+        if (bid) setJumpLine({ blockId: bid, line: line ?? undefined, seq: ++jumpSeqRef.current });
+      });
+      return () => window.cancelAnimationFrame(raf);
+    }
+
+    const lineMatch = /^(?:L|line-)(\d+)$/i.exec(cleanAnchor);
+    if (lineMatch) {
+      const targetLine = Math.max(1, Number(lineMatch[1]));
+      const raf = window.requestAnimationFrame(() => {
+        lastAppliedAnchorKeyRef.current = key;
+        setJumpLine({ line: targetLine, seq: ++jumpSeqRef.current });
+      });
+      return () => window.cancelAnimationFrame(raf);
+    }
+
+    const line =
+      resolveNoteAnchorLine({ heading: cleanAnchor }, detail.outline, detail.blocks) ??
+      resolveMarkdownAnchorLine(anchor, detail.outline);
     if (line === null) {
       lastAppliedAnchorKeyRef.current = key;
       return;
     }
     const raf = window.requestAnimationFrame(() => {
       lastAppliedAnchorKeyRef.current = key;
-      setJumpLine({ line, seq: ++jumpSeqRef.current });
+      setJumpLine({ heading: cleanAnchor, line, seq: ++jumpSeqRef.current });
     });
     return () => window.cancelAnimationFrame(raf);
   }, [detail, vaultId, notePath, anchor, anchorSeq, isNotebook, parsedNotebook]);
@@ -980,6 +1031,9 @@ export function NoteTabPane({
     } else if (isHtmlPath(cur.meta.path) || cur.meta.docKind === 'html') {
       const rawHtml = pendingCreateRef.current ? pendingCreateRef.current.proposedRaw ?? cur.raw : cur.raw;
       content = capHtmlContextText(rawHtml || '');
+    } else if (isCanvasPath(cur.meta.path) || cur.meta.docKind === 'canvas') {
+      const rawCanvas = pendingCreateRef.current ? pendingCreateRef.current.proposedRaw ?? cur.raw : cur.raw;
+      content = (rawCanvas || '').slice(0, 24_000);
     }
     citeInChat({
       label: cur.meta.title,
@@ -1147,56 +1201,77 @@ export function NoteTabPane({
   const handleOpenWikilink = useCallback(
     async (target: string, opts?: { newTab?: boolean }) => {
       const cur = detailRef.current;
-      const rawTarget = target.trim();
-      if (!rawTarget || !vaultId) return;
-      const hashIdx = rawTarget.indexOf('#');
-      const pageTarget = (hashIdx >= 0 ? rawTarget.slice(0, hashIdx) : rawTarget).trim();
-      const targetAnchor = hashIdx >= 0 ? rawTarget.slice(hashIdx + 1).trim() : '';
+      if (!vaultId) return;
+      const parsedLink = parseWikilinkTarget(target);
+      const targetAnchor = parsedLink.blockId ? `^${parsedLink.blockId}` : parsedLink.heading ?? '';
 
-      if (!pageTarget && targetAnchor && cur) {
-        const targetLine = resolveMarkdownAnchorLine(targetAnchor, cur.outline);
-        if (targetLine !== null) {
-          setJumpLine({ line: targetLine, seq: ++jumpSeqRef.current });
+      if (!parsedLink.pageTarget) {
+        if (cur && (parsedLink.blockId || parsedLink.heading)) {
+          const resolvedLine = resolveNoteAnchorLine(
+            { blockId: parsedLink.blockId, heading: parsedLink.heading },
+            cur.outline,
+            cur.blocks,
+          );
+          setJumpLine({
+            blockId: parsedLink.blockId,
+            heading: parsedLink.heading,
+            line: resolvedLine ?? undefined,
+            seq: ++jumpSeqRef.current,
+          });
         }
         return;
       }
-      if (!pageTarget) return;
 
-      const clean = pageTarget.toLowerCase();
-      const cleanNoExt = clean.replace(/\.(md|ipynb)$/i, '');
-
-      let resolvedPath: string | null =
-        cur?.outlinks.find((o) => {
-          if (!o.resolvedPath) return false;
-          const ot = o.target.split('#')[0].trim().toLowerCase();
-          return ot === clean || ot.replace(/\.(md|ipynb)$/i, '') === cleanNoExt;
-        })?.resolvedPath ?? null;
-
-      if (!resolvedPath) {
-        const matchIn = (notes: readonly NoteMeta[]) =>
-          notes.find(
-            (n) =>
-              !n.inTrash &&
-              (n.title.toLowerCase() === clean ||
-                n.path.toLowerCase() === clean ||
-                n.path.toLowerCase().replace(/\.(md|ipynb)$/i, '') === cleanNoExt),
+      if (/\.pdf$/i.test(parsedLink.pageTarget)) {
+        const hashIdx = target.indexOf('#');
+        const rawFrag = hashIdx >= 0 ? target.slice(hashIdx + 1).trim() : '';
+        let canonicalRel = parsedLink.pageTarget.replace(/\\/g, '/').replace(/^\/+/, '');
+        try {
+          const info = await notesCall<AssetStreamInfo>(
+            'notes.assetStream',
+            { vaultId, relPath: parsedLink.pageTarget, notePath: cur?.meta.path, httpStream: false },
+            srcStr,
           );
-        let hit = matchIn(allNotesRef.current);
-        if (!hit) {
-          try {
-            const fresh = await notesCall<NotesListResult>('notes.list', { vaultId, sort: 'updated' }, srcStr);
-            setAllNotes(fresh.notes ?? []);
-            setAllTags((fresh.tags ?? []).map((x) => x.tag));
-            hit = matchIn(fresh.notes ?? []);
-          } catch {
-            // Proceed to fallback resolution
-          }
+          if (info?.relPath) canonicalRel = info.relPath;
+        } catch {
+          // Fall back to normalized target path
         }
-        resolvedPath = hit?.path ?? null;
+        navigate({
+          kind: 'notes',
+          vaultId,
+          path: makePdfTabPath(canonicalRel),
+          anchor: rawFrag || undefined,
+          src: srcStr || undefined,
+        });
+        return;
+      }
+
+      let hit = resolveNoteMetaByTarget(parsedLink.pageTarget, allNotesRef.current, cur?.outlinks);
+      if (!hit) {
+        try {
+          const fresh = await notesCall<NotesListResult>('notes.list', { vaultId, sort: 'updated' }, srcStr);
+          setAllNotes(fresh.notes ?? []);
+          setAllTags((fresh.tags ?? []).map((x) => x.tag));
+          hit = resolveNoteMetaByTarget(parsedLink.pageTarget, fresh.notes ?? [], cur?.outlinks);
+        } catch {
+          // Proceed to fallback resolution
+        }
+      }
+      let resolvedPath: string | null = hit?.path ?? null;
+
+      if (!resolvedPath && cur?.outlinks?.length) {
+        const pt = parsedLink.pageTarget.toLowerCase();
+        const ptNoExt = pt.replace(/\.(md|ipynb)$/i, '');
+        resolvedPath =
+          cur.outlinks.find((o) => {
+            if (!o.resolvedPath) return false;
+            const ot = parseWikilinkTarget(o.target).pageTarget.toLowerCase();
+            return ot === pt || ot.replace(/\.(md|ipynb)$/i, '') === ptNoExt;
+          })?.resolvedPath ?? null;
       }
 
       if (!resolvedPath) {
-        const normRel = pageTarget.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+        const normRel = parsedLink.pageTarget.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
         if (/\.(md|ipynb)$/i.test(normRel)) {
           resolvedPath = normRel;
         } else {
@@ -1294,7 +1369,8 @@ export function NoteTabPane({
         const fileName = slashIdx >= 0 ? normRel.slice(slashIdx + 1) : normRel;
         const isNb = pw.docKind === 'notebook' || isNotebookPath(normRel);
         const isHtmlDoc = !isNb && (pw.docKind === 'html' || isHtmlPath(normRel));
-        const stem = fileName.replace(/\.(md|ipynb|html|htm)$/i, '') || 'Untitled';
+        const isCanvasDoc = !isNb && !isHtmlDoc && (pw.docKind === 'canvas' || isCanvasPath(normRel));
+        const stem = fileName.replace(/\.(md|ipynb|html|htm|canvas)$/i, '') || 'Untitled';
         const created = await notesCall<{ note: NoteDetail }>(
           'notes.create',
           {
@@ -1302,7 +1378,7 @@ export function NoteTabPane({
             folder,
             title: stem,
             raw: editedRaw ?? pw.proposedRaw ?? '',
-            docKind: isNb ? 'notebook' : isHtmlDoc ? 'html' : 'markdown',
+            docKind: isNb ? 'notebook' : isHtmlDoc ? 'html' : isCanvasDoc ? 'canvas' : 'markdown',
           },
           srcStr,
         );
@@ -1668,7 +1744,7 @@ export function NoteTabPane({
   const headerControls = (
     <div className="ne-subbar ntp-bar">
       <div className="ntp-bar-left">
-        <Icon name={isNotebook ? 'code' : isHtml ? 'globe' : 'note'} size={13} />
+        <Icon name={isNotebook ? 'code' : isHtml ? 'globe' : isCanvas ? 'layers' : 'note'} size={13} />
         <span className="truncate ntp-title" title={notePath || tabPath}>
           {displayTitle}
         </span>
@@ -1709,6 +1785,25 @@ export function NoteTabPane({
                 onClick={() => setHtmlMode('source')}
               >
                 {t('htmlModeSource')}
+              </button>
+            </div>
+          ) : isCanvas ? (
+            <div className="nv-seg ntp-seg" role="group" aria-label={t('canvasViewMode')}>
+              <button
+                type="button"
+                className={`nv-seg-btn${canvasMode === 'canvas' ? ' active' : ''}`}
+                aria-pressed={canvasMode === 'canvas'}
+                onClick={() => setCanvasMode('canvas')}
+              >
+                {t('canvasModeBoard')}
+              </button>
+              <button
+                type="button"
+                className={`nv-seg-btn${canvasMode === 'raw' ? ' active' : ''}`}
+                aria-pressed={canvasMode === 'raw'}
+                onClick={() => setCanvasMode('raw')}
+              >
+                {t('canvasModeRaw')}
               </button>
             </div>
           ) : isNotebook ? (
@@ -2034,7 +2129,7 @@ export function NoteTabPane({
       )}
 
       {/* Existing Markdown Pending Text Diff Bar */}
-      {!pendingCreate && !isBoardPending && !isNotebook && !isHtml && pendingWrite && activeDiffSummary && (
+      {!pendingCreate && !isBoardPending && !isNotebook && !isHtml && !isCanvas && pendingWrite && activeDiffSummary && (
         <div className="ne-diff-bar">
           <span className="ne-diff-bar-title">
             <Icon name="noteProposal" size={13} />
@@ -2135,6 +2230,37 @@ export function NoteTabPane({
           />
           </Suspense>
         </div>
+      ) : isCanvas ? (
+        <div className="ne-body-wrap">
+          <Suspense fallback={null}>
+            <CanvasView
+              key={`${detail.meta.vaultId}::${detail.meta.path}`}
+              vaultId={detail.meta.vaultId}
+              canvasPath={detail.meta.path}
+              raw={detail.raw}
+              notesSrc={srcStr}
+              readOnly={Boolean(pendingCreate)}
+              mode={canvasMode}
+              onModeChange={setCanvasMode}
+              hideModeToggle
+              allNotes={allNotes}
+              pendingWrite={pendingCreate ? null : pendingWrite}
+              pendingProposedRaw={pendingCreate ? null : pendingWrite?.proposedRaw ?? null}
+              onChangeRaw={pendingCreate ? () => {} : handleChangeRaw}
+              onOpenWikilink={(target, opts) => void handleOpenWikilink(target, opts)}
+              onAcceptAllPending={
+                !pendingCreate && pendingWrite?.proposedRaw
+                  ? () => void handleAcceptAllPending()
+                  : undefined
+              }
+              onRejectAllPending={
+                !pendingCreate && pendingWrite?.proposedRaw
+                  ? () => void handleRejectAllPending()
+                  : undefined
+              }
+            />
+          </Suspense>
+        </div>
       ) : isHtml ? (
         <div className="ne-body-wrap">
           <Suspense fallback={null}>
@@ -2180,6 +2306,38 @@ export function NoteTabPane({
                 pendingProposedRaw={!pendingCreate ? activePendingProposed : null}
                 onChangeRaw={handleChangeRaw}
                 onOpenWikilink={(target, opts) => void handleOpenWikilink(target, opts)}
+                onOpenNoteAtLine={(targetPath, opts) => {
+                  if (isPdfVirtualTab(targetPath)) {
+                    navigate({
+                      kind: 'notes',
+                      vaultId: vaultId || 'default',
+                      path: targetPath,
+                      anchor: opts?.jumpLine ? `page=${opts.jumpLine}` : undefined,
+                      src: srcStr || undefined,
+                    });
+                    return;
+                  }
+                  const cur = detailRef.current;
+                  if (cur && targetPath === cur.meta.path && opts?.jumpLine) {
+                    setJumpLine({ line: opts.jumpLine, seq: ++jumpSeqRef.current });
+                    return;
+                  }
+                  if (opts?.newTab) {
+                    navigate({
+                      kind: 'notes',
+                      vaultId: vaultId || 'default',
+                      path: targetPath,
+                      src: srcStr || undefined,
+                    });
+                    return;
+                  }
+                  openFileInPanel(
+                    hostId,
+                    sessionId,
+                    noteTabPath(vaultId || 'default', targetPath),
+                    opts?.jumpLine ? { line: opts.jumpLine } : undefined,
+                  );
+                }}
                 onToggleReadCheck={(line, checked) => {
                   if (pendingCreate) return false;
                   const reqKey = activeKeyRef.current;

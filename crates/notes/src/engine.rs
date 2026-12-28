@@ -2,23 +2,31 @@
 //! external filesystem change polling, and `ClientHub` event broadcasts.
 
 use crate::board;
+use crate::canvas;
+use crate::embed;
 use crate::html;
 use crate::markdown::{
-    apply_properties, make_etag, rewrite_wikilinks, split_frontmatter, toggle_check_at_line,
-    validate_property_keys,
+    append_block_id_to_line, apply_properties, extract_anchor_candidates, make_etag, parse_blocks,
+    parse_doc, parse_outline, rewrite_all_links, rewrite_all_links_for_move, split_frontmatter,
+    toggle_check_at_line, validate_property_keys,
 };
 use crate::mcp;
 use crate::notebook;
+use crate::query;
+use crate::search_db::SearchDb;
 use crate::store::{canonical_display, now_ms, sniff_obsidian_prefs, Store};
 use crate::types::{
-    HistoryEntry, NoteDetail, NoteMeta, NoteSessionLink, PendingWrite, VaultConfig,
+    HistoryEntry, NoteBookmark, NoteDetail, NoteMeta, NoteSessionLink, PendingWrite, VaultConfig,
 };
 use crate::vault::{
     atomic_write, ensure_markdown_path, ensure_note_path, index_note_from_raw, is_note_file_name,
-    normalize_folder, normalize_rel_path, overwrite_image_asset, probe_dir_mtimes,
-    read_image_asset, resolve_existing_image_asset, resolve_in_vault, sanitize_filename,
-    save_image_asset, strip_note_ext, VaultIndex, VaultPollOutcome, VaultWatchCoordinator,
-    DEFAULT_WATCH_PROBE_INTERVAL_MS, MAX_ASSET_BYTES, MAX_NOTE_BYTES,
+    max_bytes_for_note_path, normalize_folder, normalize_rel_path, overwrite_image_asset,
+    probe_dir_mtimes,
+    read_asset_chunk, read_image_asset, resolve_existing_image_asset,
+    resolve_existing_media_asset, resolve_in_vault, sanitize_filename, save_media_asset,
+    strip_note_ext, GraphDirection, GraphOptions, VaultIndex, VaultPollOutcome,
+    VaultWatchCoordinator, DEFAULT_WATCH_PROBE_INTERVAL_MS, MAX_ASSET_BYTES,
+    MAX_ASSET_CHUNK_BYTES, MAX_NOTE_BYTES, MAX_SVG_ASSET_BYTES,
 };
 use anyhow::{bail, Result};
 use base64::Engine as _;
@@ -38,6 +46,8 @@ fn doc_kind_for_path(path: &str) -> &'static str {
         "notebook"
     } else if html::is_html_path(path) {
         "html"
+    } else if canvas::is_canvas_path(path) {
+        "canvas"
     } else {
         "markdown"
     }
@@ -48,6 +58,8 @@ fn ext_for_path(path: &str) -> &'static str {
         "ipynb"
     } else if html::is_html_path(path) {
         "html"
+    } else if canvas::is_canvas_path(path) {
+        "canvas"
     } else {
         "md"
     }
@@ -133,6 +145,8 @@ fn validate_board_png_size(bytes: &[u8]) -> Result<()> {
 pub struct Engine {
     pub(crate) hub: Arc<ClientHub>,
     pub(crate) store: Store,
+    pub(crate) search_db: SearchDb,
+    search_sync_mu: Mutex<()>,
     pub(crate) identity: Identity,
     pub(crate) indexes: RwLock<HashMap<String, Arc<VaultIndex>>>,
     pub(crate) watcher: Arc<VaultWatchCoordinator>,
@@ -156,9 +170,14 @@ impl Engine {
             let _ = atomic_write(&def_root.join("Welcome.md"), WELCOME_NOTE.as_bytes());
         }
 
+        let search_db_path = store.db_path().with_file_name("notes-search.db");
+        let search_db = SearchDb::open(&search_db_path)?;
+
         let engine = Arc::new(Self {
             hub: hub.clone(),
             store,
+            search_db,
+            search_sync_mu: Mutex::new(()),
             identity,
             indexes: RwLock::new(HashMap::new()),
             watcher: Arc::new(VaultWatchCoordinator::default()),
@@ -457,10 +476,7 @@ impl Engine {
                 .apply_coalesced_change(v, prev.as_deref(), &batch, now)
             {
                 Ok((VaultPollOutcome::Changed { .. }, Some(fresh))) => {
-                    self.indexes
-                        .write()
-                        .unwrap()
-                        .insert(v.id.clone(), Arc::new(fresh));
+                    self.commit_vault_index(&v.id, fresh);
                     changed.push(v.id.clone());
                 }
                 Ok(_) => {}
@@ -491,14 +507,37 @@ impl Engine {
             if let Ok((VaultPollOutcome::Changed { .. }, Some(fresh))) =
                 self.watcher.poll_vault(&v, prev.as_deref(), now)
             {
-                self.indexes
-                    .write()
-                    .unwrap()
-                    .insert(v.id.clone(), Arc::new(fresh));
+                self.commit_vault_index(&v.id, fresh);
                 changed.push(v.id);
             }
         }
         changed
+    }
+
+    fn sync_vault_search_index(&self, vault_id: &str) {
+        // Serialize search-db updates and always re-snapshot the latest `Arc<VaultIndex>` so
+        // concurrent refreshes/removals can never apply an older snapshot over a newer one.
+        let _guard = self.search_sync_mu.lock().unwrap();
+        let latest = {
+            let g = self.indexes.read().unwrap();
+            g.get(vault_id).cloned()
+        };
+        let res = match latest {
+            Some(arc) => self.search_db.sync_vault(vault_id, &arc),
+            None => self.search_db.remove_vault(vault_id),
+        };
+        if let Err(e) = res {
+            eprintln!("[yi-notes] search index sync failed for vault {vault_id}: {e:#}");
+        }
+    }
+
+    fn commit_vault_index(&self, vault_id: &str, idx: VaultIndex) {
+        let arc = Arc::new(idx);
+        self.indexes
+            .write()
+            .unwrap()
+            .insert(vault_id.to_string(), arc);
+        self.sync_vault_search_index(vault_id);
     }
 
     pub fn refresh_all_indexes(&self) -> Result<()> {
@@ -516,7 +555,11 @@ impl Engine {
                 }
             }
         }
+        let vault_ids: Vec<String> = map.keys().cloned().collect();
         *self.indexes.write().unwrap() = map;
+        for vid in vault_ids {
+            self.sync_vault_search_index(&vid);
+        }
         Ok(())
     }
 
@@ -535,10 +578,7 @@ impl Engine {
         };
         let pre_fp = probe_dir_mtimes(vault);
         let idx = VaultIndex::scan_incremental(vault, prev.as_deref(), force_reparse)?;
-        self.indexes
-            .write()
-            .unwrap()
-            .insert(vault.id.clone(), Arc::new(idx));
+        self.commit_vault_index(&vault.id, idx);
         self.watcher
             .record_vault_synced_with_fp(&vault.id, pre_fp, now_ms());
         Ok(())
@@ -548,10 +588,7 @@ impl Engine {
     pub(crate) fn refresh_vault_full(&self, vault: &VaultConfig) -> Result<()> {
         let pre_fp = probe_dir_mtimes(vault);
         let idx = VaultIndex::scan(vault)?;
-        self.indexes
-            .write()
-            .unwrap()
-            .insert(vault.id.clone(), Arc::new(idx));
+        self.commit_vault_index(&vault.id, idx);
         self.watcher
             .record_vault_synced_with_fp(&vault.id, pre_fp, now_ms());
         Ok(())
@@ -772,6 +809,9 @@ impl Engine {
     // ---- Command dispatch ----
 
     pub async fn command(self: &Arc<Self>, cmd: &str, args: Value) -> Result<Value> {
+        if cmd == "notes.assetStream" {
+            return self.cmd_asset_stream(args).await;
+        }
         let me = self.clone();
         let cmd_owned = cmd.to_string();
         tokio::task::spawn_blocking(move || me.command_sync(&cmd_owned, args)).await?
@@ -791,6 +831,8 @@ impl Engine {
             "notes.folder.delete" => self.cmd_folder_delete(&args),
             "notes.duplicate" => self.cmd_duplicate(&args),
             "notes.graph" => self.cmd_graph(&args),
+            "notes.graph.getPrefs" => self.cmd_graph_get_prefs(&args),
+            "notes.graph.savePrefs" => self.cmd_graph_save_prefs(&args),
             "notes.daily" => self.cmd_daily(&args),
             "notes.rename" => self.cmd_rename(&args),
             "notes.delete" => self.cmd_delete(&args, "user"),
@@ -798,6 +840,19 @@ impl Engine {
             "notes.trash.empty" => self.cmd_trash_empty(&args),
             "notes.toggleCheck" => self.cmd_toggle_check(&args, "user"),
             "notes.search" => self.cmd_search(&args),
+            "notes.pdf.indexText" => self.cmd_pdf_index_text(&args),
+            "notes.anchors" => self.cmd_anchors(&args),
+            "notes.searchBlocks" => self.cmd_search_blocks(&args),
+            "notes.ensureBlockId" => self.cmd_ensure_block_id(&args, "user"),
+            "notes.mentions" => self.cmd_mentions(&args),
+            "notes.resolveEmbed" => self.cmd_resolve_embed(&args),
+            "notes.assetChunk" => self.cmd_asset_chunk(&args),
+            "notes.bookmarks.list" => self.cmd_bookmarks_list(&args),
+            "notes.bookmarks.add" => self.cmd_bookmarks_add(&args),
+            "notes.bookmarks.update" => self.cmd_bookmarks_update(&args),
+            "notes.bookmarks.reorder" => self.cmd_bookmarks_reorder(&args),
+            "notes.bookmarks.remove" => self.cmd_bookmarks_remove(&args),
+            "notes.bookmarks.reimportObsidian" => self.cmd_bookmarks_reimport_obsidian(&args),
             "notes.notebookOutput" => self.cmd_notebook_output(&args),
             "notes.notebook.exportMarkdown" => self.cmd_notebook_export_markdown(&args),
             "notes.uploadAsset" => self.cmd_upload_asset(&args),
@@ -935,6 +990,7 @@ impl Engine {
         }
         self.indexes.write().unwrap().remove(&id);
         self.watcher.remove_vault(&id);
+        self.sync_vault_search_index(&id);
         let mut settings = self.store.get_settings()?;
         let mut settings_dirty = false;
         if settings.active_vault_id.as_deref() == Some(id.as_str()) {
@@ -1079,12 +1135,19 @@ impl Engine {
                 .unwrap_or(notebook::INLINE_OUTPUT_THRESHOLD)
         };
         let include_pending_create = args["includePendingCreate"].as_bool().unwrap_or(false);
+        let include_unlinked_mentions = args["includeUnlinkedMentions"].as_bool().unwrap_or(true);
         let sessions = self.store.links_for_note(&vault.id, &path)?;
         let detail_res = {
             let idx_arc = self.indexes.read().unwrap().get(&vault.id).cloned();
             let empty = VaultIndex::default();
             let idx = idx_arc.as_deref().unwrap_or(&empty);
-            idx.detail_with_options(&vault, &path, sessions, Some(max_inline))
+            idx.detail_with_opts(
+                &vault,
+                &path,
+                sessions,
+                Some(max_inline),
+                include_unlinked_mentions,
+            )
         };
         match detail_res {
             Ok(detail) => Ok(serde_json::to_value(detail)?),
@@ -1187,6 +1250,21 @@ impl Engine {
                 ));
             }
             validated
+        } else if canvas::is_canvas_path(&candidate) {
+            let normalized = canvas::validate_and_normalize_canvas(raw)?;
+            let cycle = {
+                let g = self.indexes.read().unwrap();
+                g.get(&vault.id)
+                    .and_then(|idx| canvas::detect_canvas_cycle(idx, &candidate, &normalized))
+            };
+            if let Some(chain) = cycle {
+                bail!(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "notes.canvasCycle",
+                    format!("Canvas file card cycle detected: {}", chain.join(" -> ")),
+                ));
+            }
+            normalized
         } else {
             if raw.len() > MAX_NOTE_BYTES {
                 bail!(AppError::coded(
@@ -1246,10 +1324,19 @@ impl Engine {
                 Some(_) => false,
                 None => html::is_html_path(title_raw),
             };
+        let is_canvas = !is_nb
+            && !is_html
+            && match requested_kind {
+                Some("canvas") => true,
+                Some(_) => false,
+                None => canvas::is_canvas_path(title_raw),
+            };
         let ext = if is_nb {
             "ipynb"
         } else if is_html {
             "html"
+        } else if is_canvas {
+            "canvas"
         } else {
             "md"
         };
@@ -1257,6 +1344,8 @@ impl Engine {
             notebook::strip_notebook_ext(title_raw)
         } else if is_html {
             html::strip_html_ext(title_raw)
+        } else if is_canvas {
+            canvas::strip_canvas_ext(title_raw)
         } else {
             title_raw
         };
@@ -1341,6 +1430,29 @@ impl Engine {
                 ));
             }
             html_raw
+        } else if is_canvas {
+            let canvas_raw = if let Some(raw_override) = args["raw"].as_str().filter(|s| !s.trim().is_empty()) {
+                canvas::validate_and_normalize_canvas(raw_override)?
+            } else if args["nodes"].is_array() || args["edges"].is_array() {
+                let nodes = args["nodes"].as_array().cloned().unwrap_or_default();
+                let edges = args["edges"].as_array().cloned().unwrap_or_default();
+                canvas::build_canvas_json(&nodes, &edges)?
+            } else {
+                canvas::default_canvas_json()
+            };
+            let cycle = {
+                let g = self.indexes.read().unwrap();
+                g.get(&vault.id)
+                    .and_then(|idx| canvas::detect_canvas_cycle(idx, &candidate, &canvas_raw))
+            };
+            if let Some(chain) = cycle {
+                bail!(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "notes.canvasCycle",
+                    format!("Canvas file card cycle detected: {}", chain.join(" -> ")),
+                ));
+            }
+            canvas_raw
         } else {
             let body = args["body"].as_str().unwrap_or("");
             let mut md_raw = if let Some(raw_override) = args["raw"].as_str() {
@@ -1551,15 +1663,36 @@ impl Engine {
                 let cur_rel = moved_map
                     .get(orig_path.as_str())
                     .map(|s| s.to_string())
-                    .unwrap_or(orig_path);
+                    .unwrap_or_else(|| orig_path.clone());
                 if notebook::is_notebook_path(&cur_rel) || html::is_html_path(&cur_rel) {
+                    continue;
+                }
+                if canvas::is_canvas_path(&cur_rel) {
+                    if let Ok(full_p) = resolve_in_vault(root, &cur_rel, false) {
+                        if let Ok(raw) = std::fs::read_to_string(&full_p) {
+                            if let Some(rewritten) = canvas::rewrite_canvas_links_for_move(
+                                &raw,
+                                &cur_rel,
+                                &from_folder,
+                                &to_folder,
+                                &moved_pairs,
+                            ) {
+                                if atomic_write(&full_p, rewritten.as_bytes()).is_ok() {
+                                    updated_links += 1;
+                                    rewritten_paths.push(cur_rel);
+                                }
+                            }
+                        }
+                    }
                     continue;
                 }
                 if let Ok(full_p) = resolve_in_vault(root, &cur_rel, false) {
                     if let Ok(mut raw) = std::fs::read_to_string(&full_p) {
                         let mut changed = false;
                         for (old_p, new_p) in &moved_pairs {
-                            if let Some(rewritten) = rewrite_wikilinks(&raw, old_p, new_p) {
+                            if let Some(rewritten) =
+                                rewrite_all_links_for_move(&raw, &orig_path, &cur_rel, old_p, new_p)
+                            {
                                 raw = rewritten;
                                 changed = true;
                             }
@@ -1683,13 +1816,117 @@ impl Engine {
             .map(ensure_note_path)
             .transpose()?;
         let depth = args["depth"].as_u64().unwrap_or(1) as usize;
-        let graph = {
-            let idx_arc = self.indexes.read().unwrap().get(&vault.id).cloned();
-            let empty = VaultIndex::default();
-            let idx = idx_arc.as_deref().unwrap_or(&empty);
-            idx.graph(focus.as_deref(), depth)
+        let compact = args["compact"].as_bool().unwrap_or(false);
+        let direction = match args["direction"].as_str().unwrap_or("both") {
+            "in" | "incoming" => GraphDirection::Incoming,
+            "out" | "outgoing" => GraphDirection::Outgoing,
+            _ => GraphDirection::Both,
         };
+        let include_orphans = args["includeOrphans"].as_bool().unwrap_or(true);
+        let include_unresolved = args["includeUnresolved"].as_bool().unwrap_or(false);
+        let include_attachments = args["includeAttachments"].as_bool().unwrap_or(false);
+        let include_sessions = args["includeSessions"].as_bool().unwrap_or(false);
+        let default_limit = if focus.is_some() {
+            160
+        } else if compact {
+            5000
+        } else {
+            160
+        };
+        let max_nodes = args["limit"]
+            .as_u64()
+            .map(|n| n as usize)
+            .unwrap_or(default_limit)
+            .clamp(1, 5000);
+
+        let idx_arc = self.indexes.read().unwrap().get(&vault.id).cloned();
+        let empty = VaultIndex::default();
+        let idx = idx_arc.as_deref().unwrap_or(&empty);
+
+        let mut sessions_by_path: HashMap<String, Vec<NoteSessionLink>> = HashMap::new();
+        if include_sessions {
+            for l in self.store.links_for_vault(&vault.id).unwrap_or_default() {
+                sessions_by_path
+                    .entry(l.rel_path.clone())
+                    .or_default()
+                    .push(l);
+            }
+        }
+
+        let mut allowed_paths: Option<HashSet<String>> = None;
+        if let Some(q) = args["query"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            let sopts = query::SearchOptions {
+                case_sensitive: false,
+                regex_mode: false,
+                limit: 5000,
+            };
+            match query::parse_query(q, &sopts) {
+                Ok(Some(expr)) => {
+                    let res = query::execute_vault_search(
+                        &vault,
+                        idx,
+                        &self.search_db,
+                        &sessions_by_path,
+                        &expr,
+                        &sopts,
+                    );
+                    allowed_paths = Some(res.hits.into_iter().map(|h| h.meta.path).collect());
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    // Never flash all unfiltered vault nodes while the user is typing an invalid regex
+                    allowed_paths = Some(HashSet::new());
+                }
+            }
+        }
+
+        let opts = GraphOptions {
+            focus_path: focus,
+            depth,
+            direction,
+            compact,
+            max_nodes,
+            include_orphans,
+            include_unresolved,
+            include_attachments,
+            include_sessions,
+            allowed_paths,
+        };
+        let graph = idx.graph_with_options(&opts, &sessions_by_path);
         Ok(serde_json::to_value(graph)?)
+    }
+
+    fn cmd_graph_get_prefs(&self, args: &Value) -> Result<Value> {
+        let vault = self.resolve_vault(args["vaultId"].as_str())?;
+        let key = format!("graph_prefs:{}", vault.id);
+        let raw = self.store.get_kv(&key)?;
+        let prefs: Value = raw
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .filter(|v: &Value| v.is_object())
+            .unwrap_or_else(|| json!({}));
+        Ok(json!({ "prefs": prefs }))
+    }
+
+    fn cmd_graph_save_prefs(&self, args: &Value) -> Result<Value> {
+        let vault = self.resolve_vault(args["vaultId"].as_str())?;
+        let prefs = args.get("prefs").filter(|v| v.is_object()).ok_or_else(|| {
+            AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "notes.invalidParams",
+                "prefs must be a JSON object",
+            )
+        })?;
+        let serialized = serde_json::to_string(prefs)?;
+        if serialized.len() > 32 * 1024 {
+            bail!(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "notes.invalidParams",
+                "Graph preferences exceed 32 KiB limit",
+            ));
+        }
+        let key = format!("graph_prefs:{}", vault.id);
+        self.store.set_kv(&key, &serialized)?;
+        Ok(json!({ "ok": true }))
     }
 
     pub(crate) fn cmd_save(&self, args: &Value, actor: &str) -> Result<Value> {
@@ -1702,11 +1939,8 @@ impl Engine {
     fn save_locked(&self, vault: &VaultConfig, args: &Value, actor: &str) -> Result<Value> {
         let path = ensure_note_path(&req_str(args, "path")?)?;
         let is_nb = notebook::is_notebook_path(&path);
-        let max_bytes = if is_nb {
-            notebook::MAX_NOTEBOOK_BYTES
-        } else {
-            MAX_NOTE_BYTES
-        };
+        let is_canvas = canvas::is_canvas_path(&path);
+        let max_bytes = max_bytes_for_note_path(&path);
         let full = resolve_in_vault(Path::new(&vault.root_path), &path, false)?;
         let disk_md = std::fs::metadata(&full).map_err(|_| {
             AppError::coded(
@@ -1812,6 +2046,31 @@ impl Engine {
                 ));
             }
             html_next
+        } else if is_canvas {
+            let canvas_in = args["raw"]
+                .as_str()
+                .or_else(|| args["body"].as_str())
+                .ok_or_else(|| {
+                    AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "notes.nothingToSave",
+                        "Expected raw canvas JSON to save",
+                    )
+                })?;
+            let normalized = canvas::validate_and_normalize_canvas(canvas_in)?;
+            let cycle = {
+                let g = self.indexes.read().unwrap();
+                g.get(&vault.id)
+                    .and_then(|idx| canvas::detect_canvas_cycle(idx, &path, &normalized))
+            };
+            if let Some(chain) = cycle {
+                bail!(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "notes.canvasCycle",
+                    format!("Canvas file card cycle detected: {}", chain.join(" -> ")),
+                ));
+            }
+            normalized
         } else {
             if let Some(props) = args["properties"].as_object() {
                 if let Err(msg) = validate_property_keys(props) {
@@ -1950,7 +2209,11 @@ impl Engine {
         let to_low = to_path.to_ascii_lowercase();
         match from_kind {
             "notebook" => {
-                if to_low.ends_with(".md") || to_low.ends_with(".html") || to_low.ends_with(".htm") {
+                if to_low.ends_with(".md")
+                    || to_low.ends_with(".html")
+                    || to_low.ends_with(".htm")
+                    || to_low.ends_with(".canvas")
+                {
                     bail!(AppError::coded(
                         error_codes::INVALID_PARAMS,
                         "notes.invalidPath",
@@ -1962,7 +2225,7 @@ impl Engine {
                 }
             }
             "html" => {
-                if to_low.ends_with(".md") || to_low.ends_with(".ipynb") {
+                if to_low.ends_with(".md") || to_low.ends_with(".ipynb") || to_low.ends_with(".canvas") {
                     bail!(AppError::coded(
                         error_codes::INVALID_PARAMS,
                         "notes.invalidPath",
@@ -1973,8 +2236,28 @@ impl Engine {
                     to_path.push_str(".html");
                 }
             }
+            "canvas" => {
+                if to_low.ends_with(".md")
+                    || to_low.ends_with(".ipynb")
+                    || to_low.ends_with(".html")
+                    || to_low.ends_with(".htm")
+                {
+                    bail!(AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "notes.invalidPath",
+                        "Cannot change a .canvas extension via rename",
+                    ));
+                }
+                if !to_low.ends_with(".canvas") {
+                    to_path.push_str(".canvas");
+                }
+            }
             _ => {
-                if to_low.ends_with(".ipynb") || to_low.ends_with(".html") || to_low.ends_with(".htm") {
+                if to_low.ends_with(".ipynb")
+                    || to_low.ends_with(".html")
+                    || to_low.ends_with(".htm")
+                    || to_low.ends_with(".canvas")
+                {
                     bail!(AppError::coded(
                         error_codes::INVALID_PARAMS,
                         "notes.invalidPath",
@@ -2103,9 +2386,24 @@ impl Engine {
                 if notebook::is_notebook_path(&cur_rel) || html::is_html_path(&cur_rel) {
                     continue;
                 }
+                if canvas::is_canvas_path(&cur_rel) {
+                    if let Ok(full_p) = resolve_in_vault(root, &cur_rel, false) {
+                        if let Ok(raw) = std::fs::read_to_string(&full_p) {
+                            if let Some(rewritten) =
+                                canvas::rewrite_canvas_links(&raw, &cur_rel, &from_path, &to_path)
+                            {
+                                if atomic_write(&full_p, rewritten.as_bytes()).is_ok() {
+                                    updated_links += 1;
+                                    rewritten_paths.push(cur_rel);
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if let Ok(full_p) = resolve_in_vault(root, &cur_rel, false) {
                     if let Ok(raw) = std::fs::read_to_string(&full_p) {
-                        if let Some(rewritten) = rewrite_wikilinks(&raw, &from_path, &to_path) {
+                        if let Some(rewritten) = rewrite_all_links(&raw, &cur_rel, &from_path, &to_path) {
                             if atomic_write(&full_p, rewritten.as_bytes()).is_ok() {
                                 updated_links += 1;
                                 rewritten_paths.push(cur_rel);
@@ -2140,11 +2438,7 @@ impl Engine {
     fn delete_locked(&self, vault: &VaultConfig, args: &Value, actor: &str) -> Result<Value> {
         let path = ensure_note_path(&req_str(args, "path")?)?;
         let is_nb = notebook::is_notebook_path(&path);
-        let max_bytes = if is_nb {
-            notebook::MAX_NOTEBOOK_BYTES
-        } else {
-            MAX_NOTE_BYTES
-        };
+        let max_bytes = max_bytes_for_note_path(&path);
         let permanent = args["permanent"].as_bool().unwrap_or(false);
         let root = Path::new(&vault.root_path);
         let in_trash = path.split('/').next().is_some_and(|s| s.eq_ignore_ascii_case(".trash"));
@@ -2245,6 +2539,22 @@ impl Engine {
             let stamp = chrono::Local::now().format("%Y%m%d%H%M%S");
             dst_rel = format!("{stem}-restored-{stamp}.{ext}");
             dst = resolve_in_vault(root, &dst_rel, false)?;
+        }
+        if canvas::is_canvas_path(&dst_rel) {
+            if let Ok(raw_canvas) = std::fs::read_to_string(&src) {
+                let cycle = {
+                    let g = self.indexes.read().unwrap();
+                    g.get(&vault.id)
+                        .and_then(|idx| canvas::detect_canvas_cycle(idx, &dst_rel, &raw_canvas))
+                };
+                if let Some(chain) = cycle {
+                    bail!(AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "notes.canvasCycle",
+                        format!("Cannot restore canvas: cyclic reference detected ({})", chain.join(" -> ")),
+                    ));
+                }
+            }
         }
         if let Some(p) = dst.parent() {
             std::fs::create_dir_all(p)?;
@@ -2396,31 +2706,287 @@ impl Engine {
     }
 
     pub(crate) fn cmd_search(&self, args: &Value) -> Result<Value> {
-        let query = args["query"].as_str().unwrap_or("").trim();
-        let limit = args["limit"].as_u64().unwrap_or(30).min(100) as usize;
-        if query.is_empty() {
-            return Ok(json!({ "hits": [] }));
+        let raw_query = args["query"].as_str().unwrap_or("").trim();
+        let limit = args["limit"].as_u64().unwrap_or(50).min(200) as usize;
+        let case_sensitive = args["caseSensitive"].as_bool().unwrap_or(false);
+        let regex_mode = args["regex"].as_bool().unwrap_or(false);
+        if raw_query.is_empty() {
+            return Ok(json!({ "hits": [], "totalNotes": 0, "totalMatches": 0 }));
         }
-        let target_vaults: Vec<VaultConfig> = if let Some(vid) = args["vaultId"].as_str().filter(|s| !s.is_empty()) {
-            vec![self.resolve_vault(Some(vid))?]
-        } else {
-            self.store.list_vaults()?
+        let opts = query::SearchOptions {
+            case_sensitive,
+            regex_mode,
+            limit,
         };
+        let parsed = match query::parse_query(raw_query, &opts) {
+            Ok(Some(expr)) => expr,
+            Ok(None) => return Ok(json!({ "hits": [], "totalNotes": 0, "totalMatches": 0 })),
+            Err(e) => {
+                // Return non-fatal structured query error so interactive search inputs can show bilingual hints
+                let detail = e.downcast_ref::<AppError>().and_then(|ae| ae.detail.clone());
+                let msg = e
+                    .downcast_ref::<AppError>()
+                    .map(|ae| ae.message.clone())
+                    .unwrap_or_else(|| format!("{e:#}"));
+                return Ok(json!({
+                    "hits": [],
+                    "totalNotes": 0,
+                    "totalMatches": 0,
+                    "error": msg,
+                    "errorDetail": detail,
+                }));
+            }
+        };
+        let target_vaults: Vec<VaultConfig> =
+            if let Some(vid) = args["vaultId"].as_str().filter(|s| !s.is_empty()) {
+                vec![self.resolve_vault(Some(vid))?]
+            } else {
+                self.store.list_vaults()?
+            };
+
         let mut all_hits = Vec::new();
-        let g = self.indexes.read().unwrap();
+        let mut total_notes = 0usize;
+        let mut total_matches = 0usize;
         for v in target_vaults {
-            if let Some(idx) = g.get(&v.id) {
+            let idx_arc = {
+                let g = self.indexes.read().unwrap();
+                g.get(&v.id).cloned()
+            };
+            if let Some(idx) = idx_arc {
                 let links = self.store.links_for_vault(&v.id).unwrap_or_default();
                 let mut by_path: HashMap<String, Vec<NoteSessionLink>> = HashMap::new();
                 for l in links {
                     by_path.entry(l.rel_path.clone()).or_default().push(l);
                 }
-                all_hits.extend(idx.search(query, &by_path, limit));
+                let res = query::execute_vault_search(&v, &idx, &self.search_db, &by_path, &parsed, &opts);
+                total_notes += res.total_notes;
+                total_matches += res.total_matches;
+                all_hits.extend(res.hits);
             }
         }
-        all_hits.sort_by(|a, b| b.score.cmp(&a.score).then(b.meta.updated_at.cmp(&a.meta.updated_at)));
-        all_hits.truncate(limit);
-        Ok(json!({ "hits": all_hits }))
+        all_hits.sort_by(|a, b| {
+            b.score
+                .cmp(&a.score)
+                .then(b.meta.updated_at.cmp(&a.meta.updated_at))
+                .then(a.meta.path.cmp(&b.meta.path))
+        });
+        all_hits.truncate(limit.max(1));
+        Ok(json!({
+            "hits": all_hits,
+            "totalNotes": total_notes,
+            "totalMatches": total_matches,
+        }))
+    }
+
+    /// Store per-page extracted text for a PDF asset inside `notes-search.db` (deduplicated by `etag`).
+    pub(crate) fn cmd_pdf_index_text(&self, args: &Value) -> Result<Value> {
+        let vault = self.resolve_vault(args["vaultId"].as_str())?;
+        let rel_path = req_str(args, "relPath")?;
+        let note_path = args["notePath"].as_str();
+        let (canonical_rel, _, _, _, preview_kind, live_etag) =
+            resolve_existing_media_asset(&vault, note_path, &rel_path)?;
+        if preview_kind != "pdf" {
+            bail!(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "notes.unsupportedMedia",
+                "Target asset is not a PDF file",
+            ));
+        }
+        let req_etag = args["etag"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(live_etag.as_str());
+        if self
+            .search_db
+            .is_pdf_indexed(&vault.id, &canonical_rel, req_etag)?
+        {
+            return Ok(json!({ "ok": true, "relPath": canonical_rel, "indexedPages": 0, "cached": true }));
+        }
+        let mut pages: Vec<(usize, String)> = Vec::new();
+        if let Some(arr) = args["pages"].as_array() {
+            for item in arr.iter().take(2000) {
+                let page_num = item["page"].as_u64().unwrap_or(0) as usize;
+                let text = item["text"].as_str().unwrap_or("").to_string();
+                if page_num > 0 && !text.trim().is_empty() {
+                    pages.push((page_num, text));
+                }
+            }
+        }
+        let indexed = self
+            .search_db
+            .index_pdf_pages(&vault.id, &canonical_rel, req_etag, &pages)?;
+        Ok(json!({
+            "ok": true,
+            "relPath": canonical_rel,
+            "indexedPages": indexed,
+            "cached": false,
+        }))
+    }
+
+    /// Return headings, existing `^block-id` anchors, and unindexed block candidates for a note (used by `[[#` / `[[#^` completion).
+    pub(crate) fn cmd_anchors(&self, args: &Value) -> Result<Value> {
+        let vault = self.resolve_vault(args["vaultId"].as_str())?;
+        let raw_path = req_str(args, "path")?;
+        let resolved_path = {
+            let g = self.indexes.read().unwrap();
+            let idx = g.get(&vault.id);
+            if let Some(idx) = idx {
+                if idx.notes.contains_key(&raw_path) {
+                    raw_path.clone()
+                } else {
+                    idx.resolve_wikilink(&raw_path).unwrap_or(raw_path.clone())
+                }
+            } else {
+                raw_path.clone()
+            }
+        };
+        let path = ensure_note_path(&resolved_path)?;
+        if notebook::is_notebook_path(&path) || html::is_html_path(&path) || canvas::is_canvas_path(&path) {
+            let idx_arc = self.indexes.read().unwrap().get(&vault.id).cloned();
+            let headings = idx_arc
+                .and_then(|idx| idx.notes.get(&path).map(|n| n.outline.clone()))
+                .unwrap_or_default();
+            return Ok(json!({
+                "path": path,
+                "headings": headings,
+                "blocks": [],
+                "candidates": [],
+            }));
+        }
+        let (raw, etag) = self.get_raw_file_with_etag(&vault, &path)?;
+        let doc = parse_doc(&raw);
+        let headings = parse_outline(&doc.body, doc.frontmatter_lines);
+        let blocks = parse_blocks(&doc.body, doc.frontmatter_lines);
+        let candidates = extract_anchor_candidates(&doc.body, doc.frontmatter_lines, &blocks);
+        Ok(json!({
+            "path": path,
+            "etag": etag,
+            "headings": headings,
+            "blocks": blocks,
+            "candidates": candidates,
+        }))
+    }
+
+    /// Vault-wide search over indexed `^block-id` blocks (for `[[^^` global block completion).
+    pub(crate) fn cmd_search_blocks(&self, args: &Value) -> Result<Value> {
+        let vault = self.resolve_vault(args["vaultId"].as_str())?;
+        let query = args["query"].as_str().unwrap_or("");
+        let limit = args["limit"].as_u64().unwrap_or(20).min(80) as usize;
+        let hits = {
+            let g = self.indexes.read().unwrap();
+            g.get(&vault.id)
+                .map(|idx| idx.search_blocks(query, limit))
+                .unwrap_or_default()
+        };
+        Ok(json!({ "hits": hits }))
+    }
+
+    /// Ensure a target body line ends with an Obsidian `^block-id` (auto-stamping a 6-char hex ID with undo snapshot).
+    pub(crate) fn cmd_ensure_block_id(&self, args: &Value, actor: &str) -> Result<Value> {
+        let vault = self.resolve_vault(args["vaultId"].as_str())?;
+        let lock = self.vault_write_lock(&vault.id);
+        let _w = lock.lock().unwrap();
+        let path = ensure_markdown_path(&req_str(args, "path")?)?;
+        let line = args["line"].as_u64().unwrap_or(0) as usize;
+        if line == 0 {
+            bail!(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "notes.invalidParams",
+                "Line number must be >= 1",
+            ));
+        }
+        let (disk_raw, disk_etag) = self.get_raw_file_with_etag(&vault, &path)?;
+        if let Some(expected) = args["expectedEtag"].as_str().filter(|s| !s.is_empty()) {
+            if expected != disk_etag {
+                return Err(AppError::coded(
+                    error_codes::CONFLICT,
+                    "notes.conflict",
+                    "Note was modified externally on disk",
+                )
+                .param("diskEtag", disk_etag)
+                .into());
+            }
+        }
+        let Some((updated_raw, block_id)) = append_block_id_to_line(&disk_raw, line) else {
+            bail!(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "notes.invalidParams",
+                format!("Cannot attach a block ID to line {line}"),
+            ));
+        };
+        if updated_raw == disk_raw {
+            return Ok(json!({
+                "path": path,
+                "blockId": block_id,
+                "line": line,
+                "etag": disk_etag,
+                "changed": false,
+            }));
+        }
+        let full = resolve_in_vault(Path::new(&vault.root_path), &path, false)?;
+        atomic_write(&full, updated_raw.as_bytes())?;
+        let undo_id = uuid::Uuid::new_v4().to_string();
+        let _ = self.store.push_history(&HistoryEntry {
+            undo_id: undo_id.clone(),
+            vault_id: vault.id.clone(),
+            kind: "overwrite".into(),
+            rel_path: path.clone(),
+            from_path: None,
+            before_raw: Some(disk_raw),
+            after_raw: Some(updated_raw),
+            asset_rel_path: None,
+            before_asset_base64: None,
+            after_asset_base64: None,
+            actor: actor.to_string(),
+            created_at: now_ms(),
+        });
+        self.refresh_vault_paths(&vault, &[path.as_str()])?;
+        let (_, new_etag) = self.get_raw_file_with_etag(&vault, &path)?;
+        self.emit_changed("note", Some(&vault.id), Some(&path));
+        Ok(json!({
+            "path": path,
+            "blockId": block_id,
+            "line": line,
+            "etag": new_etag,
+            "undoId": undo_id,
+            "changed": true,
+        }))
+    }
+
+    /// Lazy-loaded backlinks, incoming unlinked mentions (with alias matching), and Aho-Corasick outgoing unlinked mentions.
+    pub(crate) fn cmd_mentions(&self, args: &Value) -> Result<Value> {
+        let vault = self.resolve_vault(args["vaultId"].as_str())?;
+        let path = ensure_note_path(&req_str(args, "path")?)?;
+        let is_md = !notebook::is_notebook_path(&path) && !html::is_html_path(&path) && !canvas::is_canvas_path(&path);
+        let disk_body = if is_md {
+            self.get_raw_file_with_etag(&vault, &path).ok().map(|(raw, _)| {
+                let doc = parse_doc(&raw);
+                (doc.body, doc.frontmatter_lines)
+            })
+        } else {
+            None
+        };
+        let g = self.indexes.read().unwrap();
+        let empty = VaultIndex::default();
+        let idx = g.get(&vault.id).map(|v| v.as_ref()).unwrap_or(&empty);
+        let backlinks = idx.get_backlinks(&path);
+        let title = idx
+            .notes
+            .get(&path)
+            .map(|n| n.meta.title.clone())
+            .unwrap_or_else(|| strip_note_ext(path.rsplit('/').next().unwrap_or(&path)).to_string());
+        let unlinked_mentions = idx.unlinked_mentions(&path, &title);
+        let outgoing_unlinked_mentions = match disk_body {
+            Some((body, fm_lines)) => idx.outgoing_unlinked_mentions(&path, &body, fm_lines),
+            None => Vec::new(),
+        };
+        Ok(json!({
+            "path": path,
+            "backlinks": backlinks,
+            "unlinkedMentions": unlinked_mentions,
+            "outgoingUnlinkedMentions": outgoing_unlinked_mentions,
+        }))
     }
 
     fn cmd_notebook_output(&self, args: &Value) -> Result<Value> {
@@ -2503,12 +3069,12 @@ impl Engine {
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(b64.trim())
             .map_err(|e| AppError::coded(error_codes::INVALID_PARAMS, "notes.invalidBase64", format!("Invalid base64: {e}")))?;
-        let (rel_path, mime_type, overwritten) = if let Some(existing) = overwrite_path {
+        let (rel_path, mime_type, media_kind, overwritten) = if let Some(existing) = overwrite_path {
             let (rp, mt) = overwrite_image_asset(&vault, note_path, existing, &bytes)?;
-            (rp, mt, true)
+            (rp, mt, "image", true)
         } else {
-            let (rp, mt) = save_image_asset(&vault, filename, &bytes)?;
-            (rp, mt, false)
+            let (rp, mt, kind) = save_media_asset(&vault, filename, &bytes)?;
+            (rp, mt, kind, false)
         };
         let default_alt = if rel_path.to_ascii_lowercase().ends_with(".excalidraw.png") {
             "Whiteboard"
@@ -2522,10 +3088,16 @@ impl Engine {
         if overwritten {
             self.emit_changed("asset", Some(&vault.id), Some(&rel_path));
         }
+        let markdown = if media_kind == "image" {
+            format!("![{alt}]({rel_path})")
+        } else {
+            format!("![[{rel_path}]]")
+        };
         Ok(json!({
             "relPath": rel_path,
             "mimeType": mime_type,
-            "markdown": format!("![{alt}]({rel_path})"),
+            "kind": media_kind,
+            "markdown": markdown,
             "overwritten": overwritten,
         }))
     }
@@ -2534,13 +3106,283 @@ impl Engine {
         let vault = self.resolve_vault(args["vaultId"].as_str())?;
         let rel = req_str(args, "relPath")?;
         let note_path = args["notePath"].as_str();
-        let (bytes, mime) = read_image_asset(&vault, note_path, &rel)?;
+        let (bytes, mime) = match read_image_asset(&vault, note_path, &rel) {
+            Ok(res) => res,
+            Err(_) if rel.trim().to_ascii_lowercase().ends_with(".svg") => {
+                let (_, full, size_bytes, mime, kind, _) =
+                    resolve_existing_media_asset(&vault, note_path, &rel)?;
+                if kind != "image" || size_bytes > MAX_SVG_ASSET_BYTES {
+                    bail!(AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "notes.unsupportedImage",
+                        "Unsupported SVG asset",
+                    ));
+                }
+                (std::fs::read(&full)?, mime)
+            }
+            Err(e) => return Err(e),
+        };
         let data_b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
         Ok(json!({
             "mimeType": mime,
             "dataBase64": data_b64,
             "dataUrl": format!("data:{mime};base64,{data_b64}"),
         }))
+    }
+
+    /// Resolve one or a batch of Obsidian `![[...]]` transclusions / media embeds with cycle detection.
+    pub(crate) fn cmd_resolve_embed(&self, args: &Value) -> Result<Value> {
+        let vault = self.resolve_vault(args["vaultId"].as_str())?;
+        let source_path = args["sourcePath"].as_str().or_else(|| args["notePath"].as_str());
+        let ancestors: Vec<String> = args["ancestors"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let max_bytes = args["maxBytes"]
+            .as_u64()
+            .map(|n| n as usize)
+            .unwrap_or(embed::MAX_EMBED_BYTES);
+
+        let idx_arc = self.indexes.read().unwrap().get(&vault.id).cloned();
+        let empty = VaultIndex::default();
+        let idx = idx_arc.as_deref().unwrap_or(&empty);
+
+        if let Some(targets) = args["targets"].as_array() {
+            let mut items = Vec::with_capacity(targets.len().min(64));
+            for t in targets.iter().take(64) {
+                let raw = t.as_str().unwrap_or("");
+                items.push(embed::resolve_embed(
+                    &vault,
+                    idx,
+                    source_path,
+                    raw,
+                    &ancestors,
+                    max_bytes,
+                ));
+            }
+            return Ok(json!({ "items": items }));
+        }
+
+        let target = req_str(args, "target")?;
+        let item = embed::resolve_embed(&vault, idx, source_path, &target, &ancestors, max_bytes);
+        Ok(serde_json::to_value(item)?)
+    }
+
+    /// Resolve a vault media asset (image / SVG / PDF / audio / video up to 50 MiB) and issue a local
+    /// `preview.file` HTTP 206 streaming token via ClientHub (never leaking raw desktop paths).
+    async fn cmd_asset_stream(self: &Arc<Self>, args: Value) -> Result<Value> {
+        let me = self.clone();
+        let want_http_stream = args["httpStream"].as_bool() == Some(true);
+        let (canonical_rel, full_path, size_bytes, mime_type, kind, etag) =
+            tokio::task::spawn_blocking(move || -> Result<_> {
+                let vault = me.resolve_vault(args["vaultId"].as_str())?;
+                let rel = req_str(&args, "relPath")?;
+                let note_path = args["notePath"].as_str();
+                resolve_existing_media_asset(&vault, note_path, &rel)
+            })
+            .await??;
+
+        let preview_name = canonical_rel
+            .rsplit('/')
+            .next()
+            .unwrap_or(&canonical_rel)
+            .to_string();
+
+        // Issue a single-file streaming preview token on the local host when available (HTTP 206 Range).
+        // Remote callers ignore the desktop-local token and fall back to chunked `notes.assetChunk`.
+        let preview_res = self
+            .hub
+            .call(
+                "preview.file",
+                json!({
+                    "id": "local",
+                    "path": full_path.to_string_lossy(),
+                    "kind": kind,
+                    "httpStream": want_http_stream && (kind == "video" || kind == "audio"),
+                }),
+            )
+            .await
+            .ok();
+
+        let preview_token = preview_res
+            .as_ref()
+            .and_then(|v| v["token"].as_str())
+            .map(str::to_string);
+        let http_base = preview_res
+            .as_ref()
+            .and_then(|v| v["httpBase"].as_str())
+            .map(str::to_string);
+
+        Ok(json!({
+            "relPath": canonical_rel,
+            "mimeType": mime_type,
+            "kind": kind,
+            "sizeBytes": size_bytes,
+            "etag": etag,
+            "previewName": preview_name,
+            "previewToken": preview_token,
+            "httpBase": http_base,
+        }))
+    }
+
+    /// Chunked binary asset read (`<= 1 MiB` per call) so remote relay clients (4 MiB WS limit) can stream
+    /// large PDF, audio, and video assets without ever blowing up WebSocket message caps.
+    fn cmd_asset_chunk(&self, args: &Value) -> Result<Value> {
+        let vault = self.resolve_vault(args["vaultId"].as_str())?;
+        let rel = req_str(args, "relPath")?;
+        let note_path = args["notePath"].as_str();
+        let offset = args["offset"].as_u64().unwrap_or(0);
+        let length = args["length"]
+            .as_u64()
+            .map(|n| (n as usize).clamp(1, MAX_ASSET_CHUNK_BYTES))
+            .unwrap_or(MAX_ASSET_CHUNK_BYTES);
+
+        let (canonical_rel, full_path, _, mime_type, kind, etag) =
+            resolve_existing_media_asset(&vault, note_path, &rel)?;
+        let (bytes, total_size, eof) = read_asset_chunk(&full_path, offset, length)?;
+        let data_b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        Ok(json!({
+            "relPath": canonical_rel,
+            "mimeType": mime_type,
+            "kind": kind,
+            "offset": offset,
+            "length": bytes.len(),
+            "totalSize": total_size,
+            "eof": eof,
+            "etag": etag,
+            "dataBase64": data_b64,
+        }))
+    }
+
+    fn cmd_bookmarks_list(&self, args: &Value) -> Result<Value> {
+        let vault = self.resolve_vault(args["vaultId"].as_str())?;
+        let _ = self.store.import_obsidian_bookmarks_if_needed(
+            &vault.id,
+            Path::new(&vault.root_path),
+            false,
+        );
+        let bookmarks = self.store.list_bookmarks(&vault.id)?;
+        Ok(json!({ "vaultId": vault.id, "bookmarks": bookmarks }))
+    }
+
+    fn cmd_bookmarks_add(&self, args: &Value) -> Result<Value> {
+        let vault = self.resolve_vault(args["vaultId"].as_str())?;
+        let kind = req_str(args, "kind")?;
+        if !matches!(kind.as_str(), "file" | "heading" | "block" | "search" | "folder" | "group") {
+            bail!(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "notes.invalidParams",
+                format!("Unsupported bookmark kind: {kind}"),
+            ));
+        }
+        let parent_id = args["parentId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let path = match args["path"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p) if kind == "folder" => Some(normalize_folder(p)?),
+            Some(p) => Some(normalize_rel_path(p)?),
+            None => None,
+        };
+        let subpath = args["subpath"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let query = args["query"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let raw_title = args["title"].as_str().map(str::trim).unwrap_or("");
+        let title = if !raw_title.is_empty() {
+            raw_title.to_string()
+        } else if let Some(ref p) = path {
+            strip_note_ext(p.rsplit('/').next().unwrap_or(p)).to_string()
+        } else if let Some(ref q) = query {
+            q.clone()
+        } else {
+            "Bookmark".to_string()
+        };
+        let explicit_order = args["sortOrder"].as_i64();
+        let bm = NoteBookmark {
+            id: format!("bm-{}", &uuid::Uuid::new_v4().to_string()[..10]),
+            vault_id: vault.id.clone(),
+            parent_id,
+            kind,
+            title,
+            path,
+            subpath,
+            query,
+            sort_order: explicit_order.unwrap_or(0),
+            created_at: now_ms(),
+        };
+        let saved = self.store.add_bookmark(&bm, explicit_order)?;
+        self.emit_changed("bookmarks", Some(&vault.id), None);
+        Ok(json!({ "bookmark": saved }))
+    }
+
+    fn cmd_bookmarks_update(&self, args: &Value) -> Result<Value> {
+        let vault = self.resolve_vault(args["vaultId"].as_str())?;
+        let id = req_str(args, "id")?;
+        let title = args["title"].as_str().map(str::trim).filter(|s| !s.is_empty());
+        let parent_id = if args.get("parentId").is_some() {
+            Some(args["parentId"].as_str().map(str::trim).filter(|s| !s.is_empty()))
+        } else {
+            None
+        };
+        let query = args["query"].as_str().map(str::trim).filter(|s| !s.is_empty());
+        let updated = self.store.update_bookmark(&vault.id, &id, title, parent_id, query)?;
+        if updated {
+            self.emit_changed("bookmarks", Some(&vault.id), None);
+        }
+        Ok(json!({ "updated": updated }))
+    }
+
+    fn cmd_bookmarks_reorder(&self, args: &Value) -> Result<Value> {
+        let vault = self.resolve_vault(args["vaultId"].as_str())?;
+        let ordered_ids: Vec<String> = args["orderedIds"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let parent_id = args["parentId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        self.store.reorder_bookmarks(&vault.id, &ordered_ids, parent_id)?;
+        self.emit_changed("bookmarks", Some(&vault.id), None);
+        Ok(json!({ "ok": true }))
+    }
+
+    fn cmd_bookmarks_remove(&self, args: &Value) -> Result<Value> {
+        let vault = self.resolve_vault(args["vaultId"].as_str())?;
+        let id = req_str(args, "id")?;
+        let removed = self.store.remove_bookmark(&vault.id, &id)?;
+        if removed {
+            self.emit_changed("bookmarks", Some(&vault.id), None);
+        }
+        Ok(json!({ "removed": removed }))
+    }
+
+    fn cmd_bookmarks_reimport_obsidian(&self, args: &Value) -> Result<Value> {
+        let vault = self.resolve_vault(args["vaultId"].as_str())?;
+        let imported = self.store.import_obsidian_bookmarks_if_needed(
+            &vault.id,
+            Path::new(&vault.root_path),
+            true,
+        )?;
+        let bookmarks = self.store.list_bookmarks(&vault.id)?;
+        self.emit_changed("bookmarks", Some(&vault.id), None);
+        Ok(json!({ "imported": imported, "bookmarks": bookmarks }))
     }
 
     fn cmd_board_render_result(&self, args: &Value) -> Result<Value> {
@@ -2887,6 +3729,21 @@ impl Engine {
                     } else {
                         format!("HTML ({})", indexed.meta.title)
                     }
+                } else if canvas::is_canvas_path(&rel_path) {
+                    let indexed = canvas::index_canvas_from_raw_with_times(
+                        &vault.id,
+                        &rel_path,
+                        &before,
+                        before.len() as u64,
+                        e.created_at,
+                        e.created_at,
+                        false,
+                    );
+                    if !indexed.meta.excerpt.is_empty() {
+                        indexed.meta.excerpt
+                    } else {
+                        format!("Canvas ({})", indexed.meta.title)
+                    }
                 } else {
                     let (_, body, _, _) = split_frontmatter(&before);
                     body.lines()
@@ -2937,6 +3794,21 @@ impl Engine {
         let prev_disk = std::fs::read_to_string(&full).ok();
         let restored_raw = if is_nb {
             notebook::restore_history_snapshot(&target_raw, prev_disk.as_deref())?
+        } else if canvas::is_canvas_path(&rel_path) {
+            let normalized = canvas::validate_and_normalize_canvas(&target_raw)?;
+            let cycle = {
+                let g = self.indexes.read().unwrap();
+                g.get(&vault.id)
+                    .and_then(|idx| canvas::detect_canvas_cycle(idx, &rel_path, &normalized))
+            };
+            if let Some(chain) = cycle {
+                bail!(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "notes.canvasCycle",
+                    format!("Cannot restore canvas snapshot: cyclic reference detected ({})", chain.join(" -> ")),
+                ));
+            }
+            normalized
         } else {
             target_raw
         };
@@ -3120,6 +3992,21 @@ impl Engine {
                 if let Some(prev) = entry.before_raw {
                     let restored = if is_nb {
                         notebook::restore_history_snapshot(&prev, cur_opt.as_deref())?
+                    } else if canvas::is_canvas_path(&rel_path) {
+                        let normalized = canvas::validate_and_normalize_canvas(&prev)?;
+                        let cycle = {
+                            let g = self.indexes.read().unwrap();
+                            g.get(&vault.id)
+                                .and_then(|idx| canvas::detect_canvas_cycle(idx, &rel_path, &normalized))
+                        };
+                        if let Some(chain) = cycle {
+                            bail!(AppError::coded(
+                                error_codes::INVALID_PARAMS,
+                                "notes.canvasCycle",
+                                format!("Cannot undo canvas edit: cyclic reference detected ({})", chain.join(" -> ")),
+                            ));
+                        }
+                        normalized
                     } else {
                         prev
                     };
@@ -3133,6 +4020,29 @@ impl Engine {
                         "notes.undoConflict",
                         "A note already exists at the original path",
                     ));
+                }
+                if canvas::is_canvas_path(&rel_path) {
+                    let candidate_raw = entry
+                        .from_path
+                        .as_deref()
+                        .filter(|p| p.starts_with(".trash/"))
+                        .and_then(|tp| resolve_in_vault(root, tp, true).ok())
+                        .and_then(|tf| std::fs::read_to_string(tf).ok())
+                        .or_else(|| entry.before_raw.clone());
+                    if let Some(raw_c) = candidate_raw {
+                        let cycle = {
+                            let g = self.indexes.read().unwrap();
+                            g.get(&vault.id)
+                                .and_then(|idx| canvas::detect_canvas_cycle(idx, &rel_path, &raw_c))
+                        };
+                        if let Some(chain) = cycle {
+                            bail!(AppError::coded(
+                                error_codes::INVALID_PARAMS,
+                                "notes.canvasCycle",
+                                format!("Cannot undo canvas delete: cyclic reference detected ({})", chain.join(" -> ")),
+                            ));
+                        }
+                    }
                 }
                 // Prefer moving the lossless trashed file back when still present (preserves large notebook outputs)
                 let mut restored_from_trash = false;
@@ -3371,6 +4281,21 @@ impl Engine {
                         ));
                     }
                     rehydrated
+                } else if canvas::is_canvas_path(&target_rel) {
+                    let normalized = canvas::validate_and_normalize_canvas(raw)?;
+                    let cycle = {
+                        let g = self.indexes.read().unwrap();
+                        g.get(&vault.id)
+                            .and_then(|idx| canvas::detect_canvas_cycle(idx, &target_rel, &normalized))
+                    };
+                    if let Some(chain) = cycle {
+                        bail!(AppError::coded(
+                            error_codes::INVALID_PARAMS,
+                            "notes.canvasCycle",
+                            format!("Canvas file card cycle detected: {}", chain.join(" -> ")),
+                        ));
+                    }
+                    normalized
                 } else {
                     if raw.len() > MAX_NOTE_BYTES {
                         bail!(AppError::coded(
@@ -3588,7 +4513,7 @@ impl Engine {
         let idx_arc = self.indexes.read().unwrap().get(&vault.id).cloned();
         let empty = VaultIndex::default();
         let idx = idx_arc.as_deref().unwrap_or(&empty);
-        idx.detail(vault, rel_path, sessions)
+        idx.detail_with_opts(vault, rel_path, sessions, None, false)
     }
 
     pub(crate) fn read_linked_note_summaries(&self, vault: &VaultConfig, outlinks: &[crate::types::OutlinkRef]) -> Vec<Value> {
@@ -3628,11 +4553,8 @@ impl Engine {
     pub(crate) fn get_raw_file_with_etag(&self, vault: &VaultConfig, rel_path: &str) -> Result<(String, String)> {
         let clean = ensure_note_path(rel_path)?;
         let is_nb = notebook::is_notebook_path(&clean);
-        let max_bytes = if is_nb {
-            notebook::MAX_NOTEBOOK_BYTES
-        } else {
-            MAX_NOTE_BYTES
-        };
+        let is_canvas = canvas::is_canvas_path(&clean);
+        let max_bytes = max_bytes_for_note_path(&clean);
         let full = resolve_in_vault(Path::new(&vault.root_path), &clean, false)?;
         let md = std::fs::metadata(&full).map_err(|_| {
             AppError::coded(
@@ -3654,6 +4576,8 @@ impl Engine {
                 if is_nb { "notes.notebookTooLarge" } else { "notes.tooLarge" },
                 if is_nb {
                     "Notebook exceeds 20 MiB size limit"
+                } else if is_canvas {
+                    "Canvas exceeds 5 MiB size limit"
                 } else {
                     "Note exceeds 2 MiB size limit"
                 },
@@ -3673,12 +4597,7 @@ impl Engine {
 
     pub(crate) fn parse_meta_for_path(&self, vault: &VaultConfig, rel_path: &str) -> Option<NoteMeta> {
         let clean = ensure_note_path(rel_path).ok()?;
-        let is_nb = notebook::is_notebook_path(&clean);
-        let max_bytes = if is_nb {
-            notebook::MAX_NOTEBOOK_BYTES
-        } else {
-            MAX_NOTE_BYTES
-        };
+        let max_bytes = max_bytes_for_note_path(&clean);
         let full = resolve_in_vault(Path::new(&vault.root_path), &clean, false).ok()?;
         let md = std::fs::metadata(&full).ok()?;
         if !md.is_file() || md.len() as usize > max_bytes {

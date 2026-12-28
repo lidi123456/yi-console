@@ -82,6 +82,31 @@ const MAX_HISTORY = 50;
 const MAX_CLOSED = 20;
 const DRAFT_PREFIX = '__draft__:';
 
+/** Virtual workspace tab path for the full-pane Global Relation Graph (never hits disk or `notes.get`). */
+export const GRAPH_TAB_PATH = '__graph__';
+
+/** Virtual workspace tab prefix for full interactive PDF viewer tabs (`__pdf__:<relPath>`). */
+export const PDF_TAB_PREFIX = '__pdf__:';
+
+export function makePdfTabPath(relPath: string): string {
+  const clean = relPath.trim().replace(/^\/+/, '');
+  return `${PDF_TAB_PREFIX}${clean}`;
+}
+
+export function parsePdfTabPath(path: string | null | undefined): string | null {
+  if (!path || !path.startsWith(PDF_TAB_PREFIX)) return null;
+  const rel = path.slice(PDF_TAB_PREFIX.length).trim();
+  return rel || null;
+}
+
+export function isPdfVirtualTab(path: string | null | undefined): boolean {
+  return parsePdfTabPath(path) !== null;
+}
+
+export function isVirtualNoteTab(path: string | null | undefined): boolean {
+  return path === GRAPH_TAB_PATH || isPdfVirtualTab(path);
+}
+
 export function emptyHistory(): NoteHistoryStack {
   return { back: [], forward: [] };
 }
@@ -97,7 +122,12 @@ export function openNoteTab(
   if (tabs.some((t) => t.path === clean)) return [...tabs];
 
   const next = [...tabs];
-  if (opts?.inNewTab === false && opts?.currentPath && !opts.currentPath.startsWith(DRAFT_PREFIX)) {
+  if (
+    opts?.inNewTab === false &&
+    opts?.currentPath &&
+    !opts.currentPath.startsWith(DRAFT_PREFIX) &&
+    !isVirtualNoteTab(opts.currentPath)
+  ) {
     const idx = next.findIndex((t) => t.path === opts.currentPath && !t.pinned);
     if (idx >= 0) {
       next[idx] = { path: clean };
@@ -105,9 +135,11 @@ export function openNoteTab(
     }
   }
   next.push({ path: clean });
-  // Trim oldest unpinned non-draft tab if exceeding MAX_TABS
+  // Trim oldest unpinned non-draft/non-virtual tab if exceeding MAX_TABS
   if (next.length > MAX_TABS) {
-    const dropIdx = next.findIndex((t) => !t.pinned && !t.path.startsWith(DRAFT_PREFIX) && t.path !== clean);
+    const dropIdx = next.findIndex(
+      (t) => !t.pinned && !t.path.startsWith(DRAFT_PREFIX) && !isVirtualNoteTab(t.path) && t.path !== clean,
+    );
     if (dropIdx >= 0) next.splice(dropIdx, 1);
   }
   return next;
@@ -137,9 +169,10 @@ export function closeNoteTab(
     if (nextTabs.length === 0) nextActive = null;
     else nextActive = nextTabs[Math.min(idx, nextTabs.length - 1)].path;
   }
-  const nextClosed = targetPath.startsWith(DRAFT_PREFIX)
-    ? [...closedStack]
-    : [targetPath, ...closedStack.filter((p) => p !== targetPath)].slice(0, MAX_CLOSED);
+  const nextClosed =
+    targetPath.startsWith(DRAFT_PREFIX) || isVirtualNoteTab(targetPath)
+      ? [...closedStack]
+      : [targetPath, ...closedStack.filter((p) => p !== targetPath)].slice(0, MAX_CLOSED);
   return { tabs: nextTabs, activePath: nextActive, closedStack: nextClosed };
 }
 
@@ -200,14 +233,19 @@ export function stepHistoryForward(
   return { target, stack: { back, forward } };
 }
 
-/** Rewrite a single note path or every note under a renamed folder across tabs and history. */
+/** Rewrite a single note/PDF path or every note/PDF under a renamed folder across tabs and history. */
 export function mapPathOnRename(path: string, fromPath: string, toPath: string, isFolder = false): string {
+  const pdfRel = parsePdfTabPath(path);
+  const inner = pdfRel ?? path;
+  let mapped: string;
   if (!isFolder) {
-    return path === fromPath ? toPath : path;
+    mapped = inner === fromPath ? toPath : inner;
+  } else {
+    const fromPrefix = `${fromPath.replace(/^\/+|\/+$/g, '')}/`;
+    const toPrefix = `${toPath.replace(/^\/+|\/+$/g, '')}/`;
+    mapped = inner.startsWith(fromPrefix) ? `${toPrefix}${inner.slice(fromPrefix.length)}` : inner;
   }
-  const fromPrefix = `${fromPath.replace(/^\/+|\/+$/g, '')}/`;
-  const toPrefix = `${toPath.replace(/^\/+|\/+$/g, '')}/`;
-  return path.startsWith(fromPrefix) ? `${toPrefix}${path.slice(fromPrefix.length)}` : path;
+  return pdfRel !== null ? makePdfTabPath(mapped) : mapped;
 }
 
 export function rewriteTabsOnRename(
@@ -244,7 +282,8 @@ export function isTrashNotePath(path: string | null | undefined): boolean {
 }
 
 function matchesDeletedPath(path: string, deletedPath: string, isFolder = false): boolean {
-  return isFolder ? path.startsWith(`${deletedPath.replace(/^\/+|\/+$/g, '')}/`) : path === deletedPath;
+  const inner = parsePdfTabPath(path) ?? path;
+  return isFolder ? inner.startsWith(`${deletedPath.replace(/^\/+|\/+$/g, '')}/`) : inner === deletedPath;
 }
 
 export function pruneTabsOnDelete(
@@ -443,7 +482,7 @@ export function planInlineNoteRename(params: {
   curPath: string;
   curFolder: string;
   curTitle: string;
-  docKind: 'markdown' | 'notebook' | 'html';
+  docKind: 'markdown' | 'notebook' | 'html' | 'canvas';
   hasMarkdownFrontmatterTitle: boolean;
 }): InlineRenamePlan {
   const { rawInput, curPath, curFolder, curTitle, docKind, hasMarkdownFrontmatterTitle } = params;
@@ -459,7 +498,9 @@ export function planInlineNoteRename(params: {
       ? clean.replace(/\.ipynb$/i, '').trim()
       : docKind === 'html'
         ? clean.replace(/\.html?$/i, '').trim()
-        : clean.replace(/\.md$/i, '').trim();
+        : docKind === 'canvas'
+          ? clean.replace(/\.canvas$/i, '').trim()
+          : clean.replace(/\.md$/i, '').trim();
   if (!stripped) return { kind: 'noop' };
 
   const safeStem = stripped
@@ -477,10 +518,12 @@ export function planInlineNoteRename(params: {
         ? /\.htm$/i.test(curPath)
           ? '.htm'
           : '.html'
-        : '.md';
+        : docKind === 'canvas'
+          ? '.canvas'
+          : '.md';
   const toPath = curFolder ? `${curFolder}/${safeStem}${ext}` : `${safeStem}${ext}`;
 
-  if (toPath === curPath && (docKind === 'markdown' || stripped === curTitle)) {
+  if (toPath === curPath && (docKind === 'markdown' || docKind === 'canvas' || stripped === curTitle)) {
     return { kind: 'noop' };
   }
 

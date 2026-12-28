@@ -214,5 +214,6 @@
   "artifactCardCreated": "已创建笔记",
   "artifactCardUpdated": "已更新笔记",
   "artifactCardNotebook": "Notebook",
-  "artifactCardHtml": "HTML"
+  "artifactCardHtml": "HTML",
+  "artifactCardCanvas": "画布"
 }

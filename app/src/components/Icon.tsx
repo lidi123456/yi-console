@@ -168,11 +168,12 @@ export function sideSessionIcon(isReview: boolean): IconName {
   return isReview ? 'aiReview' : 'sideChat';
 }
 
-/** Shared icon selector for Notes files/artifacts (.ipynb -> code, .html -> globe, else note). */
+/** Shared icon selector for Notes files/artifacts (.ipynb -> code, .html -> globe, .canvas -> layers, else note). */
 export function noteAssetIcon(path?: string | null): IconName {
   if (!path) return 'note';
   if (path.toLowerCase().endsWith('.ipynb')) return 'code';
   if (/\.html?$/i.test(path)) return 'globe';
+  if (/\.canvas$/i.test(path)) return 'layers';
   return 'note';
 }
 

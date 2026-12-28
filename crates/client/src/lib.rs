@@ -10,6 +10,7 @@ pub mod hosts;
 pub mod ipc_bridge;
 pub mod localbin;
 pub mod localipc;
+pub mod pdf_shell;
 pub mod preview;
 pub mod preview_http;
 pub mod rpc;

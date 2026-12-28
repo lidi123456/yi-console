@@ -215,5 +215,6 @@
   "artifactCardCreated": "Created note",
   "artifactCardUpdated": "Updated note",
   "artifactCardNotebook": "Notebook",
-  "artifactCardHtml": "HTML"
+  "artifactCardHtml": "HTML",
+  "artifactCardCanvas": "Canvas"
 }

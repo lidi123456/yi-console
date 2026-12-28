@@ -2,6 +2,7 @@ import type { MouseEvent as ReactMouseEvent } from 'react';
 import { writeClipboard } from '../../../clipboard';
 import { getT } from '../../../i18n';
 import {
+  buildNoteDeepLink,
   notesCall,
   setNotesSource,
   type NoteDetail,
@@ -26,6 +27,7 @@ export function openNewItemMenu(
     onInstantCreate: () => void;
     onCreateNotebook: () => void;
     onCreateHtml: () => void;
+    onCreateCanvas?: () => void;
     onCreateFolder?: () => void;
     anchorBottom?: boolean;
   },
@@ -40,6 +42,7 @@ export function openNewItemMenu(
     { label: t('newMarkdownNote'), icon: 'note', run: opts.onInstantCreate },
     { label: t('newNotebook'), icon: 'code', run: opts.onCreateNotebook },
     { label: t('newHtml'), icon: 'globe', run: opts.onCreateHtml },
+    ...(opts.onCreateCanvas ? [{ label: t('newCanvas'), icon: 'layers', run: opts.onCreateCanvas }] : []),
     ...(opts.onCreateFolder ? ['-' as const, { label: t('newFolder'), icon: 'new-folder', run: opts.onCreateFolder }] : []),
   ]);
 }
@@ -162,6 +165,8 @@ export function openNoteItemContextMenu(
     onMoveNote: (fromPath: string, targetFolder: string) => Promise<void>;
     onCreateFolder: (parentFolder: string) => Promise<string | null>;
     onDispatchNote: (meta: NoteMeta) => void;
+    isBookmarked?: boolean;
+    onToggleBookmark?: (meta: NoteMeta) => void;
   },
 ) {
   const pos = { clientX: e.clientX, clientY: e.clientY };
@@ -186,6 +191,15 @@ export function openNoteItemContextMenu(
           opts.src,
         ),
     },
+    ...(opts.onToggleBookmark
+      ? [
+          {
+            label: opts.isBookmarked ? t('bookmarkRemove') : t('bookmarkAdd'),
+            icon: 'star',
+            run: () => opts.onToggleBookmark?.(n),
+          },
+        ]
+      : []),
     { label: t('renameNote'), icon: 'edit', run: () => opts.onRenameNote(n) },
     { label: t('duplicateNote'), icon: 'copy', run: () => opts.onDuplicateNote(n) },
     {
@@ -204,8 +218,18 @@ export function openNoteItemContextMenu(
       run: () => void writeClipboard(`[[${n.title}]]`).then(() => toast(t('copiedText'))),
     },
     {
-      label: t('copyPath'),
+      label: t('copyEmbedLink'),
       icon: 'file',
+      run: () => void writeClipboard(`![[${n.title}]]`).then(() => toast(t('copiedText'))),
+    },
+    {
+      label: t('copyNoteUrl'),
+      icon: 'globe',
+      run: () => void writeClipboard(buildNoteDeepLink(opts.vaultId, n.path)).then(() => toast(t('copiedText'))),
+    },
+    {
+      label: t('copyPath'),
+      icon: 'copy',
       run: () => void writeClipboard(n.path).then(() => toast(t('copiedText'))),
     },
     { label: t('dispatchNewSession'), icon: 'send', run: () => opts.onDispatchNote(n) },
@@ -222,6 +246,7 @@ export function openFolderItemContextMenu(
     onInstantCreate: (folderPath: string) => void;
     onCreateNotebook: (folderPath: string) => void;
     onCreateHtml: (folderPath: string) => void;
+    onCreateCanvas?: (folderPath: string) => void;
     onCreateFolder: (parentFolder: string) => void;
     onRenameFolder: (folder: NoteTreeFolder) => void;
     onToggleExpanded: (folderPath: string) => void;
@@ -233,6 +258,7 @@ export function openFolderItemContextMenu(
     { label: t('newNoteInFolder'), icon: 'plus', run: () => opts.onInstantCreate(folder.path) },
     { label: t('newNotebook'), icon: 'code', run: () => opts.onCreateNotebook(folder.path) },
     { label: t('newHtml'), icon: 'globe', run: () => opts.onCreateHtml(folder.path) },
+    ...(opts.onCreateCanvas ? [{ label: t('newCanvas'), icon: 'layers', run: () => opts.onCreateCanvas?.(folder.path) }] : []),
     { label: t('newSubfolder'), icon: 'new-folder', run: () => opts.onCreateFolder(folder.path) },
     '-',
     { label: t('renameFolder'), icon: 'edit', run: () => opts.onRenameFolder(folder) },
@@ -406,12 +432,15 @@ export function openDocumentOverflowMenu(
     onDuplicateNote: (meta: NoteMeta) => void;
     onRenameNote: (meta: NoteMeta) => void;
     onDeleteNote: (meta: NoteMeta) => void;
+    isBookmarked?: boolean;
+    onToggleBookmark?: (meta: NoteMeta) => void;
   },
 ) {
   const isMarkdownDoc =
     det.meta.docKind !== 'notebook' &&
     det.meta.docKind !== 'html' &&
-    !/\.(?:ipynb|html?)$/i.test(det.meta.path);
+    det.meta.docKind !== 'canvas' &&
+    !/\.(?:ipynb|html?|canvas)$/i.test(det.meta.path);
   if (isDraftNotePath(det.meta.path)) {
     openMenu(e, [
       {
@@ -474,10 +503,30 @@ export function openDocumentOverflowMenu(
       run: () => void writeClipboard(`[[${det.meta.title}]]`).then(() => toast(t('copiedText'))),
     },
     {
-      label: t('copyPath'),
+      label: t('copyEmbedLink'),
       icon: 'file',
+      run: () => void writeClipboard(`![[${det.meta.title}]]`).then(() => toast(t('copiedText'))),
+    },
+    {
+      label: t('copyNoteUrl'),
+      icon: 'globe',
+      run: () =>
+        void writeClipboard(buildNoteDeepLink(opts.vaultId, det.meta.path)).then(() => toast(t('copiedText'))),
+    },
+    {
+      label: t('copyPath'),
+      icon: 'copy',
       run: () => void writeClipboard(det.meta.path).then(() => toast(t('copiedText'))),
     },
+    ...(opts.onToggleBookmark
+      ? [
+          {
+            label: opts.isBookmarked ? t('bookmarkRemove') : t('bookmarkAdd'),
+            icon: 'star',
+            run: () => opts.onToggleBookmark?.(det.meta),
+          },
+        ]
+      : []),
     {
       label: det.meta.pinned ? t('unpinNote') : t('pinNote'),
       icon: 'pin',

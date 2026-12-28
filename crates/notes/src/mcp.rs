@@ -3,6 +3,7 @@
 //! unified Markdown and Jupyter Notebook vault, including platform-native AI Artifacts.
 
 use crate::board;
+use crate::canvas;
 use crate::engine::{Engine, SessionModeState};
 use crate::html;
 use crate::markdown::{
@@ -163,13 +164,13 @@ pub fn client_mcp_spec(client_id: &str, settings: &NotesSettings) -> ClientMcp {
     let tools = vec![
         json!({
             "name": "notes_guide",
-            "description": "Discover available yi_notes actions and schemas for reading/writing the user's unified local Markdown, HTML Artifact, and Jupyter Notebook vault (Obsidian-compatible).",
+            "description": "Discover available yi_notes actions and schemas for reading/writing the user's unified local Markdown, HTML Artifact, JSON Canvas (.canvas), and Jupyter Notebook vault (Obsidian-compatible).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "description": "Optional action name (e.g. 'list', 'get', 'get_asset', 'get_board', 'get_cell_image', 'search', 'create_artifact', 'create_html', 'create_notebook', 'update_notebook', 'create', 'patch_text', 'patch_board', 'create_board', 'update', 'append', 'toggle_check', 'daily', 'link_session') for detailed arguments."
+                        "description": "Optional action name (e.g. 'list', 'get', 'get_asset', 'get_board', 'get_canvas', 'get_cell_image', 'search', 'create_artifact', 'create_html', 'create_canvas', 'patch_canvas', 'create_notebook', 'update_notebook', 'create', 'patch_text', 'patch_board', 'create_board', 'update', 'append', 'toggle_check', 'daily', 'link_session') for detailed arguments."
                     }
                 }
             }
@@ -177,14 +178,14 @@ pub fn client_mcp_spec(client_id: &str, settings: &NotesSettings) -> ClientMcp {
         json!({
             "name": "notes_call",
             "description": if readonly {
-                "Execute a read-only yi_notes action (vaults, list, get, get_asset, get_board, get_cell_image, search, daily). Call notes_guide first if unsure of parameters."
+                "Execute a read-only yi_notes action (vaults, list, get, get_asset, get_board, get_canvas, get_cell_image, search, daily). Call notes_guide first if unsure of parameters."
             } else {
-                "Execute a yi_notes action (read: vaults/list/get/get_asset/get_board/get_cell_image/search/daily; write: create_artifact/create_html/create_notebook/update_notebook/create/patch_text/patch_board/create_board/update/append/toggle_check/link_session/delete/undo). Prefer create_artifact (Markdown or format='html'), create_html (.html), and create_notebook (.ipynb) for user deliverables, patch_text/update for .md/.html edits, update_notebook for .ipynb, and patch_board for whiteboards."
+                "Execute a yi_notes action (read: vaults/list/get/get_asset/get_board/get_canvas/get_cell_image/search/daily; write: create_artifact/create_html/create_canvas/patch_canvas/create_notebook/update_notebook/create/patch_text/patch_board/create_board/update/append/toggle_check/link_session/delete/undo). Prefer create_artifact (Markdown, format='html', or format='canvas'), create_html (.html), create_canvas (.canvas), and create_notebook (.ipynb) for user deliverables, patch_text/update for .md/.html edits, patch_canvas for .canvas boards, update_notebook for .ipynb, and patch_board for whiteboards."
             },
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "description": "Action name, e.g. 'create_artifact', 'create_html', 'create_notebook', 'update_notebook', 'get', 'get_cell_image', 'patch_text', 'search'." },
+                    "action": { "type": "string", "description": "Action name, e.g. 'create_artifact', 'create_html', 'create_canvas', 'patch_canvas', 'get_canvas', 'create_notebook', 'update_notebook', 'get', 'get_cell_image', 'patch_text', 'search'." },
                     "args": { "type": "object", "description": "Arguments for the action." }
                 },
                 "required": ["action"]
@@ -314,11 +315,11 @@ fn guide_text(action: Option<&str>, access: WriteAccess, settings: &NotesSetting
         return match a {
             "vaults" => "notes_call({ action: \"vaults\" }) -> Lists registered vaults (id, name, rootPath, isObsidian).".into(),
             "list" => "notes_call({ action: \"list\", args: { vaultId?, folder?, status?, tag?, project?, todosOnly? } }) -> Lists note & notebook metadata, folders, tags, and task counts.".into(),
-            "get" => "notes_call({ action: \"get\", args: { vaultId?, path, includeBacklinks?: true, followLinksDepth?: 0|1 } }) -> Reads a Markdown note (full text, YAML properties, outline, wikilinks, backlinks, attachments) or a slimmed .ipynb notebook cell summary (base64 images omitted with get_cell_image hints), with a top-level `artifact` link header.".into(),
+            "get" => "notes_call({ action: \"get\", args: { vaultId?, path, includeBacklinks?: true, followLinksDepth?: 0|1, expandEmbeds?: false } }) -> Reads a Markdown note (full text, YAML properties, outline, wikilinks, backlinks, attachments; optionally expands ![[...]] transclusions up to depth 2 when expandEmbeds=true) or a slimmed .ipynb notebook cell summary, with a top-level `artifact` link header.".into(),
             "get_asset" => "notes_call({ action: \"get_asset\", args: { vaultId?, notePath?, relPath } }) -> Reads an embedded local image or whiteboard attachment (.png/.jpg/.jpeg/.gif/.webp, <= 6 MiB) inside the vault and returns an MCP image block for visual inspection.".into(),
             "get_board" => "notes_call({ action: \"get_board\", args: { vaultId?, notePath?, relPath } }) -> Decodes an embedded .excalidraw.png whiteboard and returns its compact editable topology (nodes with id/type/label/x/y/w/h, bound arrows with id/from/to/label, standalone texts, bounds, theme) for inspection or patch_board.".into(),
             "get_cell_image" => "notes_call({ action: \"get_cell_image\", args: { vaultId?, path, cellIndex, outputIndex?: 0, mime? } }) -> Extracts an embedded raster image output (PNG/JPEG/GIF/WebP, <= 6 MiB) from a Jupyter notebook (.ipynb) cell and returns an MCP image block.".into(),
-            "search" => "notes_call({ action: \"search\", args: { vaultId?, query, limit?: 20 } }) -> Weighted CJK + ASCII search across note/notebook titles, tags, properties, and indexed content.".into(),
+            "search" => "notes_call({ action: \"search\", args: { vaultId?, query, caseSensitive?: false, regex?: false, limit?: 30 } }) -> Full-text FTS5 + structural Obsidian search supporting boolean (A OR B) -C, \"phrase\", /regex/i, match-case:, ignore-case:, tag:#sub, path:, file:, content:, [prop:val], line:(), block:(), section:(), task:, task-todo:, task-done:, returning grouped line-level matches.".into(),
             "daily" => if !can_write_all {
                 "notes_call({ action: \"daily\", args: { vaultId?, date?: \"YYYY-MM-DD\" } }) -> Opens an existing daily note (creating new daily notes is disabled in read-only or plan/ArtifactsOnly mode).".into()
             } else {
@@ -334,6 +335,11 @@ fn guide_text(action: Option<&str>, access: WriteAccess, settings: &NotesSetting
             "create_notebook" if can_write_artifacts => format!(
                 "notes_call({{ action: \"create_notebook\", args: {{ title, cells: [{{ cellType: \"markdown\"|\"code\"|\"raw\", source, outputs? }}], kernelLang?: \"python\", artifact?: true|false, artifactType?, project?, folder?, properties?, vaultId? }} }}) -> Creates a valid nbformat 4.5 .ipynb notebook. When `artifact: true` (or in plan/ArtifactsOnly mode), routes into '{art_folder}/' and links role 'artifact'; returns top-level `artifact` header with `markdownLink`."
             ),
+            "get_canvas" => "notes_call({ action: \"get_canvas\", args: { vaultId?, path } }) -> Reads a JSON Canvas 1.0 (.canvas) board (nodes, edges, metadata) and returns top-level `artifact` link header.".into(),
+            "create_canvas" if can_write_artifacts => format!(
+                "notes_call({{ action: \"create_canvas\", args: {{ title, nodes?: [...], edges?: [...], raw?, artifact?: true|false, project?, folder?, vaultId? }} }}) -> Creates a JSON Canvas 1.0 (.canvas, <= 5 MiB) infinite board with text/file/link/group cards and edges. When `artifact: true` or in plan/ArtifactsOnly mode, routes into '{art_folder}/' and links role 'artifact'; returns top-level `artifact` header with `markdownLink`."
+            ),
+            "patch_canvas" if can_write_artifacts => "notes_call({ action: \"patch_canvas\", args: { vaultId?, path, addNodes?: [...], updateNodes?: [{ id, ... }], removeNodes?: [\"id\"], addEdges?: [...], updateEdges?: [{ id, ... }], removeEdges?: [\"id\"], summary? } }) -> Losslessly patches an existing JSON Canvas 1.0 (.canvas) board while preserving untouched nodes/edges/unknown fields, rejecting .canvas nesting cycles, and recording an undo snapshot.".into(),
             "update_notebook" if can_write_artifacts => "notes_call({ action: \"update_notebook\", args: { vaultId?, path, op?: \"replace_cells\"|\"update_cell\"|\"insert_cell\"|\"delete_cell\"|\"clear_outputs\", ops?: [...], cellIndex?, cellId?, cellType?, source?, cell?, cells?, properties?, summary? } }) -> Applies lossless cell-level operations on a .ipynb notebook and returns top-level `artifact` link header.".into(),
             "patch_board" if can_write_artifacts => "notes_call({ action: \"patch_board\", args: { vaultId?, notePath?, relPath, ops?: [{ op: \"update_label\", id, text } | { op: \"add_node\", id?, type?: \"rectangle\"|\"diamond\"|\"ellipse\", label, near?: { id, side: \"right\"|\"left\"|\"bottom\"|\"top\", gap? }, x?, y?, w?, h?, strokeColor?, backgroundColor? } | { op: \"add_arrow\", from, to, label?, dashed? } | { op: \"update_style\", id, strokeColor?, backgroundColor?, strokeStyle?, strokeWidth? } | { op: \"move\", id, dx?, dy?, x?, y? } | { op: \"delete\", id }], replaceMermaid?: \"...\", summary? } }) -> Surgically edits an existing .excalidraw.png whiteboard while preserving all untouched manual layout, re-rendering its PNG preview and recording a binary undo snapshot.".into(),
             "create_board" if can_write_artifacts => "notes_call({ action: \"create_board\", args: { vaultId?, notePath?, mermaid?: \"...\", nodes?: [{ id, type?, label, x?, y?, w?, h? }], arrows?: [{ from, to, label?, dashed? }], filename?, alt?, heading?, insertAfter?, theme?: \"light\"|\"dark\", summary? } }) -> Creates a new draggable .excalidraw.png whiteboard from Mermaid or structured nodes/arrows, optionally inserting it into notePath.".into(),
@@ -357,6 +363,7 @@ fn guide_text(action: Option<&str>, access: WriteAccess, settings: &NotesSetting
          - get: read a note, HTML artifact, or slimmed .ipynb notebook summary (includes top-level `artifact` link header)\n\
          - get_asset: visually read an embedded local image or whiteboard attachment (.png/.jpg/.jpeg/.gif/.webp, <= 6 MiB)\n\
          - get_board: inspect editable nodes/arrows/texts topology inside an .excalidraw.png whiteboard\n\
+         - get_canvas: read nodes and edges inside a JSON Canvas 1.0 (.canvas) board\n\
          - get_cell_image: visually read a raster image output from a .ipynb cell (<= 6 MiB)\n\
          - search: full-text CJK/ASCII search across notes, HTML artifacts, and notebooks\n\
          - daily: open today's (or date's) daily note\n",
@@ -373,6 +380,7 @@ fn guide_text(action: Option<&str>, access: WriteAccess, settings: &NotesSetting
                  - create_artifact: create a Markdown (or format='html') deliverable under '{art_folder}/' and return a clickable `yi-note://` markdownLink\n\
                  - create_html: create an interactive standalone HTML (.html) artifact under '{art_folder}/' rendered live in the sandbox preview\n\
                  - create_notebook: create a nbformat 4.5 .ipynb artifact under '{art_folder}/'\n\
+                 - create_canvas / patch_canvas: create or losslessly patch a JSON Canvas 1.0 (.canvas) board under '{art_folder}/'\n\
                  - patch_text / update / append / toggle_check: iterate in place on Markdown or HTML artifacts created by this session\n\
                  - update_notebook: apply cell operations on .ipynb artifacts created by this session\n\
                  - create_board / patch_board: create or edit whiteboards embedded in this session's artifacts\n\
@@ -386,6 +394,7 @@ fn guide_text(action: Option<&str>, access: WriteAccess, settings: &NotesSetting
                  - create_html: create a standalone interactive HTML (.html) artifact under '{art_folder}/' rendered live in Yi Console's sandbox\n\
                  - create_notebook: create a valid nbformat 4.5 .ipynb notebook (set `artifact: true` to store under '{art_folder}/')\n\
                  - update_notebook: apply cell operations (replace_cells, update_cell, insert_cell, delete_cell, clear_outputs) on a .ipynb\n\
+                 - create_canvas / patch_canvas: create or losslessly patch a JSON Canvas 1.0 (.canvas) board\n\
                  - create: create a new Markdown note (human-readable .md filename)\n\
                  - patch_text: surgical exact-text or line-range edits on .md notes or .html artifacts\n\
                  - patch_board: surgically edit an existing .excalidraw.png whiteboard while keeping manual layout\n\
@@ -638,6 +647,7 @@ fn dispatch_action(
                 Err(e) => Ok(err_text(format!("{e:#}"))),
             }
         }
+        "get_canvas" => handle_ai_get_canvas(engine, host, sid, args),
         "get_cell_image" => handle_ai_get_cell_image(engine, host, sid, args),
         "search" => match engine.cmd_search(&args) {
             Ok(v) => Ok(ok_text(serde_json::to_string_pretty(&v)?)),
@@ -720,6 +730,8 @@ fn dispatch_action(
         | "create_html"
         | "create_notebook"
         | "update_notebook"
+        | "create_canvas"
+        | "patch_canvas"
         | "create"
         | "patch_text"
         | "update"
@@ -746,6 +758,12 @@ fn dispatch_action(
                 }
                 "update_notebook" => {
                     handle_ai_update_notebook(engine, host, sid, settings, access, &actor, args)
+                }
+                "create_canvas" => {
+                    handle_ai_create_canvas(engine, host, sid, params, settings, access, &actor, args, false)
+                }
+                "patch_canvas" => {
+                    handle_ai_patch_canvas(engine, host, sid, settings, access, &actor, args)
                 }
                 "create" => {
                     if access == WriteAccess::ArtifactsOnly {
@@ -1020,6 +1038,18 @@ fn handle_ai_get(engine: &Engine, host: &str, sid: &str, args: Value) -> Result<
             if let Some(ln) = linked_notes {
                 v["linkedNotes"] = Value::Array(ln);
             }
+            if args["expandEmbeds"].as_bool() == Some(true)
+                && !html::is_html_path(&path)
+                && !canvas::is_canvas_path(&path)
+            {
+                if let Some(body_str) = v["body"].as_str().map(str::to_string) {
+                    let g = engine.indexes.read().unwrap();
+                    let empty = crate::vault::VaultIndex::default();
+                    let idx = g.get(&vault.id).map(|arc| arc.as_ref()).unwrap_or(&empty);
+                    let expanded = crate::embed::expand_embeds_in_markdown(&vault, idx, &path, &body_str, 2);
+                    v["expandedBody"] = json!(expanded);
+                }
+            }
             if let Some(body_str) = v["body"].as_str() {
                 let attachments = parse_image_refs(body_str);
                 if !attachments.is_empty() {
@@ -1048,6 +1078,8 @@ fn handle_ai_get(engine: &Engine, host: &str, sid: &str, args: Value) -> Result<
             }
             let doc_kind = if html::is_html_path(&path) {
                 "html"
+            } else if canvas::is_canvas_path(&path) {
+                "canvas"
             } else {
                 "markdown"
             };
@@ -1261,6 +1293,14 @@ fn handle_ai_create_artifact(
                     && args["raw"].as_str().is_none())));
     if wants_html {
         return handle_ai_create_html(engine, host, sid, params, settings, access, actor, args);
+    }
+    let wants_canvas = fmt == "canvas"
+        || (fmt.is_empty()
+            && (canvas::is_canvas_path(title)
+                || ((args["nodes"].is_array() || args["edges"].is_array())
+                    && args["body"].as_str().is_none())));
+    if wants_canvas {
+        return handle_ai_create_canvas(engine, host, sid, params, settings, access, actor, args, true);
     }
     let stem = sanitize_filename(strip_note_ext(title));
     let artifact_type = args["artifactType"]
@@ -1936,6 +1976,336 @@ fn handle_ai_update_notebook(
     )
 }
 
+fn handle_ai_get_canvas(engine: &Engine, host: &str, sid: &str, args: Value) -> Result<Value> {
+    let vault = engine.resolve_vault(args["vaultId"].as_str())?;
+    let path = ensure_note_path(args["path"].as_str().unwrap_or(""))?;
+    if !canvas::is_canvas_path(&path) {
+        return Ok(err_text(format!(
+            "'{path}' is not a .canvas file. Use 'get' for Markdown/HTML/Notebook files."
+        )));
+    }
+    let (raw, etag_opt) = load_base_for_ai_edit(engine, host, sid, true, &vault, &path)?;
+    let etag = etag_opt.unwrap_or_default();
+    let parsed: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({ "nodes": [], "edges": [] }));
+    let title = canvas::strip_canvas_ext(path.rsplit('/').next().unwrap_or(&path)).to_string();
+    let artifact = build_artifact_header(&vault.id, &path, &title, "canvas", Some("canvas"));
+    let node_count = parsed["nodes"].as_array().map(|a| a.len()).unwrap_or(0);
+    let edge_count = parsed["edges"].as_array().map(|a| a.len()).unwrap_or(0);
+    ok_json_with_artifact(
+        artifact,
+        json!({
+            "vaultId": vault.id,
+            "path": path,
+            "etag": etag,
+            "nodeCount": node_count,
+            "edgeCount": edge_count,
+            "canvas": parsed,
+        }),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_ai_create_canvas(
+    engine: &Engine,
+    host: &str,
+    sid: &str,
+    params: &Value,
+    settings: &NotesSettings,
+    access: WriteAccess,
+    actor: &str,
+    args: Value,
+    force_artifact: bool,
+) -> Result<Value> {
+    let is_artifact = force_artifact
+        || access == WriteAccess::ArtifactsOnly
+        || args["artifact"].as_bool().unwrap_or(false)
+        || args["artifactType"]
+            .as_str()
+            .or_else(|| args["artifact_type"].as_str())
+            .is_some_and(|s| !s.trim().is_empty());
+    let (vault, folder) = if is_artifact {
+        let (v, f, _proj) = resolve_artifact_destination(engine, params, settings, access, &args)?;
+        (v, f)
+    } else {
+        let v = engine.resolve_vault(args["vaultId"].as_str())?;
+        let f = normalize_folder(args["folder"].as_str().unwrap_or(""))?;
+        (v, f)
+    };
+
+    let title = args["title"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Untitled Canvas");
+    let stem = sanitize_filename(strip_note_ext(title));
+
+    let proposed = if let Some(raw_in) = args["raw"].as_str().filter(|s| !s.trim().is_empty()) {
+        canvas::validate_and_normalize_canvas(raw_in)?
+    } else if args["nodes"].is_array() || args["edges"].is_array() {
+        let nodes = args["nodes"].as_array().cloned().unwrap_or_default();
+        let edges = args["edges"].as_array().cloned().unwrap_or_default();
+        canvas::build_canvas_json(&nodes, &edges)?
+    } else {
+        canvas::default_canvas_json()
+    };
+
+    if let Err(e) = check_secret(&proposed) {
+        return Ok(e);
+    }
+
+    let rel_path = allocate_unique_rel_path(engine, &vault, &folder, &stem, "canvas")?;
+    let cycle = {
+        let g = engine.indexes.read().unwrap();
+        g.get(&vault.id)
+            .and_then(|idx| canvas::detect_canvas_cycle(idx, &rel_path, &proposed))
+    };
+    if let Some(chain) = cycle {
+        return Ok(err_text(format!(
+            "Canvas file card cycle detected: {}",
+            chain.join(" -> ")
+        )));
+    }
+
+    let use_confirm = effective_confirm(settings, is_artifact);
+    let link_role = if is_artifact { "artifact" } else { "created" };
+
+    if use_confirm {
+        let pid = format!("pw-{}", &uuid::Uuid::new_v4().to_string()[..10]);
+        let summary = format!("Create canvas '{title}'");
+        engine.queue_pending_write(PendingWrite {
+            pending_id: pid.clone(),
+            vault_id: vault.id.clone(),
+            op: "create".into(),
+            rel_path: rel_path.clone(),
+            proposed_raw: Some(proposed),
+            base_etag: None,
+            asset_rel_path: None,
+            proposed_asset_base64: None,
+            base_asset_sha256: None,
+            summary: summary.clone(),
+            host_id: host.into(),
+            session_id: sid.into(),
+            link_role: Some(link_role.into()),
+            doc_kind: Some("canvas".into()),
+            created_at: now_ms(),
+        })?;
+        engine.emit_activity(
+            host,
+            sid,
+            "pending_write",
+            &vault.id,
+            &rel_path,
+            title,
+            &summary,
+            None,
+            Some(&pid),
+        );
+        let artifact = build_artifact_header(
+            &vault.id,
+            &rel_path,
+            strip_note_ext(title),
+            "canvas",
+            Some("canvas"),
+        );
+        return ok_json_with_artifact(
+            artifact,
+            json!({
+                "pendingId": pid,
+                "status": "pending_confirmation",
+                "path": rel_path,
+            }),
+        );
+    }
+
+    let created = engine.create_at_exact_path(&vault, &rel_path, &proposed, actor)?;
+    let final_path = created["note"]["meta"]["path"]
+        .as_str()
+        .unwrap_or(&rel_path)
+        .to_string();
+    let note_title = created["note"]["meta"]["title"]
+        .as_str()
+        .unwrap_or(strip_note_ext(title))
+        .to_string();
+    let undo_id = created["undoId"].as_str();
+    if !sid.is_empty() {
+        let _ = engine.link_session_internal(
+            &vault.id,
+            &final_path,
+            host,
+            sid,
+            link_role,
+            params["sessionTitle"].as_str(),
+            None,
+        );
+    }
+    engine.emit_activity(
+        host,
+        sid,
+        "created",
+        &vault.id,
+        &final_path,
+        &note_title,
+        &format!("Created canvas '{note_title}'"),
+        undo_id,
+        None,
+    );
+    let artifact = build_artifact_header(
+        &vault.id,
+        &final_path,
+        &note_title,
+        "canvas",
+        Some("canvas"),
+    );
+    ok_json_with_artifact(artifact, created)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_ai_patch_canvas(
+    engine: &Engine,
+    host: &str,
+    sid: &str,
+    settings: &NotesSettings,
+    access: WriteAccess,
+    actor: &str,
+    args: Value,
+) -> Result<Value> {
+    let vault = resolve_edit_vault(engine, settings, access, args["vaultId"].as_str())?;
+    let path = ensure_note_path(args["path"].as_str().unwrap_or(""))?;
+    if !canvas::is_canvas_path(&path) {
+        return Ok(err_text(format!(
+            "'{path}' is not a .canvas file. Use patch_text or update_notebook for other document types."
+        )));
+    }
+    let is_session_artifact =
+        is_session_owned_artifact(engine, settings, &vault.id, &path, host, sid)?;
+    if access == WriteAccess::ArtifactsOnly && !is_session_artifact {
+        let root_folder = artifact_root_folder(settings);
+        return Ok(err_text(format!(
+            "In plan mode (ArtifactsOnly), you can only patch canvas artifacts created by this session inside '{root_folder}/'."
+        )));
+    }
+
+    let use_confirm = effective_confirm(settings, is_session_artifact);
+    let (base_raw, base_etag) =
+        load_base_for_ai_edit(engine, host, sid, use_confirm, &vault, &path)?;
+    let (updated_raw, stats) = canvas::apply_canvas_patch(&base_raw, &args)?;
+    if let Err(e) = check_secret(&updated_raw) {
+        return Ok(e);
+    }
+    let cycle = {
+        let g = engine.indexes.read().unwrap();
+        g.get(&vault.id)
+            .and_then(|idx| canvas::detect_canvas_cycle(idx, &path, &updated_raw))
+    };
+    if let Some(chain) = cycle {
+        return Ok(err_text(format!(
+            "Canvas file card cycle detected: {}",
+            chain.join(" -> ")
+        )));
+    }
+
+    let title = canvas::strip_canvas_ext(path.rsplit('/').next().unwrap_or(&path)).to_string();
+    let artifact = build_artifact_header(&vault.id, &path, &title, "canvas", Some("canvas"));
+
+    if use_confirm {
+        let existing = find_staged_update(engine, &vault.id, &path, host, sid)?;
+        let pid = existing
+            .as_ref()
+            .map(|pw| pw.pending_id.clone())
+            .unwrap_or_else(|| format!("pw-{}", &uuid::Uuid::new_v4().to_string()[..10]));
+        let (op, next_base_etag, link_role) = match existing.as_ref() {
+            Some(prev) if prev.op == "create" => {
+                ("create".to_string(), None, prev.link_role.clone())
+            }
+            Some(prev) => ("update".to_string(), base_etag, prev.link_role.clone()),
+            None => ("update".to_string(), base_etag, None),
+        };
+        let summary = args["summary"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                format!(
+                    "Patch canvas '{title}' (+{} ~{} -{} nodes, +{} ~{} -{} edges)",
+                    stats.added_nodes,
+                    stats.updated_nodes,
+                    stats.removed_nodes,
+                    stats.added_edges,
+                    stats.updated_edges,
+                    stats.removed_edges
+                )
+            });
+        engine.queue_pending_write(PendingWrite {
+            pending_id: pid.clone(),
+            vault_id: vault.id.clone(),
+            op,
+            rel_path: path.clone(),
+            proposed_raw: Some(updated_raw),
+            base_etag: next_base_etag,
+            asset_rel_path: None,
+            proposed_asset_base64: None,
+            base_asset_sha256: None,
+            summary: summary.clone(),
+            host_id: host.into(),
+            session_id: sid.into(),
+            link_role,
+            doc_kind: Some("canvas".into()),
+            created_at: now_ms(),
+        })?;
+        engine.emit_activity(
+            host,
+            sid,
+            "pending_write",
+            &vault.id,
+            &path,
+            &title,
+            &summary,
+            None,
+            Some(&pid),
+        );
+        return ok_json_with_artifact(
+            artifact,
+            json!({
+                "pendingId": pid,
+                "status": "pending_confirmation",
+                "path": path,
+                "nodeCount": stats.total_nodes,
+                "edgeCount": stats.total_edges,
+            }),
+        );
+    }
+
+    let mut save_args = json!({ "vaultId": vault.id, "path": path, "raw": updated_raw });
+    if let Some(etag) = base_etag.as_deref().filter(|s| !s.is_empty()) {
+        save_args["expectedEtag"] = json!(etag);
+    }
+    let saved = engine.cmd_save(&save_args, actor)?;
+    let undo_id = saved["undoId"].as_str().map(str::to_string);
+    engine.emit_activity(
+        host,
+        sid,
+        "updated",
+        &vault.id,
+        &path,
+        &title,
+        &format!("Patched canvas '{title}'"),
+        undo_id.as_deref(),
+        None,
+    );
+    ok_json_with_artifact(
+        artifact,
+        json!({
+            "vaultId": vault.id,
+            "path": path,
+            "undoId": undo_id,
+            "nodeCount": stats.total_nodes,
+            "edgeCount": stats.total_edges,
+            "meta": saved["note"]["meta"],
+        }),
+    )
+}
+
 fn handle_ai_create(
     engine: &Engine,
     host: &str,
@@ -1947,15 +2317,17 @@ fn handle_ai_create(
     if let Some(dk) = args["docKind"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
         if !dk.eq_ignore_ascii_case("markdown") {
             return Ok(err_text(
-                "create only supports Markdown notes. Use create_html for .html artifacts or create_notebook for .ipynb notebooks.",
+                "create only supports Markdown notes. Use create_html for .html artifacts, create_notebook for .ipynb notebooks, or create_canvas for .canvas boards.",
             ));
         }
     }
     if args.get("html").is_some_and(|v| !v.is_null())
         || args.get("cells").is_some_and(|v| !v.is_null())
+        || args.get("nodes").is_some_and(|v| !v.is_null())
+        || args.get("edges").is_some_and(|v| !v.is_null())
     {
         return Ok(err_text(
-            "create only supports Markdown notes and does not accept 'html' or 'cells'. Use create_html or create_notebook instead.",
+            "create only supports Markdown notes and does not accept 'html', 'cells', 'nodes', or 'edges'. Use create_html, create_notebook, or create_canvas instead.",
         ));
     }
     let title = args["title"].as_str().unwrap_or("Untitled");
@@ -2135,6 +2507,11 @@ fn handle_ai_patch_text(
             "patch_text only supports .md notes and .html artifacts. Use update_notebook for .ipynb files.",
         ));
     }
+    if canvas::is_canvas_path(raw_path) {
+        return Ok(err_text(
+            "patch_text only supports .md notes and .html artifacts. Use patch_canvas for .canvas files.",
+        ));
+    }
     let vault = resolve_edit_vault(engine, settings, access, args["vaultId"].as_str())?;
     let path = ensure_text_note_path(raw_path)?;
     let is_session_artifact = match ensure_markdown_edit_allowed(
@@ -2251,6 +2628,11 @@ fn handle_ai_update(
     if notebook::is_notebook_path(raw_path) {
         return Ok(err_text(
             "update only supports .md notes and .html artifacts. Use update_notebook for .ipynb files.",
+        ));
+    }
+    if canvas::is_canvas_path(raw_path) {
+        return Ok(err_text(
+            "update only supports .md notes and .html artifacts. Use patch_canvas for .canvas files.",
         ));
     }
     let vault = resolve_edit_vault(engine, settings, access, args["vaultId"].as_str())?;
@@ -2583,6 +2965,8 @@ fn handle_ai_delete(
         "notebook"
     } else if html::is_html_path(&path) {
         "html"
+    } else if canvas::is_canvas_path(&path) {
+        "canvas"
     } else {
         "markdown"
     };

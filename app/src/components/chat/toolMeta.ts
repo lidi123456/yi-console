@@ -698,6 +698,8 @@ export function guideToolInfo(it: Item & { k: 'tool' }): { label: string; arg: s
         'create',
         'create_artifact',
         'create_html',
+        'create_canvas',
+        'patch_canvas',
         'create_notebook',
         'update_notebook',
         'patch_text',

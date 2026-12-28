@@ -12,6 +12,7 @@ import { imageMenu } from '../../ImageMenu';
 import { openImage } from '../../Lightbox';
 import { openMenu } from '../../Overlay';
 import { isDraftNotePath } from '../noteDrafts';
+import { formatWikilinkDisplay, isWikilinkResolved } from '../noteLinks';
 import { CALLOUT_KINDS, RichEditorCtx, type CalloutKind } from './types';
 
 const t = getT('notes');
@@ -161,6 +162,8 @@ export function ImageNodeView({ node, deleteNode, selected }: NodeViewProps) {
   const ctx = useContext(RichEditorCtx);
   const src = String(node.attrs.src ?? '');
   const alt = String(node.attrs.alt ?? '');
+  const width = typeof node.attrs.width === 'number' && node.attrs.width > 0 ? node.attrs.width : null;
+  const height = typeof node.attrs.height === 'number' && node.attrs.height > 0 ? node.attrs.height : null;
   const isRemote = /^https?:\/\//i.test(src);
   const isInlineData = /^(?:data:image\/|blob:)/i.test(src);
   const [webAllowedNow, setWebAllowedNow] = useState(() => (isRemote ? isWebImageAllowed(src) : false));
@@ -205,6 +208,10 @@ export function ImageNodeView({ node, deleteNode, selected }: NodeViewProps) {
             className="cm-lp-img nw-zoomable-img"
             src={url}
             alt={alt}
+            style={{
+              ...(width ? { width: `${width}px`, maxWidth: '100%' } : {}),
+              ...(height ? { height: `${height}px`, maxHeight: 'none', objectFit: 'contain' } : {}),
+            }}
             title={t('zoomImage')}
             referrerPolicy="no-referrer"
             draggable={false}
@@ -520,7 +527,8 @@ export function WikilinkNodeView({ node, updateAttributes }: NodeViewProps) {
   const ctx = useContext(RichEditorCtx);
   const target = String(node.attrs.target ?? '');
   const alias = String(node.attrs.alias ?? '');
-  const label = alias || target;
+  const label = formatWikilinkDisplay(target, alias);
+  const resolved = target ? isWikilinkResolved(target, ctx.allNotes) : false;
   const hoverTimerRef = useRef<number | null>(null);
 
   useEffect(
@@ -540,7 +548,7 @@ export function WikilinkNodeView({ node, updateAttributes }: NodeViewProps) {
   return (
     <NodeViewWrapper
       as="span"
-      className="cm-lp-wikilink nw-wikilink"
+      className={`cm-lp-wikilink nw-wikilink${resolved ? '' : ' is-unresolved'}`}
       data-wikilink={target}
       contentEditable={false}
       onMouseEnter={(e: React.MouseEvent<HTMLSpanElement>) => {

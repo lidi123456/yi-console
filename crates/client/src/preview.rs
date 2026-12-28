@@ -110,6 +110,9 @@ pub enum ResolvedTarget {
         kind: NotebookShellKind,
         allow_external: bool,
     },
+    /// Persistent offline PDF.js sandbox shell (`_pdf-shell/viewer.html`), served outside the inline LRU
+    /// under strict `sandbox allow-scripts` opaque-origin CSP with zero external network access.
+    PdfShell,
 }
 
 #[derive(Clone, Debug)]
@@ -303,6 +306,17 @@ impl Previews {
                     error_codes::NOT_FOUND,
                     "preview.expired",
                     "Unknown notebook shell route",
+                )
+                .into()),
+            };
+        }
+        if let Some(pdf_name) = p.strip_prefix("_pdf-shell/") {
+            return match pdf_name {
+                "viewer.html" => Ok(ResolvedTarget::PdfShell),
+                _ => Err(AppError::coded(
+                    error_codes::NOT_FOUND,
+                    "preview.expired",
+                    "Unknown PDF shell route",
                 )
                 .into()),
             };
@@ -1376,5 +1390,45 @@ mod tests {
             vega_html.matches(r#"crossorigin="anonymous" referrerpolicy="no-referrer""#).count(),
             3
         );
+    }
+
+    #[test]
+    fn pdf_shell_route_persists_with_strict_null_origin_offline_csp() {
+        let p = Previews::default();
+        for i in 0..(MAX_INLINE_TOKENS + 6) {
+            let _ = p.inline_token(&format!("<div>{i}</div>"), false, false).unwrap();
+        }
+        assert_eq!(
+            p.resolve("_pdf-shell/viewer.html?ch=pdf-1").unwrap(),
+            ResolvedTarget::PdfShell
+        );
+        assert!(p.resolve("_pdf-shell/unknown.html").is_err());
+
+        let meta = crate::pdf_shell::pdf_shell_meta_csp();
+        let hdr = crate::pdf_shell::pdf_shell_header_csp();
+        assert!(!meta.contains("sandbox"));
+        assert!(hdr.starts_with("sandbox allow-scripts; "));
+        for csp in [meta, hdr] {
+            assert!(!csp.contains("'self'"), "opaque null-origin sandbox must never rely on 'self': {csp}");
+            assert!(!csp.contains("allow-same-origin"), "PDF sandbox must never grant allow-same-origin: {csp}");
+            assert!(!csp.contains("https:"), "PDF sandbox must be 100% offline: {csp}");
+            assert!(!csp.contains("'unsafe-eval'"), "PDF sandbox must not permit unsafe-eval: {csp}");
+            assert!(csp.contains("script-src 'unsafe-inline' blob:;"));
+            assert!(csp.contains("worker-src blob:;"));
+            assert!(csp.contains("connect-src blob: data:"));
+            assert!(csp.contains("object-src 'none'"));
+            assert!(csp.contains("base-uri 'none'"));
+            assert!(csp.contains("form-action 'none'"));
+        }
+
+        let html = String::from_utf8(crate::pdf_shell::render_pdf_shell()).unwrap();
+        assert!(html.contains(&format!("content=\"{meta}\"")));
+        assert!(html.contains("ev.source !== window.parent"));
+        assert!(html.contains("isEvalSupported: false"));
+        assert!(html.contains("useWorkerFetch: false"));
+        assert!(html.contains("PDFWorker({ port: activeRawWorker })"));
+        assert!(html.contains("BridgeCMapReaderFactory"));
+        assert!(html.contains("BridgeStandardFontDataFactory"));
+        assert!(html.contains("BridgeRangeTransport"));
     }
 }

@@ -713,6 +713,19 @@ pub fn run() {
     let builder = builder
         // Browser tabs, media streams, and sandboxed chat embeds: ahfs://localhost/<token>/<relative path> (http://ahfs.localhost/… on Windows / Android)
         .register_asynchronous_uri_scheme_protocol("ahfs", |ctx, req, responder| {
+            if req.method() == tauri::http::Method::OPTIONS {
+                let preflight = tauri::http::Response::builder()
+                    .status(204)
+                    .header("Access-Control-Allow-Origin", "*")
+                    .header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+                    .header("Access-Control-Allow-Headers", "Range")
+                    .header("Access-Control-Expose-Headers", "Content-Range, Accept-Ranges, Content-Length")
+                    .header("Access-Control-Max-Age", "600")
+                    .body(Vec::new())
+                    .unwrap();
+                responder.respond(preflight);
+                return;
+            }
             let hub = ctx.app_handle().state::<Hub>().0.clone();
             let path = req.uri().path().to_string();
             let head_only = req.method() == tauri::http::Method::HEAD;
@@ -729,6 +742,9 @@ pub fn run() {
                             .header("Content-Type", pr.content_type)
                             .header("Content-Length", pr.content_length.to_string())
                             .header("Access-Control-Allow-Origin", "*")
+                            .header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+                            .header("Access-Control-Allow-Headers", "Range")
+                            .header("Access-Control-Expose-Headers", "Content-Range, Accept-Ranges, Content-Length")
                             .header("Cache-Control", "no-cache")
                             .header("Referrer-Policy", "no-referrer")
                             .header("X-Content-Type-Options", "nosniff");

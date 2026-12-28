@@ -51,6 +51,7 @@ import {
 import { createLivePreviewExtension, refreshAssetsEffect, wrapSelection } from './livePreview';
 import { computeNoteDiff, splitFrontmatter } from './noteDiff';
 import { isDraftNotePath } from './noteDrafts';
+import { resolveNoteAnchorLine, type NoteJumpRequest } from './noteLinks';
 import {
   EMPTY_FIND_STATE,
   NOTE_SEARCH_MAX_MATCHES,
@@ -265,11 +266,12 @@ export interface NoteEditorProps {
   mode: NoteEditorMode;
   allNotes: NoteMeta[];
   allTags: string[];
-  jumpLine?: { line: number; seq: number } | null;
+  jumpLine?: NoteJumpRequest | null;
   pendingWrite?: PendingWrite | null;
   pendingProposedRaw?: string | null;
   onChangeRaw: (nextRaw: string) => void;
   onOpenWikilink: (target: string, opts?: { newTab?: boolean }) => void;
+  onOpenNoteAtLine?: (path: string, opts?: { newTab?: boolean; jumpLine?: number }) => void;
   onToggleReadCheck: (line: number, checked: boolean) => boolean | void;
   onExtractSelection?: (selectedText: string, replaceWith: (replacement: string) => void) => void;
   onAskAiSelection?: (sel: NoteSelectionContext) => void;
@@ -293,6 +295,7 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
     pendingProposedRaw,
     onChangeRaw,
     onOpenWikilink,
+    onOpenNoteAtLine,
     onToggleReadCheck,
     onExtractSelection,
     onAskAiSelection,
@@ -1040,37 +1043,106 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
     }
   }, [detail.raw, expectedDoc, effectiveMode]);
 
-  // Jump to line (from Outline / Backlinks)
+  const lastAppliedJumpKeyRef = useRef('');
+  const jumpCtxRef = useRef({
+    outline: detail.outline,
+    blocks: detail.blocks,
+    prefixLines: split.prefixLines,
+    useFallbackRead,
+    useRichVisual,
+  });
+  jumpCtxRef.current = {
+    outline: detail.outline,
+    blocks: detail.blocks,
+    prefixLines: split.prefixLines,
+    useFallbackRead,
+    useRichVisual,
+  };
+
+  // Jump to line / heading / block anchor (from Outline / Backlinks / Wikilinks / Search).
+  // Keyed by (vaultId, path, jumpLine.seq) so auto-save detail refreshes or mode switches never hijack cursor/scroll.
   useEffect(() => {
     if (!jumpLine) return;
-    if (useFallbackRead) {
-      const bodyOutline = detail.outline.filter((h) => h.line > split.prefixLines);
-      const idx = bodyOutline.findIndex((h) => h.line === jumpLine.line);
-      const headings = readRef.current?.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6');
-      const targetEl = idx >= 0 && headings && headings[idx] ? headings[idx] : readRef.current;
-      targetEl?.scrollIntoView({ block: 'start' });
+    const jumpKey = `${detail.meta.vaultId}::${detail.meta.path}::${jumpLine.seq}`;
+    if (lastAppliedJumpKeyRef.current === jumpKey) return;
+    lastAppliedJumpKeyRef.current = jumpKey;
+
+    const { outline, blocks, prefixLines, useFallbackRead: fallbackRead, useRichVisual: richVisual } =
+      jumpCtxRef.current;
+    const anchorLine =
+      jumpLine.blockId || jumpLine.heading
+        ? resolveNoteAnchorLine({ blockId: jumpLine.blockId, heading: jumpLine.heading }, outline, blocks)
+        : null;
+    const resolvedLine = anchorLine ?? jumpLine.line ?? null;
+
+    if (fallbackRead) {
+      const root = readRef.current;
+      if (!root) return;
+      if (jumpLine.blockId) {
+        const needle = `^${jumpLine.blockId}`;
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+        let cur = walker.nextNode();
+        while (cur) {
+          if (cur.nodeValue && cur.nodeValue.includes(needle) && cur.parentElement) {
+            const blockEl =
+              cur.parentElement.closest<HTMLElement>('p, li, blockquote, pre, tr, h1, h2, h3, h4, h5, h6') ??
+              cur.parentElement;
+            blockEl.scrollIntoView({ block: 'center', behavior: 'smooth' });
+            blockEl.classList.remove('nw-jump-flash');
+            void blockEl.offsetWidth;
+            blockEl.classList.add('nw-jump-flash');
+            window.setTimeout(() => blockEl.classList.remove('nw-jump-flash'), 1800);
+            return;
+          }
+          cur = walker.nextNode();
+        }
+      }
+      const bodyOutline = outline.filter((h) => h.line > prefixLines);
+      const idx = resolvedLine !== null ? bodyOutline.findIndex((h) => h.line === resolvedLine) : -1;
+      const headings = root.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6');
+      const targetEl = idx >= 0 && headings[idx] ? headings[idx] : root;
+      targetEl.scrollIntoView({ block: 'start', behavior: 'smooth' });
       return;
     }
-    if (useRichVisual) {
-      const bodyOutline = detail.outline.filter((h) => h.line > split.prefixLines);
-      const idx = bodyOutline.findIndex((h) => h.line === jumpLine.line);
-      if (idx >= 0) {
-        richRef.current?.jumpToHeadingIndex(idx);
-      } else if (effectiveMode === 'live') {
-        richRef.current?.focusStart();
+
+    if (richVisual) {
+      if (jumpLine.blockId) {
+        const matched = richRef.current?.jumpToBlockId(jumpLine.blockId, { flash: true });
+        if (matched !== false) return;
+      }
+      if (resolvedLine !== null) {
+        richRef.current?.jumpToLine(resolvedLine, { flash: true });
+        return;
+      }
+      if (jumpLine.heading) {
+        const bodyOutline = outline.filter((h) => h.line > prefixLines);
+        const hLow = jumpLine.heading.trim().replace(/\s+/g, ' ').toLowerCase();
+        const idx = bodyOutline.findIndex((h) => h.text.trim().replace(/\s+/g, ' ').toLowerCase() === hLow);
+        if (idx >= 0) {
+          richRef.current?.jumpToHeadingIndex(idx);
+        }
       }
       return;
     }
+
     const view = viewRef.current;
     if (!view) return;
-    const clamped = Math.max(1, Math.min(jumpLine.line, view.state.doc.lines));
+    let targetLine = resolvedLine;
+    if (targetLine === null && jumpLine.blockId) {
+      const needle = `^${jumpLine.blockId}`;
+      const docText = view.state.doc.toString();
+      const idx = docText.indexOf(needle);
+      if (idx >= 0) targetLine = view.state.doc.lineAt(idx).number;
+    }
+    if (targetLine === null) return;
+    const clamped = Math.max(1, Math.min(targetLine, view.state.doc.lines));
     const line = view.state.doc.line(clamped);
     view.dispatch({
       selection: { anchor: line.from },
       effects: EditorView.scrollIntoView(line.from, { y: 'center' }),
     });
     view.focus();
-  }, [jumpLine, effectiveMode, detail.outline, split.prefixLines]);
+  }, [jumpLine, detail.meta.vaultId, detail.meta.path]);
 
   // Inline AI diff hunks when a pending AI proposal exists for this note
   const diffSummary = useMemo(() => {
@@ -1231,10 +1303,13 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
     const relLink = target.closest<HTMLElement>('a.md-file[data-path]');
     if (relLink?.dataset.path) {
       const rawPath = relLink.dataset.path.trim();
-      if (/\.md$/i.test(rawPath)) {
+      const hashIdx = rawPath.indexOf('#');
+      const basePath = hashIdx >= 0 ? rawPath.slice(0, hashIdx) : rawPath;
+      const frag = hashIdx >= 0 ? rawPath.slice(hashIdx) : '';
+      if (/\.md$/i.test(basePath)) {
         e.preventDefault();
         const curDir = detail.meta.path.includes('/') ? detail.meta.path.slice(0, detail.meta.path.lastIndexOf('/')) : '';
-        const parts = (rawPath.startsWith('/') ? rawPath.slice(1) : curDir ? `${curDir}/${rawPath}` : rawPath).split('/');
+        const parts = (basePath.startsWith('/') ? basePath.slice(1) : curDir ? `${curDir}/${basePath}` : basePath).split('/');
         const resolved: string[] = [];
         for (const p of parts) {
           if (!p || p === '.') continue;
@@ -1242,7 +1317,7 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
           else resolved.push(p);
         }
         if (resolved.length > 0) {
-          onOpenWikilink(resolved.join('/'), { newTab: e.metaKey || e.ctrlKey });
+          onOpenWikilink(`${resolved.join('/')}${frag}`, { newTab: e.metaKey || e.ctrlKey });
         }
         return;
       }
@@ -1486,6 +1561,7 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
             return onToggleReadCheck(lineNo, checked) !== false;
           }}
           onOpenWikilink={(target, opts) => dataRef.current.onOpenWikilink(target, opts)}
+          onOpenNoteAtLine={onOpenNoteAtLine}
           onOpenWhiteboard={(req) => openWhiteboard(req)}
           onAskAi={onAskAi}
           onAskAiSelection={onAskAiSelection}
