@@ -23,7 +23,7 @@ import { useBack } from '../back';
 import { getT, useLang } from '../i18n';
 import { isImeComposing } from '../keyboard';
 import type { AgentId } from '../types';
-import { Icon, ToolBadge } from './Icon';
+import { Icon, ToolBadge, type IconName } from './Icon';
 import { closeMenu } from './Overlay';
 
 const t = getT('agentPicker');
@@ -31,7 +31,7 @@ const t = getT('agentPicker');
 export interface AgentPickerFooterAction {
   key: string;
   label: string;
-  icon?: string;
+  icon?: IconName;
   disabled?: boolean;
   run: () => void;
 }

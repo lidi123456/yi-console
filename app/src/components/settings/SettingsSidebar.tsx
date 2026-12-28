@@ -13,7 +13,7 @@ import {
   type SettingsSection,
 } from '../../store';
 import { useUpdate } from '../../update';
-import { Icon } from '../Icon';
+import { Icon, type IconName } from '../Icon';
 import { StatusPill } from './primitives';
 
 const ts = getT('settingsSpace');
@@ -21,7 +21,7 @@ const ts = getT('settingsSpace');
 interface NavDef {
   id: SettingsSection;
   group: 'device' | 'host';
-  icon: string;
+  icon: IconName;
   labelKey:
     | 'navAppearance'
     | 'navNotify'
@@ -53,7 +53,7 @@ export const SETTINGS_NAV: NavDef[] = [
   { id: 'snippets', group: 'host', icon: 'list', labelKey: 'navSnippets', kwKey: 'searchKwSnippets' },
 ];
 
-function hostIcon(kind?: string): string {
+function hostIcon(kind?: string): IconName {
   return kind === 'local' ? 'laptop' : kind === 'relay' || kind === 'proxy' ? 'cloud' : 'server';
 }
 

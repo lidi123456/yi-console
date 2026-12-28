@@ -7,7 +7,7 @@ import { loadKatex } from '../../../math';
 import { renderDiagram } from '../../../mermaid';
 import { loadNoteAssetUrl } from '../../../notes';
 import { useTheme } from '../../../theme';
-import { Icon } from '../../Icon';
+import { Icon, type IconName } from '../../Icon';
 import { imageMenu } from '../../ImageMenu';
 import { openImage } from '../../Lightbox';
 import { openMenu } from '../../Overlay';
@@ -601,7 +601,7 @@ function calloutKindLabel(kind: CalloutKind): string {
   }
 }
 
-function calloutKindIcon(kind: CalloutKind): string {
+function calloutKindIcon(kind: CalloutKind): IconName {
   switch (kind) {
     case 'tip':
       return 'bolt';

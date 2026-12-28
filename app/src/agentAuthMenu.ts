@@ -1,3 +1,4 @@
+import type { IconName } from './components/Icon.tsx';
 import {
   findAgentInfo,
   type AccountProfileView,
@@ -12,7 +13,7 @@ import {
 export type AuthMenuEntry =
   | {
       label: string;
-      icon?: string;
+      icon?: IconName;
       hint?: string;
       active?: boolean;
       run: () => void;

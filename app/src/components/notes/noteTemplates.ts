@@ -1,13 +1,14 @@
 // Built-in and vault-discovered Note Templates with {{date}} / {{time}} / {{title}} variable expansion.
 
 import type { NoteMeta } from '../../notes';
+import type { IconName } from '../Icon.tsx';
 
 export interface NoteTemplateDef {
   id: string;
   kind: 'builtin' | 'vault';
   labelKey?: string;
   descKey?: string;
-  icon: string;
+  icon: IconName;
   /** Literal title for vault-discovered template notes */
   customLabel?: string;
   /** Relative vault path when `kind === 'vault'` */

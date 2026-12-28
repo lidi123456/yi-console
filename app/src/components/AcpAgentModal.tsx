@@ -433,7 +433,7 @@ export function AcpAgentModal({
               className="btn ghost small"
               onClick={() => setShowAdvanced((v) => !v)}
             >
-              <Icon name={showAdvanced ? 'down' : 'right'} size={12} /> {t('advancedSection')}
+              <Icon name={showAdvanced ? 'down' : 'chevron'} size={12} /> {t('advancedSection')}
             </button>
           </div>
 

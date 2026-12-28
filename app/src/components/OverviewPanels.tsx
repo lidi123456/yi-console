@@ -27,7 +27,7 @@ import { basename, clock, lsGet, lsSet, shortPath, timeAgo } from '../util';
 import { isAccountManagerOpen } from './AccountManagerModal';
 import { AgentBadgeStack } from './AgentFilterStrip';
 import type { Item } from './Home';
-import { Icon } from './Icon';
+import { Icon, type IconName } from './Icon';
 import { showChanges } from './SessionActions';
 import { QuotaAccordion, quotaToolsFor, useHostQuotas, useQuotaExpandState } from './StatsView';
 import { DateRangePopover, UsageBarChart, UsageHeatmap } from './StatsWidgets';
@@ -266,7 +266,7 @@ function feedText(f: FeedItem) {
   }
 }
 
-const FEED_ICON: Record<FeedItem['kind'], [string, string]> = {
+const FEED_ICON: Record<FeedItem['kind'], [string, IconName]> = {
   permission: ['warn', 'shield'],
   question: ['warn', 'chat'],
   done: ['ok', 'check'],

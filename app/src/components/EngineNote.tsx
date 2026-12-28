@@ -12,7 +12,7 @@ import {
   splitLeadingEngineBlocks,
   type EngineBlock,
 } from '../engineNote';
-import { Icon } from './Icon';
+import { Icon, type IconName } from './Icon';
 
 const t = getT('bots');
 
@@ -44,7 +44,7 @@ const REPORT_STATES: Record<
 };
 
 /** Icon, one-line title and an optional detail line for a block */
-function describe(b: Block): { icon: string; title: string; detail?: string; tone?: string } {
+function describe(b: Block): { icon: IconName; title: string; detail?: string; tone?: string } {
   const a = b.attrs;
   switch (b.tag) {
     case 'event': {
@@ -229,7 +229,7 @@ export function EngineNote({ text, compact }: { text: string; compact?: boolean 
       )}
       {rows.map((r, i) => (
         <div key={i} className={`engine-note-row ${r.tone ?? ''}`}>
-          <Icon name={r.icon as any} size={13} />
+          <Icon name={r.icon} size={13} />
           <span className="engine-note-title">{r.title}</span>
           {r.detail && <span className="engine-note-detail">{r.detail}</span>}
           {compact && i === 0 && (

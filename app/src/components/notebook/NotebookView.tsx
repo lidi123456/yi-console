@@ -1442,7 +1442,7 @@ export const NotebookView = forwardRef<NotebookViewHandle, NotebookViewProps>(fu
       {pendingRaw !== null && (
         <div className="nb-pending-bar">
           <div className="nb-pending-info">
-            <Icon name="sparkles" size={14} />
+            <Icon name="noteProposal" size={14} />
             <span className="nb-pending-summary">{pendingSummary || t('pendingAiProposal')}</span>
             {pendingDiff?.summary && (
               <span className="nb-pending-stats mono">

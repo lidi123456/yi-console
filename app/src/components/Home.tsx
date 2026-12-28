@@ -24,7 +24,7 @@ import {
 } from '../types';
 import { basename, lsGet, lsSet, shortPath, timeAgo } from '../util';
 import { collectAccountStats, markHomeInboxTriage, openQuickAccounts, openQuickUsageStats, openQuotaDialog } from '../homeQuick';
-import { Icon, StatusSpinner, ToolBadge } from './Icon';
+import { Icon, sideSessionIcon, StatusSpinner, ToolBadge } from './Icon';
 import { FeedPanel, ProjectPanel, WeekPanel } from './OverviewPanels';
 import { openMenu } from './Overlay';
 import { sessionMenu, sideSessionMenu } from './SessionActions';
@@ -325,7 +325,7 @@ const SessionAttnCard = memo(function SessionAttnCard({
             <div className="ov-card-title">
               {x.parent && (
                 <span className={`ov-side-tag${s.review ? ' is-review' : ''}`}>
-                  <Icon name={s.review ? 'review' : 'sideChat'} size={10} />
+                  <Icon name={sideSessionIcon(!!s.review)} size={10} />
                   {s.review ? t('reviewBadge') : t('sideChatBadge')}
                 </span>
               )}
@@ -530,7 +530,7 @@ const LiveRunCard = memo(function LiveRunCard({
         <span className="ov-run-title truncate">
           {x.parent && (
             <span className={`ov-side-tag${s.review ? ' is-review' : ''}`}>
-              <Icon name={s.review ? 'review' : 'sideChat'} size={10} />
+              <Icon name={sideSessionIcon(!!s.review)} size={10} />
               {s.review ? t('reviewBadge') : t('sideChatBadge')}
             </span>
           )}

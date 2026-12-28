@@ -23,7 +23,7 @@ import {
   type ApiKeyFieldSpec,
   type ToolAccountsSummary,
 } from '../types';
-import { Icon } from './Icon';
+import { asIconName, Icon, type IconName } from './Icon';
 
 export const tx = getT('accounts');
 const txDyn = (k: string): string => String(tx(k as never));
@@ -39,11 +39,11 @@ export type LoginKind = 'device' | 'link' | 'paste';
 
 /** One entry of the add chooser */
 export type AddOption =
-  | { kind: 'login'; mode?: string; loginKind: LoginKind; title: string; sub: string; icon: string }
-  | { kind: 'terminal'; title: string; sub: string; icon: string }
-  | { kind: 'apiKey'; title: string; sub?: string; icon: string }
-  | { kind: 'capture'; source?: 'oauth' | 'apiKey'; title: string; sub?: string; icon: string }
-  | { kind: 'import'; title: string; sub: string; icon: string };
+  | { kind: 'login'; mode?: string; loginKind: LoginKind; title: string; sub: string; icon: IconName }
+  | { kind: 'terminal'; title: string; sub: string; icon: IconName }
+  | { kind: 'apiKey'; title: string; sub?: string; icon: IconName }
+  | { kind: 'capture'; source?: 'oauth' | 'apiKey'; title: string; sub?: string; icon: IconName }
+  | { kind: 'import'; title: string; sub: string; icon: IconName };
 
 interface ApiSpec {
   key: ApiKeyFieldSpec;
@@ -143,7 +143,7 @@ export function addOptions(
           kind: 'terminal',
           title: txDyn(flow.titleKey),
           sub: flow.subtitleKey ? txDyn(flow.subtitleKey) : '',
-          icon: flow.icon || 'terminal',
+          icon: asIconName(flow.icon, 'terminal'),
         });
       } else {
         out.push({
@@ -152,7 +152,7 @@ export function addOptions(
           loginKind: flow.dialogKind,
           title: txDyn(flow.titleKey),
           sub: flow.subtitleKey ? txDyn(flow.subtitleKey) : '',
-          icon: flow.icon || 'key',
+          icon: asIconName(flow.icon, 'key'),
         });
       }
     }

@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
 import { getT } from '../../i18n';
-import { Icon } from '../Icon';
+import { Icon, type IconName } from '../Icon';
 
 const ts = getT('settingsSpace');
 
@@ -38,7 +38,7 @@ export function StatusPill({
 }: {
   tone?: 'ok' | 'warn' | 'err' | 'info' | 'muted';
   dot?: boolean;
-  icon?: string;
+  icon?: IconName;
   children: ReactNode;
 }) {
   return (
@@ -108,7 +108,7 @@ export function SettingSection({
   children,
 }: {
   title: ReactNode;
-  icon?: string;
+  icon?: IconName;
   right?: ReactNode;
   first?: boolean;
   children: ReactNode;

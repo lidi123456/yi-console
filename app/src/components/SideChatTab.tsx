@@ -24,7 +24,7 @@ import { openAgentPicker } from './AgentPicker';
 import { AsyncAskCard, ChatView, openAsyncAsk, PermissionCard } from './ChatView';
 import { BgTasks } from './BgTasks';
 import { Composer, startReeditToComposer } from './Composer';
-import { Icon, ToolBadge } from './Icon';
+import { Icon, sideSessionIcon, ToolBadge } from './Icon';
 import { LimitDock } from './LimitDock';
 import { askConfirm, askText } from './Overlay';
 import { PlanDock } from './PlanDock';
@@ -382,7 +382,7 @@ export function SideChatsMenu({
                   {badge && !isReview ? (
                     <ToolBadge tool={badge.tool} size={14} label={badge.label} color={badge.color} />
                   ) : (
-                    <Icon name={isReview ? 'review' : 'sideChat'} size={14} />
+                    <Icon name={sideSessionIcon(isReview)} size={14} />
                   )}
                 </span>
                 <span className="grow">{label}</span>

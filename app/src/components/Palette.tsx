@@ -10,7 +10,7 @@ import { isDiskBackedTabKey, stripDiffTabPrefix } from '../fileTabPredicates';
 import { isHostSession, resolveSessionBadge, sessionToolLabel } from '../types';
 import { HighlightText, buildCrossHostMessageMatches, useSessionContentSearch } from '../sessionContentSearch';
 import { basename, fuzzyScore, lsGet, timeAgo } from '../util';
-import { Icon, StatusSpinner, ToolBadge } from './Icon';
+import { Icon, StatusSpinner, ToolBadge, type IconName } from './Icon';
 import { unseenTurn, useSeenVersion } from '../overview';
 import { isSessionUnread, sessionStatusClass } from '../sidebarStatus';
 
@@ -24,7 +24,7 @@ interface Entry {
   matchCount?: number;
   sectionHeader?: string;
   hostSessionKey?: string;
-  icon?: string;
+  icon?: IconName;
   tool?: string;
   toolLabel?: string;
   toolColor?: string;

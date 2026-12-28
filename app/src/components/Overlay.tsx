@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } fr
 import { useBack } from '../back';
 import { readClipboard, writeClipboard } from '../clipboard';
 import { getT } from '../i18n';
-import { Icon, ToolBadge } from './Icon';
+import { asIconName, Icon, ToolBadge, type IconName } from './Icon';
 import { AgentPickerHost } from './AgentPicker';
 
 const t = getT('overlay');
@@ -42,7 +42,8 @@ interface ChoiceReq {
 
 export interface MenuItem {
   label: string;
-  icon?: string;
+  /** Semantic or glyph icon name (widened with `string & {}` so conditional spreads in menu builders stay ergonomic; validated statically by `icons.test.mjs`). */
+  icon?: IconName | (string & {});
   hint?: string;
   danger?: boolean;
   disabled?: boolean;
@@ -298,7 +299,7 @@ function ContextMenu({ m }: { m: MenuReq }) {
                 it.run();
               }}
             >
-              <span className="ctx-icon">{it.tool ? <ToolBadge tool={it.tool} size={14} label={it.toolLabel} color={it.toolColor} /> : it.icon && <Icon name={it.icon} size={14} />}</span>
+              <span className="ctx-icon">{it.tool ? <ToolBadge tool={it.tool} size={14} label={it.toolLabel} color={it.toolColor} /> : it.icon && <Icon name={asIconName(it.icon)} size={14} />}</span>
               <span className="grow">{it.label}</span>
               {it.hint && <span className="ctx-hint">{it.hint}</span>}
             </button>

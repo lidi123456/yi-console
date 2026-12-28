@@ -1,6 +1,7 @@
 import { browserToolName, desktopToolName, type GatewayEvent } from '../../gatewayFold';
 import { getT } from '../../i18n';
 import { parseOutput } from '../../toolOutput';
+import type { IconName } from '../Icon';
 import type { Item } from './contexts';
 
 const t = getT('chatView');
@@ -327,7 +328,7 @@ export function toolUiLabel(shown: string): string {
   }
 }
 
-export const KIND_ICON: Record<ToolKind, string> = { bash: 'terminal', read: 'file', edit: 'edit', search: 'search', other: 'settings' };
+export const KIND_ICON: Record<ToolKind, IconName> = { bash: 'terminal', read: 'file', edit: 'edit', search: 'search', other: 'settings' };
 
 export const baseName = (p: string) => p.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || p;
 

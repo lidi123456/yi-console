@@ -693,7 +693,7 @@ export function HtmlArtifactView({
       {hasPending && (
         <div className="html-art-pending-bar">
           <div className="html-art-pending-left">
-            <Icon name="review" size={13} />
+            <Icon name="noteProposal" size={13} />
             <span className="truncate">{pendingSummary || t('htmlPendingProposal')}</span>
           </div>
           <div className="html-art-pending-right">

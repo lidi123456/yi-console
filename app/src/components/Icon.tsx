@@ -1,9 +1,9 @@
 import { useId } from 'react';
 import { TOOL_LABEL, type ToolKind } from '../types';
 
-// Inline SVG icons (line style, using currentColor)
-
-const paths: Record<string, string> = {
+// Pure visual glyph paths (named strictly by shape, not by product feature).
+// Line style, 24x24 viewBox, rendered with `currentColor`.
+export const GLYPHS = {
   menu: 'M4 6h16M4 12h16M4 18h16',
   cut: 'M6 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM8.1 7.9L20 20M8.1 16.1L20 4',
   paste: 'M9 4h6v3H9zM9 5H6v16h12V5h-3',
@@ -29,6 +29,7 @@ const paths: Record<string, string> = {
   'fold-all': 'M4 8h12v12H4zM7 14h6M8 8V4h12v12h-4',
   'unfold-all': 'M4 8h12v12H4zM7 14h6M10 11v6M8 8V4h12v12h-4',
   file: 'M6 3h8l4 4v14H6zM14 3v4h4',
+  fileCheck: 'M6 3h8l4 4v14H6zM14 3v4h4M9 13.5l2 2 4-4',
   chart: 'M4 20V10M10 20V4M16 20v-7M22 20H2',
   settings: 'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z',
   terminal: 'M4 5h16v14H4zM8 10l3 2-3 2M13 15h3',
@@ -126,12 +127,56 @@ const paths: Record<string, string> = {
   annotate: 'M4 4h10v8H4zM14 14l6 6M15 20h5v-5',
   coffee: 'M17 8h1a4 4 0 0 1 0 8h-1M3 8h14v9a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4V8zM6 2v3M10 2v3M14 2v3',
   cpu: 'M7 7h10v10H7zM9 3v4M15 3v4M9 17v4M15 17v4M3 9h4M3 15h4M17 9h4M17 15h4M10 10h4v4h-4z',
-  review: 'M6 3h8l4 4v14H6zM14 3v4h4M9 13.5l2 2 4-4',
   film: 'M4 5h16v14H4zM8 5v14M16 5v14M4 9h4M16 9h4M4 15h4M16 15h4',
   music: 'M9 18V5l12-2v13M6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM18 19a3 3 0 1 0 0-6 3 3 0 0 0 0 6z',
-};
+} as const satisfies Record<string, string>;
 
-export function Icon({ name, size = 18 }: { name: keyof typeof paths | string; size?: number }) {
+export type GlyphName = keyof typeof GLYPHS;
+
+/**
+ * Semantic domain icon aliases (single source of truth).
+ * Product features reference a semantic key here instead of hardcoding raw glyph names,
+ * so restyling a feature icon changes 1 line here without touching call sites or unrelated domains.
+ */
+export const SEMANTIC_ICONS = {
+  /** AI code review entry points, tabs, badges, and references */
+  aiReview: 'sparkles',
+  /** Notes AI pending write / diff proposal confirmation banners */
+  noteProposal: 'fileCheck',
+} as const satisfies Record<string, GlyphName>;
+
+export type SemanticIconName = keyof typeof SEMANTIC_ICONS;
+export type IconName = GlyphName | SemanticIconName;
+
+const hasOwn = <T extends object>(obj: T, key: string): key is Extract<keyof T, string> =>
+  Object.prototype.hasOwnProperty.call(obj, key);
+
+/** Narrow an external/untyped string (e.g. daemon schema icon) to a valid `IconName`. */
+export function asIconName(raw: string | null | undefined, fallback: IconName = 'file'): IconName {
+  if (!raw) return fallback;
+  return hasOwn(SEMANTIC_ICONS, raw) || hasOwn(GLYPHS, raw) ? (raw as IconName) : fallback;
+}
+
+/** Resolve a semantic or glyph icon name to its SVG path string (falls back to `file`). */
+export function resolveIconPath(name: IconName): string {
+  const glyph: string = hasOwn(SEMANTIC_ICONS, name) ? SEMANTIC_ICONS[name] : name;
+  return hasOwn(GLYPHS, glyph) ? GLYPHS[glyph] : GLYPHS.file;
+}
+
+/** Shared icon selector for side-chat vs AI code-review sessions. */
+export function sideSessionIcon(isReview: boolean): IconName {
+  return isReview ? 'aiReview' : 'sideChat';
+}
+
+/** Shared icon selector for Notes files/artifacts (.ipynb -> code, .html -> globe, else note). */
+export function noteAssetIcon(path?: string | null): IconName {
+  if (!path) return 'note';
+  if (path.toLowerCase().endsWith('.ipynb')) return 'code';
+  if (/\.html?$/i.test(path)) return 'globe';
+  return 'note';
+}
+
+export function Icon({ name, size = 18 }: { name: IconName; size?: number }) {
   return (
     <svg
       width={size}
@@ -145,7 +190,7 @@ export function Icon({ name, size = 18 }: { name: keyof typeof paths | string; s
       aria-hidden="true"
       className="icon"
     >
-      <path d={paths[name] ?? paths.file} />
+      <path d={resolveIconPath(name)} />
     </svg>
   );
 }

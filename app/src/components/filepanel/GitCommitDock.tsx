@@ -3,7 +3,7 @@ import { getT } from '../../i18n';
 import { setActiveReviewId } from '../../reviewState';
 import { hostStatus } from '../../store';
 import { resolveSessionBadge, sessionToolLabel, type ReviewSessionMeta, type SessionInfo, type TurnCheckpoint } from '../../types';
-import { Icon, ToolBadge } from '../Icon';
+import { Icon, ToolBadge, type IconName } from '../Icon';
 import type { BranchesResult, WorktreeEntry } from '../GitOpsDialogs';
 import type { MergeDialogPreset } from '../MergeBranchDialog';
 import { openMenu } from '../Overlay';
@@ -377,7 +377,7 @@ export function ReviewOverviewBar({
                 { clientX: r.right - 220, clientY: r.bottom + 4 },
                 reviewSessions.map((rs) => ({
                   label: sideChatTitle(rs),
-                  icon: 'review',
+                  icon: 'aiReview',
                   active: rs.id === activeReviewId,
                   hint:
                     rs.review?.scopeLabel ??
@@ -439,7 +439,7 @@ export function GitCommitDock({
   onOpenReview: () => void;
 }) {
   let splitPrimary = false;
-  let splitIcon = 'refresh';
+  let splitIcon: IconName = 'refresh';
   let splitLabel: string = tx('syncBtnShort');
   let splitTitle: string = tx('fetchRemotesAction');
   let splitRun: () => void = () => onFetch();
@@ -525,7 +525,7 @@ export function GitCommitDock({
         </div>
         {!standalone && (
           <button type="button" className="wp-dock-btn ai" title={tx('crossToolReviewTitle')} onClick={onOpenReview}>
-            <Icon name="review" size={13} />
+            <Icon name="aiReview" size={13} />
             <span>{tx('reviewBtn')}</span>
           </button>
         )}

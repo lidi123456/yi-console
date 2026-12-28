@@ -20,6 +20,7 @@ import { openAgentPicker } from './AgentPicker';
 import { openBatchDeleteModal } from './BatchDeleteModal';
 import { openBrowserProfileModal } from './BrowserProfileModal';
 import { closeWebTabsMatching, NATIVE_WEB, nativeProfileDelete, nativeProfileStorageId } from './NativeWeb';
+import { sideSessionIcon } from './Icon';
 import { askConfirm, askText, openMenu, type MenuItem } from './Overlay';
 
 const tx = getT('sessionActions');
@@ -867,7 +868,7 @@ export function sessionMenu(
 export function sideSessionMenu(hostId: string, side: SessionInfo, parent: SessionInfo): (MenuItem | '-')[] {
   const alive = side.status !== 'exited' && side.status !== 'error';
   return [
-    { label: tx('openSideChat'), icon: side.review ? 'review' : 'sideChat', run: () => navigate({ kind: 'session', hostId, sessionId: side.id }) },
+    { label: tx('openSideChat'), icon: sideSessionIcon(!!side.review), run: () => navigate({ kind: 'session', hostId, sessionId: side.id }) },
     { label: tx('openParentSession'), icon: 'chat', run: () => navigate({ kind: 'session', hostId, sessionId: parent.id }) },
     { label: tx('rename'), icon: 'edit', run: () => renameSession(hostId, side) },
     '-',

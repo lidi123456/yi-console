@@ -1942,7 +1942,7 @@ export function NoteTabPane({
       {pendingCreate && (
         <div className="ne-diff-bar">
           <span className="ne-diff-bar-title truncate">
-            <Icon name="sparkles" size={13} />
+            <Icon name="noteProposal" size={13} />
             <span className="truncate">
               {pendingCreate.summary || t('aiActivityPending', { title: detail.meta.title })}
             </span>
@@ -1974,7 +1974,7 @@ export function NoteTabPane({
         <div className="ne-board-diff-bar">
           <div className="ne-board-diff-head">
             <span className="ne-diff-bar-title">
-              <Icon name="review" size={13} />
+              <Icon name="noteProposal" size={13} />
               <span>{pendingWrite.summary || t('aiBoardProposalTitle')}</span>
             </span>
             {activeDiffSummary && (
@@ -2037,7 +2037,7 @@ export function NoteTabPane({
       {!pendingCreate && !isBoardPending && !isNotebook && !isHtml && pendingWrite && activeDiffSummary && (
         <div className="ne-diff-bar">
           <span className="ne-diff-bar-title">
-            <Icon name="review" size={13} />
+            <Icon name="noteProposal" size={13} />
             <span>{t('aiDiffProposalCount', { count: Math.max(1, activeDiffSummary.hunks.length) })}</span>
           </span>
           <span className="diff-add">{`+${activeDiffSummary.totalAdded}`}</span>

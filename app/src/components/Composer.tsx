@@ -82,7 +82,7 @@ import { loadSessionImageData } from './ChatView';
 
 import { openImage } from './Lightbox';
 import { imageMenu } from './ImageMenu';
-import { Icon } from './Icon';
+import { Icon, sideSessionIcon, type IconName } from './Icon';
 import { askText, openMenu } from './Overlay';
 import { getCopiedRef, INSERT_COMPOSER, toB64 } from '../composerBridge';
 import { consumeBotComposerPrefill, PREFILL_BOT_COMPOSER_EVENT } from '../bots';
@@ -299,7 +299,7 @@ interface PopItem {
   desc?: string;
   searchExtra?: string;
   group: string;
-  icon: string;
+  icon: IconName;
   apply: () => void;
 }
 
@@ -627,7 +627,7 @@ export function Composer({
               label: sideChatTitle(sc),
               desc: sc.status === 'running' || sc.status === 'starting' ? t('sideChatRunningHint') : t('sideChatMentionHint'),
               group: t('sideChatsGroup'),
-              icon: 'sideChat',
+              icon: sideSessionIcon(!!sc.review),
               apply: () => {
                 replaceTrigger('');
                 void bringSideChatToMain(hostId, info.id, sc);
@@ -719,7 +719,7 @@ export function Composer({
               label: 'side',
               desc: t('sideChatSlashDesc'),
               group: 'Yi Console',
-              icon: 'sideChat',
+              icon: 'sideChat' as const,
               apply: () => replaceTrigger('/side '),
             },
             {
@@ -727,7 +727,7 @@ export function Composer({
               label: 'btw',
               desc: t('sideChatBtwDesc'),
               group: 'Yi Console',
-              icon: 'sideChat',
+              icon: 'sideChat' as const,
               apply: () => replaceTrigger('/btw '),
             },
           ]
@@ -739,7 +739,7 @@ export function Composer({
         label: `mode ${id}`,
         desc: `${label}${tUtil('colonSep')}${desc}`,
         group: 'Yi Console',
-        icon: 'shield',
+        icon: 'shield' as const,
         apply: () => (clearSlash(), setPermMode(hostId, info, id)),
       })),
       ...(!compact && !isBotMain && caps.slashCommands.supportsBuiltinReview

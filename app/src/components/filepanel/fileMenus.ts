@@ -25,6 +25,7 @@ import { gitMark } from '../fileIcons';
 import type { QuickMode } from '../QuickOpen';
 import {
   commitTabLabel,
+  fileTabIcon,
   isHtml,
   isUntitled,
   norm,
@@ -75,25 +76,7 @@ export function openTabsOverflowMenu(
                 : isWebTab(t)
                   ? webTabTitle(t)
                   : commitTabLabel(t) ?? opts.nameOf(t),
-        icon: isSideTab(t)
-          ? isRevSide
-            ? 'review'
-            : 'sideChat'
-          : isSubagentTab(t)
-            ? 'chat'
-            : isReviewTab(t)
-              ? 'review'
-              : isNoteTab(t)
-                ? parsedNote?.path.toLowerCase().endsWith('.ipynb')
-                  ? 'code'
-                  : /\.html?$/i.test(parsedNote?.path ?? '')
-                    ? 'globe'
-                    : 'note'
-                : isWebTab(t)
-                  ? 'globe'
-                  : isCommitTab(t) || isDiffT
-                    ? 'diff'
-                    : 'file',
+        icon: fileTabIcon(t, { isReviewSide: isRevSide }),
         hint:
           isSideTab(t) || isSubagentTab(t) || isReviewTab(t) || isCommitTab(t) || isUntitled(t)
             ? undefined

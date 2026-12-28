@@ -1,7 +1,11 @@
+import { isCommitTabKey, isDiffTab } from '../../fileTabPredicates';
 import { getT } from '../../i18n';
+import { isNoteTab, parseNoteTab } from '../../noteTabPath';
 import type { PanelNavPoint } from '../../panelNavHistory';
+import { isSubagentTab } from '../../subagentTab';
 import type { DirEntry } from '../../types';
 import { parseCommitTab } from '../GitHistory';
+import { noteAssetIcon, sideSessionIcon, type IconName } from '../Icon';
 
 const tx = getT('filePanel');
 
@@ -370,3 +374,14 @@ export const hasFileExt = (p: string) => {
   const dot = n.lastIndexOf('.');
   return dot > 0 && dot < n.length - 1 && /^[a-z0-9_-]{1,12}$/i.test(n.slice(dot + 1));
 };
+
+/** Shared icon resolver for FilePanel tabs (used by TabBar and the overflow tab menu). */
+export function fileTabIcon(t: string, opts: { isReviewSide?: boolean } = {}): IconName {
+  if (t.startsWith('side:')) return sideSessionIcon(!!opts.isReviewSide);
+  if (isSubagentTab(t)) return 'chat';
+  if (t.startsWith('review:')) return 'aiReview';
+  if (isNoteTab(t)) return noteAssetIcon(parseNoteTab(t)?.path);
+  if (t.startsWith('web:') || t.startsWith('aiweb:')) return 'globe';
+  if (isCommitTabKey(t) || isDiffTab(t)) return 'diff';
+  return 'file';
+}

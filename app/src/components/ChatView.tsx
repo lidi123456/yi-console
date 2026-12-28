@@ -1291,7 +1291,7 @@ export const ChatView = memo(function ChatView({
                 )}
                 {followUp.ref && (
                   <div className="msg-review-ref">
-                    <Icon name="review" size={12} />
+                    <Icon name="aiReview" size={12} />
                     {followUp.ref.file && (
                       <span className="mono msg-review-ref-loc">
                         {followUp.ref.file}

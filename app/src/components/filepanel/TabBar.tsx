@@ -19,7 +19,7 @@ import { getReviewMeta, isReviewTab } from '../ReviewTab';
 import { isSideTab, sideTabSession } from '../SideChatTab';
 import { isSubagentTab } from '../../subagentTab';
 import { AiTabIcon } from './Breadcrumbs';
-import { baseName, isGitIgnored, isUntitled, norm, type GitFile, type GitInfo } from './utils';
+import { baseName, fileTabIcon, isGitIgnored, isUntitled, norm, type GitFile, type GitInfo } from './utils';
 
 const tx = getT('filePanel');
 
@@ -145,7 +145,7 @@ export function TabBar({
                 onAuxClick={(e) => e.button === 1 && closeTab(t)}
                 onContextMenu={(e) => openMenu(e, [{ label: tx('close'), icon: 'x', run: () => closeTab(t) }, ...closeItems(t)])}
               >
-                {sattn ? <span className="wp-side-dot attn" /> : sbusy ? <span className="wp-side-dot running" /> : <Icon name={isRevSide ? 'review' : 'sideChat'} size={13} />}
+                {sattn ? <span className="wp-side-dot attn" /> : sbusy ? <span className="wp-side-dot running" /> : <Icon name={fileTabIcon(t, { isReviewSide: isRevSide })} size={13} />}
                 <span className="truncate">{label}</span>
                 <button
                   className="wp-ftab-x"
@@ -198,8 +198,6 @@ export function TabBar({
           if (isNoteTab(t)) {
             const parsedNote = parseNoteTab(t);
             const label = noteTitles?.[t] || noteTabLabel(t);
-            const isNb = Boolean(parsedNote?.path.toLowerCase().endsWith('.ipynb'));
-            const isHtmlNote = Boolean(parsedNote && /\.html?$/i.test(parsedNote.path));
             const tip = parsedNote ? `${parsedNote.vaultId} · ${parsedNote.path}` : label;
             return (
               <div
@@ -233,7 +231,7 @@ export function TabBar({
                   ])
                 }
               >
-                <Icon name={isNb ? 'code' : isHtmlNote ? 'globe' : 'note'} size={13} />
+                <Icon name={fileTabIcon(t)} size={13} />
                 <span className="truncate">{label}</span>
                 <button
                   className="wp-ftab-x"
@@ -260,7 +258,7 @@ export function TabBar({
                 onAuxClick={(e) => e.button === 1 && closeTab(t)}
                 onContextMenu={(e) => openMenu(e, [{ label: tx('close'), icon: 'x', run: () => closeTab(t) }, ...closeItems(t)])}
               >
-                <Icon name="review" size={13} />
+                <Icon name={fileTabIcon(t)} size={13} />
                 <span className="truncate">{reviewTabLabel(t)}</span>
                 <button
                   className="wp-ftab-x"
