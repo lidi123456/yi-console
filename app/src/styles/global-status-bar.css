@@ -13,7 +13,7 @@
   border-top: 1px solid var(--hairline);
   background: var(--shell-bg);
   font-size: 12.5px;
-  line-height: 1;
+  line-height: 1.4;
   color: var(--text-2);
   user-select: none;
   -webkit-user-select: none;
@@ -60,6 +60,7 @@
 
 .gsb-text {
   min-width: 0;
+  line-height: 1.4;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -184,7 +185,7 @@
   margin: 0;
   opacity: 1;
   font-size: 12.5px;
-  line-height: 1;
+  line-height: 1.4;
   color: var(--text-2);
   overflow: hidden;
 }
@@ -210,7 +211,7 @@
 
 .global-statusbar .status-line.status-line-slot .sl-cmd {
   font-size: 12px;
-  line-height: 1;
+  line-height: 1.4;
   white-space: nowrap;
 }
 
@@ -226,7 +227,7 @@
   padding: 0 6px;
   border-radius: 5px;
   font-size: 12px;
-  line-height: 1;
+  line-height: 1.25;
   color: var(--text-2);
 }
 

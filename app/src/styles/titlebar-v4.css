@@ -96,7 +96,7 @@
   border: 1px solid var(--side-search-border);
   color: var(--shell-muted);
   font-size: 12px;
-  line-height: 1;
+  line-height: 1.4;
   transition: background 140ms var(--ease-out), border-color 140ms var(--ease-out), color 140ms var(--ease-out);
 }
 

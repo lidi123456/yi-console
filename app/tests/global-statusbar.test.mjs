@@ -503,6 +503,10 @@ describe('global-status-bar.css contracts', () => {
     assert.match(css, /\.gsb-sep\b/);
     assert.match(css, /\.global-statusbar\s+\.status-line\.status-line-slot\b/);
     assert.match(css, /\.global-statusbar\s+\.status-line\.status-line-slot::before\b/);
+    // Guard against line-height: 1 clipping glyph descenders (g, y, p, q) on overflow: hidden text
+    assert.match(css, /\.global-statusbar\s*\{[\s\S]*?line-height:\s*1\.4;/);
+    assert.match(css, /\.gsb-text\s*\{[\s\S]*?line-height:\s*1\.4;/);
+    assert.doesNotMatch(css, /line-height:\s*1;/, 'global-status-bar.css must not use line-height: 1 (clips descenders under overflow: hidden)');
   });
 
   test('uses only existing semantic CSS tokens with zero dark-mode parity blocks, CJK text, or concrete agent names', () => {

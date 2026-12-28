@@ -2,6 +2,7 @@
 import { createRoot } from 'react-dom/client';
 import '@fontsource-variable/inter';
 import { App } from '../src/App';
+import { clearFilePanelSessionStorage, filePanelOpenKey, filePanelTreeOpenKey } from '../src/filePanelLayout';
 import { setLangPref } from '../src/i18n';
 import { sideTabPath } from '../src/sideChat';
 import { navigate, openFileInPanel, openNewSession, openSettings, setState, type HostEntry } from '../src/store';
@@ -381,19 +382,19 @@ const sideReviewEvents: HubEvent[] = [
       JSON.stringify([
         {
           severity: 'medium',
-          title: '窄屏旁路顶栏按钮宽度需防截断',
-          file: 'app/src/styles/review-git.css',
-          line: 2626,
-          summary: '组合展示用量与上下文百分比（如 228.0M · 36%）时可能超过 108px 上限。',
-          suggestion: '为 .wp-side-usage-btn 放宽 max-width 至 148px。',
+          title: '深色模式 muted 文本对比度仍需复核边界色阶',
+          file: 'app/src/styles/tokens.css',
+          line: 9,
+          summary: '--shell-muted 在深色底栏与悬停背景叠加时对比度接近 WCAG AA 下限。',
+          suggestion: '建议保持 #8896ab 及以上明度并补充暗色底栏回归截图校验。',
         },
         {
           severity: 'low',
-          title: '桌面端旁路输入框与主对话底线对齐',
-          file: 'app/src/components/ReviewTab.tsx',
-          line: 2566,
-          summary: '移除桌面端冗余内联 StatusLine 后左右输入框底边完全齐平。',
-          suggestion: '保持移动端继续挂载 compact StatusLine。',
+          title: '表面层级 --bg-2 与 --panel 同值时建议补充 hairline 边框',
+          file: 'app/src/styles/tokens.css',
+          line: 4,
+          summary: '暗色卡片背景与二级表面同为 #191e2a，依赖 1px hairline 区分层次。',
+          suggestion: '确保卡片与状态栏统一使用 var(--hairline) 保持轮廓清晰。',
         },
       ]),
       '```',
@@ -463,7 +464,8 @@ const sideDemoSessions: SessionInfo[] = [
   },
 ];
 
-const sideParam = query.get('side');
+const rawSide = query.get('side');
+const sideParam = rawSide === 'review' || rawSide === 'chat' ? rawSide : null;
 const activeLocalSessions: SessionInfo[] = sideParam ? [...localSessions, ...sideDemoSessions] : localSessions;
 
 const OLD_TOKENS_SAMPLE = `:root[data-theme='dark'] {
@@ -646,8 +648,10 @@ class FixtureSocket {
         const s = activeLocalSessions.find((x) => x.id === sid) ?? activeLocalSessions[0];
         const evs = sid === 's-side-review' ? sideReviewEvents : sid === 's-side-chat' ? sideChatEvents : chatEvents;
         result = { info: s, events: evs, hasMore: false, live: {}, liveThinking: {} };
-      } else if (method === 'review.state') {
-        result = { dispositions: {} };
+      } else if (method === 'review.findings.get') {
+        result = { findings: [], prose: '', round: 0, hasStructured: false, dispositions: {} };
+      } else if (method === 'review.finding.resolve') {
+        result = { ok: true };
       } else if (method === 'session.userMessages') {
         result = { items: [{ seq: 1, ts: chatEvents[0].ts, text: (chatEvents[0] as { text: string }).text }] };
       } else if (method === 'stats.usage') {
@@ -777,12 +781,12 @@ localStorage.setItem(
   }),
 );
 
-// Optionally pre-open the split file panel or a specific side-chat / review tab on the chat demo session
+// Reset persisted FilePanel state for the demo session before applying query-driven panel mode
+// so cross-view navigations in the same browser context never leak stale tree/tab state.
+clearFilePanelSessionStorage('local', 's-chat-demo');
 if (query.get('split') === '1' || sideParam) {
-  localStorage.setItem('file-panel-local::s-chat-demo', JSON.stringify(true));
-  if (sideParam) localStorage.setItem('wp-tree-local::s-chat-demo', JSON.stringify(false));
-} else {
-  localStorage.removeItem('file-panel-local::s-chat-demo');
+  localStorage.setItem(filePanelOpenKey('local::s-chat-demo'), JSON.stringify(true));
+  if (sideParam) localStorage.setItem(filePanelTreeOpenKey('local::s-chat-demo'), JSON.stringify(false));
 }
 
 setLangPref(query.get('lang') === 'en' ? 'en' : 'zh');
