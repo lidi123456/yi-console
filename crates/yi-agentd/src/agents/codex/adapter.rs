@@ -652,27 +652,8 @@ fn emit_commands(st: &State, em: &Emitter) {
 }
 
 fn match_prefix_block_end(trimmed: &str) -> Option<usize> {
-    const PREFIX_TAGS: &[&str] = &[
-        "yi-account-handoff",
-        "yi-workspace-handoff",
-        "yi-side-context",
-        "yi-session-naming",
-        "notes",
-        "soul-updated",
-        "memories",
-        "connectors",
-        "connectors-updated",
-        "sops",
-        "sops-updated",
-    ];
-    let inner = trimmed.strip_prefix('<')?;
-    let tag = PREFIX_TAGS.iter().copied().find(|t| {
-        inner
-            .strip_prefix(t)
-            .is_some_and(|after| after.starts_with('>') || after.starts_with(char::is_whitespace))
-    })?;
-    let close = format!("</{tag}>");
-    trimmed.find(&close).map(|end| end + close.len())
+    crate::util::match_leading_tagged_block_end(trimmed, crate::util::SYSTEM_WRAPPER_TAGS)
+        .or_else(|| crate::util::match_leading_tagged_block_end(trimmed, crate::util::OWNER_SYNC_TAGS))
 }
 
 fn handoff_body_start(text: &str) -> usize {
@@ -3082,6 +3063,18 @@ mod tests {
         );
         assert_eq!(
             extra_naming,
+            vec![json!({"type": "skill", "name": "my-skill", "path": "/skills/my-skill/SKILL.md"})]
+        );
+
+        // 2c) Attributed `<yi-cmd name="subagent">` wrapper is skipped so Codex `/<skill>` inside body still resolves
+        let with_cmd = "<yi-cmd name=\"subagent\">\nDelegate via spawn_subagent.\n</yi-cmd>\n\n/my-skill continue";
+        let (rewritten_cmd, extra_cmd) = prepare_skill_inputs(with_cmd, &skills);
+        assert_eq!(
+            rewritten_cmd,
+            "<yi-cmd name=\"subagent\">\nDelegate via spawn_subagent.\n</yi-cmd>\n\n$my-skill continue"
+        );
+        assert_eq!(
+            extra_cmd,
             vec![json!({"type": "skill", "name": "my-skill", "path": "/skills/my-skill/SKILL.md"})]
         );
 

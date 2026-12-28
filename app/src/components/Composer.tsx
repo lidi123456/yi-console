@@ -542,7 +542,7 @@ export function Composer({
       alive = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [!!slash, hostId, info.id, info.status, info.cwd, info.accountId]);
+  }, [!!slash, hostId, info.id, info.status, info.cwd, info.accountId, info.permissionMode]);
 
   // @ files and notes: search the session directory and Notes vault after a debounce
   const atQuery = at?.[1];
@@ -810,7 +810,35 @@ export function Composer({
       icon: 'file',
       apply: () => replaceTrigger(s.text),
     }));
-    const nonBuiltin = commands.filter((c) => !builtin.some((b) => b.label === c.name));
+    const consoleDesc = (c: SlashCommand): string | undefined => {
+      const known: Record<string, string> = {
+        subagent: t('subagentSlashDesc'),
+      };
+      return known[c.name.toLowerCase()] ?? c.description;
+    };
+    const consoleRaw = commands.filter(
+      (c) => c.kind === 'console' && !builtin.some((b) => b.label.toLowerCase() === c.name.toLowerCase()),
+    );
+    const consoleCmds: PopItem[] = consoleRaw.map((c) => ({
+      key: `c-${c.name}`,
+      label: c.name + (c.hint ? ` ${c.hint}` : ''),
+      desc: consoleDesc(c),
+      searchExtra: c.displayName,
+      group: 'Yi Console',
+      icon: 'bot' as const,
+      apply: () => replaceTrigger(`/${c.name} `),
+    }));
+    if (consoleCmds.length > 0) {
+      const modelIdx = builtin.findIndex((b) => b.key === 'b-model');
+      builtin.splice(modelIdx >= 0 ? modelIdx : 0, 0, ...consoleCmds);
+    }
+    const consoleNames = new Set(consoleRaw.map((c) => c.name.toLowerCase()));
+    const nonBuiltin = commands.filter(
+      (c) =>
+        c.kind !== 'console' &&
+        !consoleNames.has(c.name.toLowerCase()) &&
+        !builtin.some((b) => b.label.toLowerCase() === c.name.toLowerCase()),
+    );
     const toToolItem = (c: SlashCommand, group: string): PopItem => ({
       key: `t-${c.name}`,
       label: c.name + (c.hint ? ` ${c.hint}` : ''),

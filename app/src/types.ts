@@ -593,7 +593,7 @@ export interface SlashCommand {
   name: string;
   description?: string;
   hint?: string;
-  kind?: 'command' | 'skill';
+  kind?: 'command' | 'skill' | 'console';
   displayName?: string;
   scope?: string;
 }

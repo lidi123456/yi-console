@@ -81,6 +81,19 @@ pub(super) fn is_control_slash_text(text: &str) -> bool {
     leading_slash_token(text).is_some_and(|name| is_always_control_slash(name) || is_meta_control_slash(name))
 }
 
+/// Normalized prompt text passed to `supports_mid_turn_steer`.
+/// Internal Yi Console slash commands expand into `<yi-cmd ...>` (byte 0 is `<`, not `/`),
+/// so probing with `"<yi-cmd>"` avoids false rejection when the raw input or its body starts with `/`.
+fn steer_probe_text<'a>(info: &SessionInfo, text: &'a str) -> &'a str {
+    if info.mode == SessionMode::Structured
+        && crate::console_mcp::commands::match_command(text).is_some()
+    {
+        "<yi-cmd>"
+    } else {
+        text
+    }
+}
+
 /// Whether a message sent while the session is busy can be delivered immediately to the running
 /// adapter (mid-turn steer, read at the next tool call / model step) instead of waiting in the hub queue.
 pub(super) fn supports_mid_turn_steer(
@@ -96,6 +109,34 @@ pub(super) fn supports_mid_turn_steer(
 }
 
 impl Hub {
+    /// Validate and match a Yi Console internal slash command (Structured chat mode only).
+    /// Returns `Ok(None)` for regular prompts and terminal mode, `Ok(Some((cmd, body)))` when
+    /// authorized, or `Err(AppError)` when the user invoked a registered command without permission.
+    fn check_console_slash_command(
+        &self,
+        info: &SessionInfo,
+        text: &str,
+    ) -> Result<Option<(&'static crate::console_mcp::commands::ConsoleSlashCommand, String)>> {
+        if info.mode != SessionMode::Structured {
+            return Ok(None);
+        }
+        let Some((cmd, body)) = crate::console_mcp::commands::match_command(text) else {
+            return Ok(None);
+        };
+        if let Err(reason) = crate::console_mcp::commands::authorize_command(self, info, cmd) {
+            let cmd_label = format!("/{}", cmd.name);
+            return Err(AppError::coded(
+                error_codes::FORBIDDEN,
+                "console.slashUnavailable",
+                format!("Command `{cmd_label}` is unavailable in this session: {reason}"),
+            )
+            .param("command", cmd_label)
+            .param("reason", reason)
+            .into());
+        }
+        Ok(Some((cmd, body.to_string())))
+    }
+
     /// Send a user message; resumes automatically if the process has exited.
     /// With `queue` true and the turn still running: Claude, Codex, Antigravity, Qoder, CodeBuddy,
     /// and Kiro (plain text, non-slash, not waiting on permission) receive it directly and read it
@@ -195,6 +236,12 @@ impl Hub {
             self.remove_images(id, &refs);
             return Err(AppError::unsupported("session.terminalNoImages", "Terminal mode does not support sending images").into());
         }
+        // Pre-queue validation for internal Yi Console slash commands (Structured mode only):
+        // unauthorized commands fail immediately instead of entering the queue and stalling on dequeue.
+        if let Err(e) = self.check_console_slash_command(&info, text) {
+            self.remove_images(id, &refs);
+            return Err(e);
+        }
         // The user carried on by hand: cancel any armed automatic continue and invalidate any in-flight quota probe.
         self.cancel_resume(id, "manual");
         self.clear_auto_resume_paused_and_tripped(id);
@@ -247,7 +294,7 @@ impl Hub {
         let queue_empty = rt.queue.lock().unwrap().is_empty();
         let restart_pending = rt.proc.lock().unwrap().restart_pending;
         let pending_worktree = rt.turn.lock().unwrap().pending_enter_worktree.is_some();
-        let can_steer = supports_mid_turn_steer(self, &info, text, !refs.is_empty())
+        let can_steer = supports_mid_turn_steer(self, &info, steer_probe_text(&info, text), !refs.is_empty())
             && !restart_pending
             && !pending_worktree;
         let steer = match delivery {
@@ -540,8 +587,19 @@ impl Hub {
         human_takeover: bool,
     ) -> std::result::Result<(), DeliverError> {
         let id = info.id.as_str();
+        let console_cmd = self
+            .check_console_slash_command(info, text)
+            .map_err(DeliverError::BeforeCommit)?;
         let settings_snap = self.settings.read().unwrap().clone();
-        let slash = if let Some(agent) = self.agents.resolve_session(info, &settings_snap) {
+        let slash = if console_cmd.is_some() {
+            // Internal Yi Console slash commands expand into a `<yi-cmd>` prompt (byte 0 is `<`, not `/`),
+            // so they must bypass native CLI slash classification and keep checkpoints/handoffs/naming intact.
+            crate::agents::SlashDecision {
+                is_control_slash: false,
+                defer_handoff: false,
+                allow_handoff_on_compact: false,
+            }
+        } else if let Some(agent) = self.agents.resolve_session(info, &settings_snap) {
             let is_skill = self.is_skill_invocation(rt, info, text);
             agent.classify_slash_input(text, is_skill)
         } else {
@@ -770,12 +828,16 @@ impl Hub {
                 prefix_parts.push(nh.as_str());
             }
         }
+        let expanded_cmd_text = console_cmd
+            .as_ref()
+            .map(|(cmd, body)| crate::console_mcp::commands::expand_command(info, cmd, body));
+        let adapter_body = expanded_cmd_text.as_deref().unwrap_or(text);
         let adapter_text = if prefix_parts.is_empty() && suffix_parts.is_empty() {
-            text.to_string()
+            adapter_body.to_string()
         } else {
             let mut parts: Vec<&str> = Vec::with_capacity(prefix_parts.len() + 1 + suffix_parts.len());
             parts.extend(prefix_parts);
-            parts.push(text);
+            parts.push(adapter_body);
             parts.extend(suffix_parts);
             parts.join("\n\n")
         };
@@ -887,7 +949,11 @@ impl Hub {
             && info.worktree.as_ref().is_some_and(|w| w.temporary_branch)
             && !is_control_slash
         {
-            let clean = strip_handoff_prefix(text);
+            let rename_src = console_cmd
+                .as_ref()
+                .map(|(_, body)| body.as_str())
+                .unwrap_or(text);
+            let clean = strip_handoff_prefix(rename_src);
             if !clean.is_empty() {
                 self.maybe_auto_rename_worktree(id, clean);
             }
@@ -1195,7 +1261,12 @@ impl Hub {
                         && info.turn.as_ref().is_some_and(|t| t.ended_at.is_none()));
                 let restart_pending = rt.proc.lock().unwrap().restart_pending;
                 let pending_worktree = rt.turn.lock().unwrap().pending_enter_worktree.is_some();
-                let can_steer = supports_mid_turn_steer(self, &info, &item.text, !item.images.is_empty())
+                let can_steer = supports_mid_turn_steer(
+                    self,
+                    &info,
+                    steer_probe_text(&info, &item.text),
+                    !item.images.is_empty(),
+                )
                     && !restart_pending
                     && !pending_worktree;
                 if busy && self.running_tx(&rt).is_some() && !can_steer {
@@ -1226,9 +1297,10 @@ impl Hub {
         match action {
             "edit" => {
                 let text = p["text"].as_str().unwrap_or("");
+                let info = rt.info.lock().unwrap().clone();
                 {
-                    let mut q = rt.queue.lock().unwrap();
-                    let item = q.iter_mut().find(|x| x.id == qid).ok_or_else(gone)?;
+                    let q = rt.queue.lock().unwrap();
+                    let item = q.iter().find(|x| x.id == qid).ok_or_else(gone)?;
                     if item.origin.as_deref() == Some(crate::scheduler::SCHEDULE_ORIGIN) {
                         return Err(AppError::unsupported(
                             "session.cannotEditScheduled",
@@ -1239,6 +1311,12 @@ impl Hub {
                     if text.trim().is_empty() && item.images.is_empty() {
                         return Err(AppError::coded(error_codes::INVALID_PARAMS, "session.messageEmpty", "Message cannot be empty").into());
                     }
+                }
+                // Re-validate internal Yi Console slash commands so queue editing cannot bypass pre-queue auth.
+                self.check_console_slash_command(&info, text)?;
+                {
+                    let mut q = rt.queue.lock().unwrap();
+                    let item = q.iter_mut().find(|x| x.id == qid).ok_or_else(gone)?;
                     item.text = text.to_string();
                 }
                 self.sync_queue(&rt);
@@ -2109,28 +2187,7 @@ fn truncate_for_side(text: &str, max_chars: usize, parent_id: &str, seq: i64) ->
 }
 
 pub(crate) fn strip_handoff_prefix(text: &str) -> &str {
-    const TAGS: &[(&str, &str)] = &[
-        ("<yi-account-handoff>", "</yi-account-handoff>"),
-        ("<yi-workspace-handoff>", "</yi-workspace-handoff>"),
-        ("<yi-side-context>", "</yi-side-context>"),
-        ("<yi-rewind-context>", "</yi-rewind-context>"),
-        ("<yi-session-naming>", "</yi-session-naming>"),
-    ];
-    let mut t = text.trim();
-    loop {
-        let mut changed = false;
-        for &(open, close) in TAGS {
-            if t.starts_with(open) {
-                if let Some(idx) = t.find(close) {
-                    t = t[idx + close.len()..].trim();
-                    changed = true;
-                }
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
+    let mut t = crate::util::strip_leading_tagged_blocks(text, crate::util::SYSTEM_WRAPPER_TAGS);
     while let Some(without_close) = t.strip_suffix("</yi-session-naming>") {
         if let Some(open_idx) = without_close.rfind("<yi-session-naming>") {
             t = without_close[..open_idx].trim();
@@ -2138,5 +2195,5 @@ pub(crate) fn strip_handoff_prefix(text: &str) -> &str {
             break;
         }
     }
-    t
+    t.trim()
 }

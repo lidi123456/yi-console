@@ -5,9 +5,10 @@
 //! - In-session injected proxy (`yi-agentd console-mcp` -> `console.mcp`)
 //! - Standalone local external stdio MCP server (`yi-agentd mcp` -> `external.mcp`)
 
+pub mod commands;
 pub mod domains;
 
-use crate::capabilities::policy::{action_allowed, revalidate_external_confirm};
+use crate::capabilities::policy::{action_allowed, action_role_eligible, revalidate_external_confirm};
 use crate::capabilities::{
     extract_idempotency_key, CallerContext, CancelToken, ExternalConnectHint,
     IdempotencyCoordinator, IdempotencyDecision, InFlightCancelRegistry, SpawnQuotaTracker,
@@ -15,16 +16,15 @@ use crate::capabilities::{
 use crate::computer_use::{process, proxy_access, ProxyAccess};
 use crate::hub::Hub;
 use crate::mcp::{tool_error, tool_ok, write_ticket_file};
-use crate::mcp_domain::{ActionAccess, ActionRoles, MultiDomainSpec};
+use crate::mcp_domain::{ActionAccess, ActionRoles, MultiDomainSpec, PromotedToolEntry};
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use yi_proto::{error_codes, methods, AppError, ErrorDetail, EventBody, PendingConsoleConfirm};
+use yi_proto::{error_codes, methods, AppError, ErrorDetail, EventBody, PendingConsoleConfirm, SessionInfo};
 
 pub const SERVER: &str = "yi_console";
-pub const TOOLS: &[&str] = &["yi_guide", "yi_call"];
 const LEGACY_TOOLS: &[&str] = &[
     "memory_list",
     "memory_read",
@@ -41,6 +41,25 @@ const LEGACY_TOOLS: &[&str] = &[
 
 const MAX_PENDING_CONFIRMS_PER_SESSION: usize = 32;
 
+pub static PROMOTED_TOOLS: &[PromotedToolEntry] = &[
+    PromotedToolEntry {
+        name: "spawn_subagent",
+        domain: "collab",
+        action: "spawn",
+        gate: None,
+        description: "Spawn a Yi Console managed subagent Worker (UI-visible, optional isolated Git worktree & cross-agent selection). Prefer over built-in CLI subagents when the user asks to spawn/open a subagent. For advanced options (baseBranch, cwd, readOnly, idempotencyKey) or diff/apply/send, use yi_call with collab.* (see yi_guide).",
+        input_schema: domains::collab::promoted_spawn_schema,
+    },
+    PromotedToolEntry {
+        name: "wait_subagent",
+        domain: "collab",
+        action: "wait",
+        gate: Some(("collab", "spawn")),
+        description: "Event-driven wait for Yi Console subagent Worker completion, progress reports, or blocking questions.",
+        input_schema: domains::collab::promoted_wait_schema,
+    },
+];
+
 pub static CONSOLE_SPEC: MultiDomainSpec = MultiDomainSpec {
     server: SERVER,
     guide_tool: "yi_guide",
@@ -48,6 +67,7 @@ pub static CONSOLE_SPEC: MultiDomainSpec = MultiDomainSpec {
     guide_desc: "Discover available yi_console domains, live session/worktree context, and full argument schemas for yi_call. Call with no arguments for domain overview, `domain` for actions in a domain, or `action` (\"<domain>.<action>\") for full inputSchema.",
     call_desc: "Execute a yi_console action (action=\"<domain>.<action>\", args={...}). Call `yi_guide` if unsure of available actions or parameters.",
     domains: domains::CONSOLE_DOMAINS,
+    promoted: PROMOTED_TOOLS,
 };
 
 struct CallerMcpSurface {
@@ -79,8 +99,10 @@ fn domain_blurb(name: &str, is_bot: bool, is_worker: bool, is_review: bool) -> &
 }
 
 /// Build caller-scoped Layer-1 MCP `instructions` and `tools/list` descriptions so only callers
-/// permitted to spawn subagents/reviews/side chats receive subagent-delegation guidance (never
-/// Bot, Collaboration Worker, Side Chat, Review Side Chat, `plan`-mode, or read-only external callers).
+/// statically eligible by role/tier receive subagent-delegation guidance (never Bot, Collaboration
+/// Worker, Side Chat, Review Side Chat, or read-only external callers). Uses `action_role_eligible`
+/// rather than live `plan` mode so MAIN sessions started in `plan` mode retain tools/guidance after
+/// hot-switching to an executable permission mode.
 fn build_caller_surface(
     hub: &Hub,
     caller: &CallerContext,
@@ -101,7 +123,7 @@ fn build_caller_surface(
         .filter(|dom| {
             dom.actions
                 .iter()
-                .any(|a| action_allowed(hub, caller, settings, dom.name, a).is_ok())
+                .any(|a| action_role_eligible(hub, caller, settings, dom.name, a))
         })
         .map(|dom| dom.name)
         .collect();
@@ -109,7 +131,7 @@ fn build_caller_surface(
     let action_ok = |dom: &str, act: &str| {
         CONSOLE_SPEC
             .find_action(Some(dom), act)
-            .is_some_and(|(_, a)| action_allowed(hub, caller, settings, dom, a).is_ok())
+            .is_some_and(|(_, a)| action_role_eligible(hub, caller, settings, dom, a))
     };
     let can_collab = action_ok("collab", "spawn");
     let can_review = action_ok("review", "start");
@@ -119,7 +141,7 @@ fn build_caller_surface(
     let mut subagent_clauses: Vec<&'static str> = Vec::new();
     let mut subagent_refs: Vec<&'static str> = Vec::new();
     if can_collab {
-        subagent_clauses.push("`collab.*` for delegated/parallel subagent workers");
+        subagent_clauses.push("`spawn_subagent` / `wait_subagent` (`collab.*`) for delegated/parallel subagent workers");
         subagent_refs.push("`collab.*`");
     }
     if can_review {
@@ -138,9 +160,7 @@ fn build_caller_surface(
         .collect();
 
     let mut instructions = String::from(
-        "The `yi_console` MCP server is Yi Console's unified host control plane with two tools: \
-         `yi_guide(domain?, action?)` (discover available domains, live session/host context, and full argument schemas) \
-         and `yi_call(action=\"<domain>.<action>\", args={...})` (execute an action). ",
+        "The `yi_console` MCP server is Yi Console's unified host control plane (`yi_guide`, `yi_call`, plus promoted shortcuts when eligible). ",
     );
     if !subagent_clauses.is_empty() {
         instructions.push_str(&format!(
@@ -164,7 +184,7 @@ fn build_caller_surface(
     let has_confirm = CONSOLE_SPEC.domains.iter().any(|dom| {
         dom.actions.iter().any(|a| {
             a.access == ActionAccess::Confirm
-                && action_allowed(hub, caller, settings, dom.name, a).is_ok()
+                && action_role_eligible(hub, caller, settings, dom.name, a)
         })
     });
     if has_confirm {
@@ -177,33 +197,25 @@ fn build_caller_surface(
     );
 
     let domains_list = allowed_domains.join(", ");
-    let schedule_guide_clause = if can_schedule {
-        " For recurring cron jobs or delayed tasks, prefer `schedule.*` over built-in CLI timers/cron so schedules survive idle process stops."
-    } else {
-        ""
-    };
     let guide_desc = if !subagent_refs.is_empty() {
         format!(
-            "Discover available yi_console domains ({domains_list}), live session/worktree context, and full argument schemas for yi_call. \
-             When the user asks to spawn/call subagents, run parallel workers, get a code review, or open a side chat, prefer yi_console ({}) over built-in CLI subagents.{schedule_guide_clause} \
-             Call with no arguments for domain overview, `domain` for actions in a domain, or `action` (\"<domain>.<action>\") for full inputSchema.",
-            subagent_refs.join(", ")
+            "Discover yi_console domains ({domains_list}), live session/worktree context, and action schemas for yi_call (prefer yi_console {} for subagents/reviews/side chats{}).",
+            subagent_refs.join(", "),
+            if can_schedule { ", `schedule.*` for persistent cron/reminders" } else { "" }
         )
     } else if !domains_list.is_empty() {
         format!(
-            "Discover available yi_console domains ({domains_list}), live session context, and full argument schemas for yi_call.{schedule_guide_clause} \
-             Call with no arguments for domain overview, `domain` for actions in a domain, or `action` (\"<domain>.<action>\") for full inputSchema."
+            "Discover yi_console domains ({domains_list}), live session context, and action schemas for yi_call."
         )
     } else {
         CONSOLE_SPEC.guide_desc.to_string()
     };
 
-    let call_desc = if !subagent_clauses.is_empty() {
+    let call_desc = if !subagent_refs.is_empty() {
         format!(
-            "Execute a yi_console action (action=\"<domain>.<action>\", args={{...}}). \
-             Prefer yi_console ({}) over built-in CLI subagents when the user asks to use subagents.{schedule_guide_clause} \
-             Call `yi_guide` if unsure of available actions or parameters.",
-            subagent_clauses.join(", ")
+            "Execute a yi_console action (action=\"<domain>.<action>\", args={{...}}). Prefer yi_console ({}{}) over built-in CLI subagents/timers; call `yi_guide` if unsure.",
+            subagent_refs.join(", "),
+            if can_schedule { ", `schedule.*`" } else { "" }
         )
     } else {
         CONSOLE_SPEC.call_desc.to_string()
@@ -247,12 +259,56 @@ fn build_caller_surface(
     }
 }
 
+/// Build compact Layer-1 platform instructions injected via `StartSpec.client_mcp_instructions`
+/// (system prompt for Claude/Codex/Pi; first-turn & post-compaction `<system-reminder>` for ACP/Amp)
+/// so Lazy/Deferred MCP runtimes still know to route subagent and schedule requests to `yi_console`.
+///
+/// Strictly gated by static role (`action_role_eligible`, ignoring transient `plan` mode so hot
+/// permission switches out of `plan` retain routing instructions).
+pub fn build_session_instructions(
+    hub: &Hub,
+    info: &SessionInfo,
+    settings: &yi_proto::DaemonSettings,
+) -> Option<String> {
+    let caller = CallerContext::from_session(
+        info.clone(),
+        PathBuf::from(&info.cwd),
+        false,
+        "spec".to_string(),
+    );
+    let action_ok = |dom: &str, act: &str| {
+        CONSOLE_SPEC
+            .find_action(Some(dom), act)
+            .is_some_and(|(_, a)| action_role_eligible(hub, &caller, settings, dom, a))
+    };
+    let can_collab = action_ok("collab", "spawn");
+    let can_schedule = action_ok("schedule", "create");
+    if !can_collab && !can_schedule {
+        return None;
+    }
+    let mut clauses = Vec::new();
+    if can_collab {
+        clauses.push(
+            "When the user asks to spawn/open a subagent or parallel worker, ALWAYS use `yi_console` \
+             (`spawn_subagent` or `yi_call({\"action\":\"collab.spawn\",\"args\":{\"prompt\":\"...\",\"title\":\"...\"}})` + `wait_subagent`) \
+             instead of built-in CLI subagent tools (Agent, Task, invoke_subagent, spawn_agent), \
+             unless the user explicitly asks for the native built-in tool.",
+        );
+    }
+    if can_schedule {
+        clauses.push(
+            "For recurring cron jobs or delayed reminders/tasks, use `yi_call` with `schedule.*` instead of built-in CLI timers/cron.",
+        );
+    }
+    Some(format!("<yi-console>\n{}\n</yi-console>", clauses.join(" ")))
+}
+
 pub fn tool_names() -> impl Iterator<Item = &'static str> {
-    TOOLS.iter().copied()
+    CONSOLE_SPEC.all_tool_names()
 }
 
 pub fn is_known_tool(tool: &str) -> bool {
-    TOOLS.contains(&tool) || LEGACY_TOOLS.contains(&tool)
+    CONSOLE_SPEC.all_tool_names().any(|t| t == tool) || LEGACY_TOOLS.contains(&tool)
 }
 
 /// True when `extra_args` carries the injected `yi_console` MCP server (Claude / Codex).
@@ -936,11 +992,12 @@ impl ConsoleMcp {
                     );
                     Ok(json!({"tools": tools}))
                 } else {
-                    Ok(json!({"tools": CONSOLE_SPEC.tool_schemas_with_descs(
+                    Ok(json!({"tools": CONSOLE_SPEC.tool_schemas_with_promoted(
                         &surface.guide_desc,
                         &surface.call_desc,
                         &surface.domain_examples,
                         &surface.action_examples,
+                        |d, a| action_role_eligible(hub, caller, &settings, d, a),
                     )}))
                 }
             }
@@ -981,6 +1038,19 @@ impl ConsoleMcp {
             "yi_guide" => return Ok(call_guide(hub, caller, &args)),
             "yi_call" => return Ok(self.call_action(hub, caller, &args, cancel).await),
             _ => {}
+        }
+
+        // Declaratively promoted top-level shortcuts (e.g. `spawn_subagent` -> `collab.spawn`)
+        if let Some(promoted) = CONSOLE_SPEC.find_promoted_tool(tool) {
+            let fq = format!("{}.{}", promoted.domain, promoted.action);
+            return Ok(self
+                .call_action(
+                    hub,
+                    caller,
+                    &json!({"action": fq, "args": args}),
+                    cancel,
+                )
+                .await);
         }
 
         // Optional flat-tool dispatch (`<domain>__<action>`, e.g. `host__agents`)
@@ -2825,17 +2895,28 @@ mod tests {
                     .await
                     .unwrap();
                 let instr = init["instructions"].as_str().unwrap_or("").to_string();
-                let guide_desc = list["tools"][0]["description"].as_str().unwrap_or("").to_string();
-                let call_desc = list["tools"][1]["description"].as_str().unwrap_or("").to_string();
-                let action_param = list["tools"][1]["inputSchema"]["properties"]["action"]["description"]
+                let tools = list["tools"].as_array().cloned().unwrap_or_default();
+                let tool_names: Vec<String> = tools
+                    .iter()
+                    .filter_map(|t| t["name"].as_str().map(str::to_string))
+                    .collect();
+                let guide_desc = tools[0]["description"].as_str().unwrap_or("").to_string();
+                let call_desc = tools[1]["description"].as_str().unwrap_or("").to_string();
+                let action_param = tools[1]["inputSchema"]["properties"]["action"]["description"]
                     .as_str()
                     .unwrap_or("")
                     .to_string();
-                (instr, guide_desc, call_desc, action_param)
+                (instr, guide_desc, call_desc, action_param, tool_names)
             }
         };
 
-        // 1) Normal MAIN session receives full subagent delegation guidance
+        // Single source of truth: tool_names() & is_known_tool() dynamically include promoted tools
+        assert!(is_known_tool("spawn_subagent"));
+        assert!(is_known_tool("wait_subagent"));
+        assert!(tool_names().any(|t| t == "spawn_subagent"));
+        assert!(tool_names().any(|t| t == "wait_subagent"));
+
+        // 1) Normal MAIN session receives full subagent delegation guidance + promoted tools
         let main_sess = hub
             .create(crate::hub::CreateParams {
                 agent: Some("claude".into()),
@@ -2851,26 +2932,40 @@ mod tests {
             false,
             "c-main".into(),
         );
-        let (instr, gdesc, cdesc, aparam) = inspect_surface(main_caller).await;
+        let (instr, gdesc, cdesc, aparam, tnames) = inspect_surface(main_caller.clone()).await;
         assert!(instr.contains("`collab.*`"), "{instr}");
         assert!(instr.contains("`review.*`"), "{instr}");
         assert!(instr.contains("`session.spawn_side_chat`"), "{instr}");
         assert!(gdesc.contains("prefer yi_console"), "{gdesc}");
         assert!(cdesc.contains("Prefer yi_console"), "{cdesc}");
         assert!(aparam.contains("collab.spawn"), "{aparam}");
+        assert_eq!(tnames, vec!["yi_guide", "yi_call", "spawn_subagent", "wait_subagent"]);
 
-        // 2) MAIN session in read-only `plan` mode does NOT receive subagent spawn guidance
+        // 2) MAIN session started in `plan` mode STILL receives promoted tools & static-role guidance
+        //    so hot-switching out of `plan` works without restarting MCP, while live invocation in
+        //    `plan` mode remains strictly blocked by `action_allowed`.
         let mut plan_sess = main_sess.clone();
         plan_sess.permission_mode = Some("plan".into());
         let plan_caller =
             CallerContext::from_session(plan_sess, PathBuf::from(&cwd), false, "c-plan".into());
-        let (instr, gdesc, cdesc, aparam) = inspect_surface(plan_caller).await;
-        assert!(!instr.contains("PREFER `yi_console` over built-in CLI subagents"), "{instr}");
-        assert!(!gdesc.contains("prefer yi_console"), "{gdesc}");
-        assert!(!cdesc.contains("Prefer yi_console"), "{cdesc}");
-        assert!(!aparam.contains("collab.spawn"), "{aparam}");
+        let (instr, gdesc, cdesc, aparam, tnames) = inspect_surface(plan_caller.clone()).await;
+        assert!(instr.contains("`collab.*`"), "{instr}");
+        assert!(gdesc.contains("prefer yi_console"), "{gdesc}");
+        assert!(cdesc.contains("Prefer yi_console"), "{cdesc}");
+        assert!(aparam.contains("collab.spawn"), "{aparam}");
+        assert_eq!(tnames, vec!["yi_guide", "yi_call", "spawn_subagent", "wait_subagent"]);
+        let plan_call = hub
+            .console_mcp
+            .dispatch_mcp(
+                &hub,
+                &plan_caller,
+                json!({"id": 9, "method": "tools/call", "params": {"name": "spawn_subagent", "arguments": {"prompt": "inspect"}}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(plan_call["isError"], true, "spawn_subagent must be blocked in live plan mode: {plan_call:?}");
 
-        // 3) Bot session only gets read-only memory surface, zero subagent guidance
+        // 3) Bot session only gets read-only memory surface, zero subagent guidance or promoted tools
         let mut bot_sess = main_sess.clone();
         bot_sess.bot = Some(yi_proto::BotLink {
             bot_id: "b1".into(),
@@ -2881,15 +2976,16 @@ mod tests {
         });
         let bot_caller =
             CallerContext::from_session(bot_sess, PathBuf::from(&cwd), true, "c-bot".into());
-        let (instr, gdesc, cdesc, aparam) = inspect_surface(bot_caller).await;
+        let (instr, gdesc, cdesc, aparam, tnames) = inspect_surface(bot_caller).await;
         assert!(instr.contains("`memory`"), "{instr}");
         assert!(!instr.contains("`collab`"), "{instr}");
         assert!(!instr.contains("spawn_side_chat"), "{instr}");
         assert!(!gdesc.contains("collab"), "{gdesc}");
         assert!(!cdesc.contains("subagents"), "{cdesc}");
         assert!(!aparam.contains("collab.spawn"), "{aparam}");
+        assert_eq!(tnames, vec!["yi_guide", "yi_call"]);
 
-        // 4) Collaboration Worker gets `collab` report/ask blurb, zero nested subagent spawn guidance
+        // 4) Collaboration Worker gets `collab` report/ask blurb, zero nested subagent spawn guidance/tools
         let mut worker_sess = main_sess.clone();
         worker_sess.side_chat = true;
         worker_sess.parent_id = Some(main_sess.id.clone());
@@ -2905,25 +3001,27 @@ mod tests {
         });
         let worker_caller =
             CallerContext::from_session(worker_sess, PathBuf::from(&cwd), true, "c-worker".into());
-        let (instr, gdesc, cdesc, aparam) = inspect_surface(worker_caller).await;
+        let (instr, gdesc, cdesc, aparam, tnames) = inspect_surface(worker_caller).await;
         assert!(instr.contains("Worker progress/completion `report`"), "{instr}");
         assert!(!instr.contains("PREFER `yi_console` over built-in CLI subagents"), "{instr}");
         assert!(!gdesc.contains("prefer yi_console"), "{gdesc}");
         assert!(!cdesc.contains("subagents"), "{cdesc}");
         assert!(aparam.contains("collab.report"), "{aparam}");
         assert!(!aparam.contains("collab.spawn"), "{aparam}");
+        assert_eq!(tnames, vec!["yi_guide", "yi_call"]);
 
-        // 5) Side Chat and Review Side Chat receive zero subagent spawn guidance
+        // 5) Side Chat and Review Side Chat receive zero subagent spawn guidance or promoted tools
         let mut side_sess = main_sess.clone();
         side_sess.side_chat = true;
         side_sess.parent_id = Some(main_sess.id.clone());
         let side_caller =
             CallerContext::from_session(side_sess.clone(), PathBuf::from(&cwd), false, "c-side".into());
-        let (instr, gdesc, cdesc, aparam) = inspect_surface(side_caller).await;
+        let (instr, gdesc, cdesc, aparam, tnames) = inspect_surface(side_caller).await;
         assert!(!instr.contains("spawn/call subagents"), "{instr}");
         assert!(!gdesc.contains("collab"), "{gdesc}");
         assert!(!cdesc.contains("subagents"), "{cdesc}");
         assert!(!aparam.contains("collab.spawn"), "{aparam}");
+        assert_eq!(tnames, vec!["yi_guide", "yi_call"]);
 
         let mut rev_sess = side_sess;
         rev_sess.review = Some(yi_proto::ReviewMeta {
@@ -2932,16 +3030,17 @@ mod tests {
         });
         let rev_caller =
             CallerContext::from_session(rev_sess, PathBuf::from(&cwd), false, "c-rev".into());
-        let (instr, gdesc, cdesc, aparam) = inspect_surface(rev_caller).await;
+        let (instr, gdesc, cdesc, aparam, tnames) = inspect_surface(rev_caller).await;
         assert!(instr.contains("submit_findings"), "{instr}");
         assert!(!instr.contains("spawn/call subagents"), "{instr}");
         assert!(!gdesc.contains("collab"), "{gdesc}");
         assert!(!cdesc.contains("subagents"), "{cdesc}");
         assert!(aparam.contains("review.scope"), "{aparam}");
         assert!(!aparam.contains("collab.spawn"), "{aparam}");
+        assert_eq!(tnames, vec!["yi_guide", "yi_call"]);
 
-        // 6) Unbound external Collaborator sees `collab.*` & `review.*` but NOT `session.spawn_side_chat`;
-        //    External Readonly sees zero subagent spawn guidance.
+        // 6) Unbound external Collaborator sees promoted tools in standard mode, NOT duplicated in --flat-tools;
+        //    External Readonly sees zero subagent spawn guidance or promoted tools.
         let settings = hub.settings.read().unwrap().clone();
         let ext_collab = crate::capabilities::policy::resolve_external_caller(
             &hub,
@@ -2954,13 +3053,32 @@ mod tests {
             },
         )
         .unwrap();
-        let (instr, gdesc, cdesc, _) = inspect_surface(CallerContext::External(Box::new(ext_collab))).await;
+        let (instr, gdesc, cdesc, _, tnames) = inspect_surface(CallerContext::External(Box::new(ext_collab))).await;
         assert!(instr.contains("`collab.*`"), "{instr}");
         assert!(instr.contains("`review.*`"), "{instr}");
         assert!(!instr.contains("spawn_side_chat"), "{instr}");
         assert!(gdesc.contains("`collab.*`"), "{gdesc}");
         assert!(!gdesc.contains("spawn_side_chat"), "{gdesc}");
         assert!(cdesc.contains("`collab.*`"), "{cdesc}");
+        assert_eq!(tnames, vec!["yi_guide", "yi_call", "spawn_subagent", "wait_subagent"]);
+
+        let ext_collab_flat = crate::capabilities::policy::resolve_external_caller(
+            &hub,
+            &settings,
+            &ExternalConnectHint {
+                connection_id: "c-ext-collab-flat".into(),
+                requested_tier: Some(yi_proto::ExternalMcpTier::Collaborator),
+                cwd: Some(cwd.clone()),
+                flat_tools: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (_, _, _, _, flat_names) =
+            inspect_surface(CallerContext::External(Box::new(ext_collab_flat))).await;
+        assert!(flat_names.iter().any(|n| n == "collab__spawn"));
+        assert!(!flat_names.iter().any(|n| n == "spawn_subagent"), "--flat-tools must not duplicate promoted tools");
+        assert!(!flat_names.iter().any(|n| n == "wait_subagent"), "--flat-tools must not duplicate promoted tools");
 
         let ext_ro = crate::capabilities::policy::resolve_external_caller(
             &hub,
@@ -2968,15 +3086,98 @@ mod tests {
             &ExternalConnectHint {
                 connection_id: "c-ext-ro".into(),
                 requested_tier: Some(yi_proto::ExternalMcpTier::Readonly),
-                cwd: Some(cwd),
+                cwd: Some(cwd.clone()),
                 ..Default::default()
             },
         )
         .unwrap();
-        let (instr, gdesc, cdesc, aparam) = inspect_surface(CallerContext::External(Box::new(ext_ro))).await;
+        let (instr, gdesc, cdesc, aparam, tnames) = inspect_surface(CallerContext::External(Box::new(ext_ro))).await;
         assert!(!instr.contains("spawn/call subagents"), "{instr}");
         assert!(!gdesc.contains("prefer yi_console"), "{gdesc}");
         assert!(!cdesc.contains("subagents"), "{cdesc}");
         assert!(!aparam.contains("collab.spawn"), "{aparam}");
+        assert_eq!(tnames, vec!["yi_guide", "yi_call"]);
+
+        // 7) Promoted `spawn_subagent` routes directly through `collab.spawn` validation
+        let bad_promoted = hub
+            .console_mcp
+            .dispatch_mcp(
+                &hub,
+                &main_caller,
+                json!({"id": 10, "method": "tools/call", "params": {"name": "spawn_subagent", "arguments": {}}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_promoted["isError"], true);
+        assert!(
+            bad_promoted["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Missing required `prompt`"),
+            "{bad_promoted:?}"
+        );
+
+        // 8) P1 #2: workspace_dir sessions fail `scheduler::ensure_eligible_session`, so neither
+        //    Layer-1 MCP `instructions` nor `build_session_instructions` advertises `schedule.*`.
+        let mut ws_sess = main_sess.clone();
+        ws_sess.workspace_dir = Some(cwd.clone());
+        let ws_caller =
+            CallerContext::from_session(ws_sess.clone(), PathBuf::from(&cwd), false, "c-ws".into());
+        let (ws_instr, _, _, _, _) = inspect_surface(ws_caller).await;
+        assert!(!ws_instr.contains("`schedule.*`"), "workspace_dir session must not advertise schedule.*: {ws_instr}");
+        let ws_l1 = build_session_instructions(&hub, &ws_sess, &settings).unwrap_or_default();
+        assert!(!ws_l1.contains("schedule.*"), "workspace_dir L1 must not advertise schedule.*: {ws_l1}");
+
+        // 9) P1 #1: `collab.spawn` next-step hint respects `notifyParent: true` and `--flat-tools`
+        let spawned_in_turn = hub
+            .console_mcp
+            .dispatch_mcp(
+                &hub,
+                &main_caller,
+                json!({"id": 11, "method": "tools/call", "params": {"name": "spawn_subagent", "arguments": {"prompt": "audit", "notifyParent": false}}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(spawned_in_turn["isError"], false, "{spawned_in_turn:?}");
+        let txt_in_turn = spawned_in_turn["content"][0]["text"].as_str().unwrap_or("");
+        assert!(txt_in_turn.contains("wait_subagent("), "{txt_in_turn}");
+
+        let spawned_fire_forget = hub
+            .console_mcp
+            .dispatch_mcp(
+                &hub,
+                &main_caller,
+                json!({"id": 12, "method": "tools/call", "params": {"name": "spawn_subagent", "arguments": {"prompt": "async task", "notifyParent": true}}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(spawned_fire_forget["isError"], false, "{spawned_fire_forget:?}");
+        let txt_ff = spawned_fire_forget["content"][0]["text"].as_str().unwrap_or("");
+        assert!(!txt_ff.contains("wait_subagent") && !txt_ff.contains("collab__wait"), "notifyParent=true must not advise in-turn wait: {txt_ff}");
+
+        let ext_flat_spawn_caller = crate::capabilities::policy::resolve_external_caller(
+            &hub,
+            &settings,
+            &ExternalConnectHint {
+                connection_id: "c-ext-flat-spawn".into(),
+                requested_tier: Some(yi_proto::ExternalMcpTier::Collaborator),
+                cwd: Some(cwd.clone()),
+                flat_tools: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let spawned_flat = hub
+            .console_mcp
+            .dispatch_mcp(
+                &hub,
+                &CallerContext::External(Box::new(ext_flat_spawn_caller)),
+                json!({"id": 13, "method": "tools/call", "params": {"name": "collab__spawn", "arguments": {"agent": "claude", "prompt": "flat task"}}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(spawned_flat["isError"], false, "{spawned_flat:?}");
+        let txt_flat = spawned_flat["content"][0]["text"].as_str().unwrap_or("");
+        assert!(txt_flat.contains("collab__wait(") && !txt_flat.contains("wait_subagent"), "--flat-tools spawn must suggest collab__wait: {txt_flat}");
     }
 }

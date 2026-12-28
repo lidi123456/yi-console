@@ -66,44 +66,8 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
 }
 
 /// Strip leading `<tag ...>...</tag>` blocks for any tag in `allowed_tags` using exact tag pairing.
-fn strip_leading_tagged_blocks<'a>(mut s: &'a str, allowed_tags: &[&str]) -> &'a str {
-    loop {
-        let trimmed = s.trim_start();
-        let Some(after_lt) = trimmed.strip_prefix('<') else {
-            return trimmed;
-        };
-        let mut matched = None;
-        for &tag in allowed_tags {
-            if let Some(rest) = after_lt.strip_prefix(tag) {
-                if rest.starts_with('>') || rest.starts_with(char::is_whitespace) {
-                    matched = Some((tag, rest));
-                    break;
-                }
-            }
-        }
-        let Some((tag, rest)) = matched else {
-            return trimmed;
-        };
-        let mut in_quote = false;
-        let mut open_end = None;
-        for (idx, b) in rest.bytes().enumerate() {
-            if b == b'"' {
-                in_quote = !in_quote;
-            } else if b == b'>' && !in_quote {
-                open_end = Some(idx);
-                break;
-            }
-        }
-        let Some(gt_idx) = open_end else {
-            return trimmed;
-        };
-        let after_open = &rest[gt_idx + 1..];
-        let close_tag = format!("</{tag}>");
-        let Some(close_idx) = after_open.find(&close_tag) else {
-            return trimmed;
-        };
-        s = &after_open[close_idx + close_tag.len()..];
-    }
+fn strip_leading_tagged_blocks<'a>(s: &'a str, allowed_tags: &[&str]) -> &'a str {
+    crate::util::strip_leading_tagged_blocks(s, allowed_tags)
 }
 
 fn strip_trailing_session_naming(mut s: &str) -> &str {
@@ -192,35 +156,20 @@ fn strip_all_yi_context_blocks(s: &str) -> String {
 /// leading engine/handoff/naming wrappers, and all `<yi-context>` blocks.
 /// Returns `Some((clean_text, clean_text_lower))` when searchable user text remains.
 pub(crate) fn clean_user_message_for_search(text: &str, origin: Option<&str>) -> Option<(String, String)> {
-    const OWNER_SYNC_TAGS: &[&str] = &[
-        "notes",
-        "soul-updated",
-        "memories",
-        "connectors",
-        "connectors-updated",
-        "sops",
-        "sops-updated",
-    ];
-    const SYSTEM_WRAPPER_TAGS: &[&str] = &[
-        "yi-account-handoff",
-        "yi-workspace-handoff",
-        "yi-side-context",
-        "yi-rewind-context",
-        "yi-session-naming",
-        "yi-collab-notify",
-        "yi-schedule",
-    ];
     if matches!(origin, Some("bot-engine") | Some("collab") | Some("schedule")) {
         return None;
     }
     let mut s = text;
     if origin == Some("bot-owner") {
-        s = strip_leading_tagged_blocks(s, OWNER_SYNC_TAGS);
+        s = strip_leading_tagged_blocks(s, crate::util::OWNER_SYNC_TAGS);
     }
-    s = strip_leading_tagged_blocks(s, SYSTEM_WRAPPER_TAGS);
+    s = strip_leading_tagged_blocks(s, crate::util::SYSTEM_WRAPPER_TAGS);
     s = strip_trailing_session_naming(s);
     let stripped_ctx = strip_all_yi_context_blocks(s);
-    let s2 = strip_trailing_session_naming(strip_leading_tagged_blocks(&stripped_ctx, SYSTEM_WRAPPER_TAGS));
+    let s2 = strip_trailing_session_naming(strip_leading_tagged_blocks(
+        &stripped_ctx,
+        crate::util::SYSTEM_WRAPPER_TAGS,
+    ));
     let trimmed = s2.trim();
     if trimmed.is_empty()
         || trimmed == "/compact"

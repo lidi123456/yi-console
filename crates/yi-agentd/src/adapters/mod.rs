@@ -178,9 +178,9 @@ pub struct StartSpec {
     pub memory_prompt: Option<String>,
     /// ACP tools: send `memory_prompt` with the first prompt of a new tool session
     pub memory_notice: bool,
-    /// Capability instructions collected from mounted Client MCP servers (launch-time only; excluded from launch fingerprint)
+    /// Capability instructions collected from built-in (`yi_console`) and mounted Client MCP servers (launch-time only; excluded from launch fingerprint)
     pub client_mcp_instructions: Option<String>,
-    /// ACP tools: send `client_mcp_instructions` with the first prompt of a new tool session
+    /// ACP tools: send `client_mcp_instructions` with the first prompt of a new tool session (and re-arm after compaction)
     pub client_mcp_notice: bool,
     pub cols: u16,
     pub rows: u16,

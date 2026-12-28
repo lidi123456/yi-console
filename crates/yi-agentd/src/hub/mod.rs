@@ -1314,6 +1314,7 @@ impl Hub {
         // Unified host control-plane MCP (`yi_console`):
         // - Non-Bot structured sessions always mount `yi_console` (memory + session + review + worktree + collab).
         // - Bot structured sessions mount `yi_console` only when host memory is enabled (strictly read-only memory.*).
+        let mut console_mcp_mounted = false;
         if supports_mcp && (info.bot.is_none() || settings.memory.enabled) {
             let readonly_memory = info.bot.is_some() || info.collab.is_some();
             if self
@@ -1323,6 +1324,7 @@ impl Hub {
             {
                 if let Some(config) = self.console_mcp.mcp_config(&info.id) {
                     servers.push(crate::mcp::console(config)?);
+                    console_mcp_mounted = true;
                 }
             }
         }
@@ -1431,13 +1433,24 @@ impl Hub {
             is_structured_ai && supports_mcp && allows_client_mcp_instructions(info);
         let client_mcp_instructions = allow_client_mcp_instructions
             .then(|| {
-                let parts: Vec<&str> = info
-                    .client_mcp
-                    .iter()
-                    .filter_map(|m| m.instructions.as_deref())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .collect();
+                let mut parts: Vec<String> = Vec::new();
+                if console_mcp_mounted {
+                    if let Some(inst) =
+                        crate::console_mcp::build_session_instructions(self, info, &settings)
+                    {
+                        parts.push(inst);
+                    }
+                }
+                for m in &info.client_mcp {
+                    if let Some(inst) = m
+                        .instructions
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        parts.push(inst.to_string());
+                    }
+                }
                 (!parts.is_empty()).then(|| parts.join("\n\n"))
             })
             .flatten();

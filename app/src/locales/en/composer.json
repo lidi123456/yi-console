@@ -131,6 +131,7 @@
   "steerMidTurnHint": "Inject immediately into the running turn (Cmd/Ctrl+Enter)",
   "steerQueuedHint": "Inject this queued message into the running turn now",
   "stopEsc": "Stop (Esc)",
+  "subagentSlashDesc": "Delegate task to Yi Console managed subagent Worker(s) (worktree & cross-agent)",
   "switchModel": "Switch model",
   "switchedPermRestartAfterTurn": "Switched to {{mode}}: {{tool}} process will restart automatically after this turn",
   "switchedPermRestarted": "Switched to {{mode}} ({{tool}} process restarted)",

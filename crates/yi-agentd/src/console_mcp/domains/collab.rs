@@ -95,17 +95,32 @@ pub async fn call(ctx: &CallCtx<'_>, act: &'static ActionDef, args: Value) -> Va
                 cwd: opt_str(&args, "cwd"),
                 notify_parent: args["notifyParent"].as_bool().unwrap_or(false),
             };
+            let notify_parent = input.notify_parent;
             let h = hub.clone();
             let c = caller.clone();
             blocking_val(move || match h.collab.spawn_worker(&h, &c, input) {
                 Ok(v) => {
-                    let msg = format!(
+                    let run_id = v["runId"].as_str().unwrap_or("");
+                    let cursor = v["cursor"].as_u64().unwrap_or(0);
+                    let base = format!(
                         "Spawned Worker task {} (attempt #1, run {}, session {}, agent={}).",
                         v["taskId"].as_str().unwrap_or(""),
-                        v["runId"].as_str().unwrap_or(""),
+                        run_id,
                         v["sessionId"].as_str().unwrap_or(""),
                         v["agent"].as_str().unwrap_or(""),
                     );
+                    let msg = if notify_parent {
+                        base
+                    } else {
+                        let wait_tool = if c.external().is_some_and(|e| e.flat_tools) {
+                            "collab__wait"
+                        } else {
+                            "wait_subagent"
+                        };
+                        format!(
+                            "{base} Next: call {wait_tool}({{\"runId\":\"{run_id}\",\"cursor\":{cursor},\"waitFor\":\"all\"}}) to wait in-turn."
+                        )
+                    };
                     tool_ok(&msg, v)
                 }
                 Err(e) => tool_error(&e.to_string()),
@@ -535,6 +550,42 @@ pub(crate) async fn execute_confirm_with_detail(
             )
         }
     }
+}
+
+/// Concise top-level schema for the promoted `spawn_subagent` shortcut (`collab.spawn`).
+pub fn promoted_spawn_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["prompt"],
+        "properties": {
+            "prompt": {"type": "string", "description": "Task instructions for the Worker"},
+            "title": {"type": "string", "description": "Short task title"},
+            "agent": {"type": "string", "description": "Target AI agent ID (omit to use current session agent; call host.agents to list available agents)"},
+            "model": {"type": "string", "description": "Optional model override"},
+            "effort": {"type": "string", "description": "Optional reasoning effort override"},
+            "permissionMode": {"type": "string", "enum": ["plan", "default", "acceptEdits", "auto", "bypass"], "description": "Optional permission ceiling (omit to inherit parent)"},
+            "workspaceMode": {"type": "string", "enum": ["shared", "worktree"], "description": "shared (default) or isolated Git worktree (required for collab.diff/apply)"},
+            "workspaceSource": {"type": "string", "enum": ["head", "working_tree"], "description": "Worktree base: head (default) or working_tree"},
+            "branch": {"type": "string", "description": "Optional Git branch name when workspaceMode=worktree"},
+            "readScope": {"type": "string", "enum": ["none", "parent", "siblings", "family"], "description": "Context visibility scope (default none)"},
+            "runId": {"type": "string", "description": "Existing collaboration Run ID to join (auto-created if omitted)"},
+            "notifyParent": {"type": "boolean", "description": "Default false (use wait_subagent in-turn); true only for fire-and-forget"}
+        }
+    })
+}
+
+/// Concise top-level schema for the promoted `wait_subagent` shortcut (`collab.wait`).
+pub fn promoted_wait_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "runId": {"type": "string", "description": "Watch all tasks in this Run (provide runId or taskIds)"},
+            "taskIds": {"type": "array", "items": {"type": "string"}, "description": "Watch specific Task IDs"},
+            "cursor": {"type": "integer", "minimum": 0, "description": "Cursor from previous spawn/wait (advance with nextCursor)"},
+            "waitFor": {"type": "string", "enum": ["any", "all"], "description": "any (default) or all"},
+            "timeoutMs": {"type": "integer", "minimum": 100, "maximum": 300000, "description": "Max wait duration in ms (default 120000)"}
+        }
+    })
 }
 
 pub static ACTIONS: &[ActionDef] = &[

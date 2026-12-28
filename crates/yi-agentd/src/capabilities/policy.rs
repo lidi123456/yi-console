@@ -286,6 +286,54 @@ pub fn action_allowed(
     }
 }
 
+/// Static role/tier eligibility used for launch-time MCP `initialize` / `tools/list` surfaces and
+/// session-level platform instructions. Deliberately ignores transient `permission_mode == "plan"`
+/// on in-session callers so hot-switching from `plan` to an executable mode never leaves a session
+/// permanently missing promoted tools or L1 guidance; live `plan`-mode writes remain strictly
+/// enforced by `action_allowed` at call time.
+pub fn action_role_eligible(
+    hub: &Hub,
+    caller: &CallerContext,
+    settings: &DaemonSettings,
+    domain: &str,
+    action: &ActionDef,
+) -> bool {
+    match caller {
+        CallerContext::Session { session, role, .. } => {
+            if !action.roles.contains(*role) {
+                return false;
+            }
+            if domain == "schedule" && crate::scheduler::ensure_eligible_session(session).is_err() {
+                return false;
+            }
+            if domain == "memory" {
+                if !settings.memory.enabled {
+                    return false;
+                }
+                if action.access != ActionAccess::ReadOnly
+                    && settings.memory.normalized_policy() == "readonly"
+                {
+                    return false;
+                }
+            }
+            if domain == "session"
+                && action.name == "rename"
+                && !crate::gitops::effective_allow_ai_session_rename(settings)
+            {
+                return false;
+            }
+            if domain == "worktree"
+                && action.name == "rename"
+                && !crate::gitops::effective_allow_ai_worktree_rename(settings)
+            {
+                return false;
+            }
+            true
+        }
+        CallerContext::External(ext) => external_action_allowed(hub, ext, settings, domain, action).is_ok(),
+    }
+}
+
 fn session_action_allowed(
     caller: &SessionInfo,
     role: ActionRoles,

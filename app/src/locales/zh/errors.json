@@ -452,6 +452,7 @@
     "resultWorktreeRemoved": "已移除干净的 Worktree：{{path}}",
     "sendToBotForbidden": "不允许通过 session.send 向 Bot 会话注入消息",
     "sendTopLevelOnly": "session.send 仅面向顶层会话；侧聊请使用 session.send_side_chat，代码审阅请使用 review.follow_up 或 review.rerun",
+    "slashUnavailable": "当前会话暂不支持 {{command}} 命令：{{reason}}",
     "targetSessionNotFound": "找不到目标会话：{{sessionId}}",
     "ticketInvalid": "yi_console 代理凭据已失效，请重新打开会话",
     "tooManyPendingConfirms": "当前会话待确认操作过多（上限 {{max}}），请先处理已有确认卡片",

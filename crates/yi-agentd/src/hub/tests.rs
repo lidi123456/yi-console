@@ -6020,10 +6020,16 @@ async fn yi_console_unified_gateway_domains_review_and_confirm_flow() {
     let t_bot = read_ticket("bot-1");
     let t_rev = read_ticket("rev-1");
 
-    // 1. tools/list exposes strictly 2 tools: yi_guide + yi_call
+    // 1. tools/list exposes yi_guide + yi_call + eligible promoted shortcuts (MAIN gets spawn/wait_subagent; bot/review stay 2-tool)
     let list = cmcp.mcp(&hub, "main-1", &t_main, json!({"method": "tools/list"})).await.unwrap();
     let names: Vec<&str> = list["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, vec!["yi_guide", "yi_call"]);
+    assert_eq!(names, vec!["yi_guide", "yi_call", "spawn_subagent", "wait_subagent"]);
+    let bot_list = cmcp.mcp(&hub, "bot-1", &t_bot, json!({"method": "tools/list"})).await.unwrap();
+    let bot_names: Vec<&str> = bot_list["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(bot_names, vec!["yi_guide", "yi_call"]);
+    let rev_list = cmcp.mcp(&hub, "rev-1", &t_rev, json!({"method": "tools/list"})).await.unwrap();
+    let rev_names: Vec<&str> = rev_list["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(rev_names, vec!["yi_guide", "yi_call"]);
 
     // 2. Bot session sees ONLY read-only memory domain
     let bot_guide = cmcp.mcp(&hub, "bot-1", &t_bot, json!({"method": "tools/call", "params": {"name": "yi_guide", "arguments": {}}})).await.unwrap();
@@ -11299,22 +11305,35 @@ fn spec_for_gates_client_mcp_instructions_to_top_level_chat() {
         },
     ];
 
-    // 1) Top-level fresh chat gets joined instructions + client_mcp_notice = true
+    // 1) Top-level fresh chat gets built-in `<yi-console>` L1 + client MCP instructions, with client_mcp_notice = true
     let fresh_spec = hub.spec_for(&base, false, 80, 24).unwrap();
-    assert_eq!(
-        fresh_spec.client_mcp_instructions.as_deref(),
-        Some("First instruction\n\nSecond instruction")
-    );
+    let fresh_inst = fresh_spec.client_mcp_instructions.as_deref().unwrap_or("");
+    assert!(fresh_inst.contains("<yi-console>"), "{fresh_inst}");
+    assert!(fresh_inst.contains("spawn_subagent"), "{fresh_inst}");
+    assert!(fresh_inst.ends_with("First instruction\n\nSecond instruction"), "{fresh_inst}");
     assert!(fresh_spec.client_mcp_notice);
+
+    // 1b) Top-level fresh chat started in `plan` mode STILL receives L1 `<yi-console>` so hot-switching
+    //     out of `plan` retains subagent routing without restarting MCP.
+    let mut plan_main = base.clone();
+    plan_main.permission_mode = Some("plan".into());
+    let plan_spec = hub.spec_for(&plan_main, false, 80, 24).unwrap();
+    assert!(
+        plan_spec
+            .client_mcp_instructions
+            .as_deref()
+            .is_some_and(|s| s.contains("<yi-console>") && s.contains("spawn_subagent")),
+        "{:?}",
+        plan_spec.client_mcp_instructions
+    );
 
     // 2) Top-level resumed chat keeps client_mcp_instructions but sets client_mcp_notice = false
     let mut resumed = base.clone();
     resumed.external_id = Some("ext-resumed".into());
     let resumed_spec = hub.spec_for(&resumed, false, 80, 24).unwrap();
-    assert_eq!(
-        resumed_spec.client_mcp_instructions.as_deref(),
-        Some("First instruction\n\nSecond instruction")
-    );
+    let resumed_inst = resumed_spec.client_mcp_instructions.as_deref().unwrap_or("");
+    assert!(resumed_inst.contains("<yi-console>"), "{resumed_inst}");
+    assert!(resumed_inst.ends_with("First instruction\n\nSecond instruction"), "{resumed_inst}");
     assert!(!resumed_spec.client_mcp_notice);
 
     // 3) Side chat is gated out
@@ -12890,4 +12909,246 @@ fn restore_does_not_set_repaired_updated_at_flag_when_repair_query_fails() {
         "migration_repaired_updated_at_v1 must not be persisted when repaired_updated_at() fails"
     );
     hub.store.close_readers();
+}
+
+#[tokio::test]
+async fn console_slash_subagent_expands_validates_before_queue_and_isolates_command_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_string_lossy().into_owned();
+    let mut settings = DaemonSettings::default();
+    test_stub_agent_binaries(&mut settings);
+    let hub = Hub::new(Store::open_memory().unwrap(), settings.clone());
+    test_hold_launches(&hub);
+
+    // 1) MAIN structured session: `/subagent <task>` persists clean user text, expands to `<yi-cmd name="subagent">`
+    //    for the adapter (byte 0 is `<`, not `/`), and skips native slash deferral.
+    let main_info = hub
+        .create(CreateParams {
+            agent: Some("claude".into()),
+            tool: "claude".into(),
+            cwd: cwd.clone(),
+            permission_mode: Some("default".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    {
+        let rt = hub.get(&main_info.id).unwrap();
+        let resolved = main_info
+            .agent_id()
+            .and_then(|aid| hub.accounts.resolve(&aid, main_info.account_id.as_deref()));
+        let fp = hub.session_launch_fingerprint(&settings, &main_info, false, resolved.as_ref());
+        let mut proc = rt.proc.lock().unwrap();
+        proc.cmd = Some(tx);
+        proc.mcp_fingerprint = fp;
+        drop(proc);
+        rt.info.lock().unwrap().status = SessionStatus::Idle;
+    }
+    hub.send(&main_info.id, "/subagent 帮我并行调研前后端", vec![], false, None)
+        .unwrap();
+    let sent_prompt = match rx.try_recv().unwrap() {
+        AdapterCmd::Send(p) => p.text,
+        other => panic!("expected AdapterCmd::Send, got {other:?}"),
+    };
+    assert!(
+        !sent_prompt.trim_start().starts_with('/'),
+        "expanded prompt must not start with `/`: {sent_prompt}"
+    );
+    assert!(sent_prompt.contains("<yi-cmd name=\"subagent\">"), "{sent_prompt}");
+    assert!(sent_prompt.contains("spawn_subagent"), "{sent_prompt}");
+    assert!(sent_prompt.contains("wait_subagent"), "{sent_prompt}");
+    assert!(sent_prompt.ends_with("帮我并行调研前后端"), "{sent_prompt}");
+
+    let (events, _) = hub.store.events_tail(&main_info.id, None, 20).unwrap();
+    let user_msg = events.iter().find_map(|e| match &e.body {
+        EventBody::UserMessage { text, .. } => Some(text.as_str()),
+        _ => None,
+    });
+    assert_eq!(user_msg, Some("/subagent 帮我并行调研前后端"));
+
+    // 2) `strip_handoff_prefix` strips attributed `<yi-cmd name="subagent">` blocks cleanly
+    assert_eq!(
+        super::deliver::strip_handoff_prefix("<yi-cmd name=\"subagent\">\nrules\n</yi-cmd>\n\n重构登录模块"),
+        "重构登录模块"
+    );
+
+    // 3) Paths like `/subagent/foo` or unrelated `/subagents` are NOT intercepted as `/subagent`
+    assert!(crate::console_mcp::commands::match_command("/subagent/foo").is_none());
+    assert!(crate::console_mcp::commands::match_command("/subagents list").is_none());
+    assert_eq!(
+        crate::console_mcp::commands::match_command("/SUBAGENT   check auth").map(|(c, b)| (c.name, b)),
+        Some(("subagent", "check auth"))
+    );
+
+    // 4) Empty & context-only `/subagent` expand cleanly with fallback prose
+    let empty_expanded = crate::console_mcp::commands::expand_command(
+        &main_info,
+        &crate::console_mcp::commands::COMMANDS[0],
+        "",
+    );
+    assert!(empty_expanded.contains("Based on our conversation so far"), "{empty_expanded}");
+    let ctx_only = "<yi-context kind=\"code\" path=\"src/lib.rs\" lines=\"1-5\" comment=\"a > b\">\nfn main() {}\n</yi-context>";
+    let ctx_expanded = crate::console_mcp::commands::expand_command(
+        &main_info,
+        &crate::console_mcp::commands::COMMANDS[0],
+        ctx_only,
+    );
+    assert!(ctx_expanded.contains("Based on the attached context"), "{ctx_expanded}");
+    assert!(ctx_expanded.contains(ctx_only), "{ctx_expanded}");
+
+    // 4b) P1 #3: queued `/subagent` (even when body itself starts with `/`) can be steered mid-turn
+    {
+        let rt = hub.get(&main_info.id).unwrap();
+        rt.info.lock().unwrap().status = SessionStatus::Running;
+    }
+    hub.send_with_delivery(
+        &main_info.id,
+        "/subagent /my-skill check auth",
+        vec![],
+        true,
+        SendDelivery::Queue,
+        None,
+        vec![],
+        false,
+    )
+    .unwrap();
+    let queued_sub_id = hub.get(&main_info.id).unwrap().queue.lock().unwrap()[0].id.clone();
+    let steered = hub
+        .queue_action(&main_info.id, &json!({"action": "steer", "id": queued_sub_id}))
+        .unwrap();
+    assert_eq!(steered["steered"], true);
+    let steered_prompt = match rx.try_recv().unwrap() {
+        AdapterCmd::Send(p) => p.text,
+        other => panic!("expected steered AdapterCmd::Send, got {other:?}"),
+    };
+    assert!(steered_prompt.starts_with("<yi-cmd name=\"subagent\">"), "{steered_prompt}");
+    assert!(steered_prompt.ends_with("/my-skill check auth"), "{steered_prompt}");
+
+    // 5) P0 #2: Busy `plan`-mode session rejects `/subagent` BEFORE enqueueing (queue stays empty!)
+    let plan_info = hub
+        .create(CreateParams {
+            agent: Some("claude".into()),
+            tool: "claude".into(),
+            cwd: cwd.clone(),
+            permission_mode: Some("plan".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let (ptx, _prx) = tokio::sync::mpsc::unbounded_channel();
+    {
+        let rt = hub.get(&plan_info.id).unwrap();
+        rt.proc.lock().unwrap().cmd = Some(ptx);
+        rt.info.lock().unwrap().status = SessionStatus::Running;
+    }
+    let err = hub
+        .send(&plan_info.id, "/subagent run something", vec![], true, None)
+        .unwrap_err();
+    let app_err = err.downcast_ref::<AppError>().expect("AppError expected");
+    assert_eq!(
+        app_err.detail.as_ref().map(|d| d.key.as_str()),
+        Some("console.slashUnavailable")
+    );
+    assert!(
+        hub.get(&plan_info.id).unwrap().queue.lock().unwrap().is_empty(),
+        "unauthorized /subagent must be rejected before entering rt.queue"
+    );
+
+    // 5b) P1 #4: editing an already-queued message into `/subagent` is also rejected on unauthorized sessions
+    hub.send_with_delivery(
+        &plan_info.id,
+        "regular follow-up",
+        vec![],
+        true,
+        SendDelivery::Queue,
+        None,
+        vec![],
+        false,
+    )
+    .unwrap();
+    let plan_qid = hub.get(&plan_info.id).unwrap().queue.lock().unwrap()[0].id.clone();
+    let edit_err = hub
+        .queue_action(
+            &plan_info.id,
+            &json!({"action": "edit", "id": plan_qid, "text": "/subagent sneak past"}),
+        )
+        .unwrap_err();
+    let edit_app_err = edit_err.downcast_ref::<AppError>().expect("AppError expected");
+    assert_eq!(
+        edit_app_err.detail.as_ref().map(|d| d.key.as_str()),
+        Some("console.slashUnavailable")
+    );
+    assert_eq!(
+        hub.get(&plan_info.id).unwrap().queue.lock().unwrap()[0].text,
+        "regular follow-up"
+    );
+
+    // 6) P0 #2b: Terminal mode passes `/subagent` through untouched (no structured slash interception)
+    let term_info = hub
+        .create(CreateParams {
+            agent: Some("claude".into()),
+            tool: "claude".into(),
+            mode: Some(SessionMode::Terminal),
+            cwd: cwd.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+    let (ttx, mut trx) = tokio::sync::mpsc::unbounded_channel();
+    {
+        let rt = hub.get(&term_info.id).unwrap();
+        rt.proc.lock().unwrap().cmd = Some(ttx);
+        rt.info.lock().unwrap().status = SessionStatus::Idle;
+    }
+    hub.send(&term_info.id, "/subagent raw", vec![], false, None).unwrap();
+    match trx.try_recv().unwrap() {
+        AdapterCmd::Send(p) => assert_eq!(p.text, "/subagent raw"),
+        other => panic!("expected terminal raw pass-through, got {other:?}"),
+    }
+
+    // 7) P1 #1a & #1d: `session_commands_async` merges console commands at exit ONLY (zero cache pollution across same cwd)
+    let main_cmds = hub.session_commands_async(&main_info.id).await.unwrap();
+    assert!(
+        main_cmds.iter().any(|c| c.name == "subagent" && c.kind.as_deref() == Some("console")),
+        "MAIN default session should list /subagent: {main_cmds:?}"
+    );
+    assert!(
+        !hub.session_commands(&main_info.id).unwrap().iter().any(|c| c.name == "subagent"),
+        "raw tool command cache must never be polluted by console slash commands"
+    );
+    let plan_cmds = hub.session_commands_async(&plan_info.id).await.unwrap();
+    assert!(
+        !plan_cmds.iter().any(|c| c.name == "subagent"),
+        "plan-mode session in same cwd must NOT receive /subagent from shared cache: {plan_cmds:?}"
+    );
+    let merged = crate::console_mcp::commands::merge_console_commands(
+        vec![
+            SlashCommand {
+                name: "SUBAGENT".into(),
+                description: "tool dup".into(),
+                hint: String::new(),
+                kind: None,
+                display_name: None,
+                scope: None,
+            },
+            SlashCommand {
+                name: "review".into(),
+                description: "native review".into(),
+                hint: String::new(),
+                kind: None,
+                display_name: None,
+                scope: None,
+            },
+        ],
+        vec![SlashCommand {
+            name: "subagent".into(),
+            description: "console subagent".into(),
+            hint: "<task>".into(),
+            kind: Some("console".into()),
+            display_name: None,
+            scope: Some("yi-console".into()),
+        }],
+    );
+    assert_eq!(merged.len(), 2);
+    assert_eq!(merged[0].name, "subagent");
+    assert_eq!(merged[0].kind.as_deref(), Some("console"));
+    assert_eq!(merged[1].name, "review");
 }

@@ -2,6 +2,7 @@ import { browserToolName, desktopToolName, type GatewayEvent } from '../../gatew
 import { getT } from '../../i18n';
 import { parseOutput } from '../../toolOutput';
 import type { IconName } from '../Icon';
+import { parseConsoleToolCall } from './consoleTool';
 import type { Item } from './contexts';
 
 const t = getT('chatView');
@@ -546,42 +547,16 @@ export function memoryToolArg(it: Item & { k: 'tool' }): string {
   return '';
 }
 
-/** Unified `yi_console` gateway tool rendering (`yi_guide` / `yi_call`) across Claude / Codex / ACP / Kiro / CodeBuddy */
+/** Unified `yi_console` gateway tool rendering (`yi_guide`, `yi_call`, and promoted shortcuts) across Claude / Codex / ACP / Kiro / CodeBuddy */
 export function consoleToolInfo(it: Item & { k: 'tool' }): { label: string; arg: string; kind: ToolKind } | null {
-  const wrapped = (it.input as { toolName?: unknown } | null)?.toolName;
-  let tool: 'yi_guide' | 'yi_call' | null = null;
-  for (const s of [it.name, typeof wrapped === 'string' ? wrapped : '', it.title]) {
-    const m =
-      /^(?:mcp__yi_console__|yi_console[./]|mcp_yi_console_|@yi_console\/)?(yi_guide|yi_call)$/.exec(s ?? '') ??
-      /^(yi_guide|yi_call) \(yi_console\)$/.exec(s ?? '');
-    if (m) {
-      tool = m[1] as 'yi_guide' | 'yi_call';
-      break;
-    }
-  }
-  if (!tool) return null;
-  const inp = (it.input as Record<string, unknown> | null) ?? {};
-  const inner = (inp.params as Record<string, unknown> | undefined) ?? inp;
+  const parsed = parseConsoleToolCall(it);
+  if (!parsed) return null;
+  const { isGuide, domain, action, args } = parsed;
   const str = (o: Record<string, unknown>, k: string) => (typeof o[k] === 'string' ? (o[k] as string).trim() : '');
-  if (tool === 'yi_guide') {
-    const domain = str(inner, 'domain');
-    const action = str(inner, 'action');
+  if (isGuide) {
     const target = action.includes('.') ? action : [domain, action].filter(Boolean).join('.');
     return { label: t('consoleToolGuide'), arg: target, kind: 'read' };
   }
-  const rawAction = str(inner, 'action');
-  const rawDomain = str(inner, 'domain');
-  let domain = rawDomain;
-  let action = rawAction;
-  const dot = rawAction.indexOf('.');
-  if (dot > 0) {
-    domain = rawAction.slice(0, dot);
-    action = rawAction.slice(dot + 1);
-  }
-  const args =
-    inner.args && typeof inner.args === 'object' && !Array.isArray(inner.args)
-      ? (inner.args as Record<string, unknown>)
-      : inner;
   const m = getT('memory');
   if (domain === 'memory') {
     const labelMap: Record<string, string> = {
@@ -648,6 +623,19 @@ export function consoleToolInfo(it: Item & { k: 'tool' }): { label: string; arg:
     }
     const parts = [action, str(args, 'branch') || str(args, 'branchSlug'), str(args, 'path')].filter(Boolean);
     return { label: t('consoleToolWorktree'), arg: parts.join(' · '), kind: action === 'list' ? 'read' : 'other' };
+  }
+  if (domain === 'collab') {
+    if (action === 'spawn') {
+      const parts = [str(args, 'title'), str(args, 'agent'), str(args, 'workspaceMode') === 'worktree' ? 'worktree' : ''].filter(Boolean);
+      return { label: t('consoleToolCollabSpawn'), arg: parts.join(' · '), kind: 'other' };
+    }
+    if (action === 'wait') {
+      const parts = [str(args, 'runId'), str(args, 'waitFor')].filter(Boolean);
+      return { label: t('consoleToolCollabWait'), arg: parts.join(' · '), kind: 'read' };
+    }
+    const parts = [action, str(args, 'taskId') || str(args, 'runId') || str(args, 'status')].filter(Boolean);
+    const kind: ToolKind = action === 'status' || action === 'diff' ? 'read' : action === 'apply' ? 'edit' : 'other';
+    return { label: t('consoleToolCollab'), arg: parts.join(' · '), kind };
   }
   const fq = [domain, action].filter(Boolean).join('.');
   return { label: t('consoleToolCall'), arg: fq, kind: 'other' };

@@ -130,6 +130,7 @@
   "steerMidTurnHint": "立即注入运行中的当前回合下一步 (Cmd/Ctrl+Enter)",
   "steerQueuedHint": "立即将此条排队消息插队注入当前回合",
   "stopEsc": "中断（Esc）",
+  "subagentSlashDesc": "通过 Yi Console 托管派发子 Agent / 并行 Worker（支持 Worktree 隔离与跨工具协作）",
   "switchModel": "切换模型",
   "switchedPermRestartAfterTurn": "已切到{{mode}}：{{tool}} 要重启进程才能生效，这一轮结束后自动重启",
   "switchedPermRestarted": "已切到{{mode}}，{{tool}} 进程已重启",

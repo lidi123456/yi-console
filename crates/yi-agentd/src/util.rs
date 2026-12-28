@@ -120,6 +120,75 @@ pub fn restrict_file(p: &std::path::Path) {
     let _ = p;
 }
 
+/// Shared internal `<yi-*>` system wrapper tags prepended to prompts before delivery.
+/// Keeping this single list in `util` ensures `store.rs` search cleaning, `deliver.rs` prefix
+/// stripping, and `codex` skill-rewrite scanning stay 100% in sync across all future commands.
+pub const SYSTEM_WRAPPER_TAGS: &[&str] = &[
+    "yi-account-handoff",
+    "yi-workspace-handoff",
+    "yi-side-context",
+    "yi-rewind-context",
+    "yi-session-naming",
+    "yi-collab-notify",
+    "yi-schedule",
+    "yi-cmd",
+];
+
+/// Shared Bot owner sync wrapper tags prepended to `bot-owner` messages.
+pub const OWNER_SYNC_TAGS: &[&str] = &[
+    "notes",
+    "soul-updated",
+    "memories",
+    "connectors",
+    "connectors-updated",
+    "sops",
+    "sops-updated",
+];
+
+/// If `trimmed` starts with `<tag>` or `<tag ...>` for any tag in `allowed_tags` (ignoring `>`
+/// inside double-quoted attribute values) and has a matching `</tag>`, return the byte offset
+/// immediately after `</tag>`.
+pub fn match_leading_tagged_block_end(trimmed: &str, allowed_tags: &[&str]) -> Option<usize> {
+    let after_lt = trimmed.strip_prefix('<')?;
+    let mut matched = None;
+    for &tag in allowed_tags {
+        if let Some(rest) = after_lt.strip_prefix(tag) {
+            if rest.starts_with('>') || rest.starts_with(char::is_whitespace) {
+                matched = Some((tag, rest));
+                break;
+            }
+        }
+    }
+    let (tag, rest) = matched?;
+    let mut in_quote = false;
+    let mut open_end = None;
+    for (idx, b) in rest.bytes().enumerate() {
+        if b == b'"' {
+            in_quote = !in_quote;
+        } else if b == b'>' && !in_quote {
+            open_end = Some(idx);
+            break;
+        }
+    }
+    let gt_idx = open_end?;
+    let after_open_offset = 1 + tag.len() + gt_idx + 1;
+    let after_open = &trimmed[after_open_offset..];
+    let close_tag = format!("</{tag}>");
+    let close_idx = after_open.find(&close_tag)?;
+    Some(after_open_offset + close_idx + close_tag.len())
+}
+
+/// Strip all leading `<tag ...>...</tag>` blocks whose tag name is in `allowed_tags`.
+pub fn strip_leading_tagged_blocks<'a>(mut s: &'a str, allowed_tags: &[&str]) -> &'a str {
+    loop {
+        let trimmed = s.trim_start();
+        let Some(end) = match_leading_tagged_block_end(trimmed, allowed_tags) else {
+            return trimmed;
+        };
+        s = &trimmed[end..];
+    }
+}
+
 /// Truncate overly long strings (on character boundaries)
 pub fn truncate(s: &str, max: usize) -> String {
     if s.len() <= max {

@@ -98,6 +98,18 @@ pub struct DomainEntry {
     pub actions: &'static [ActionDef],
 }
 
+/// Declarative top-level MCP tool promoted from a `<domain>.<action>` for zero-hop invocation.
+pub struct PromotedToolEntry {
+    pub name: &'static str,
+    pub domain: &'static str,
+    pub action: &'static str,
+    /// Optional companion action `(domain, action)` that must also be eligible to expose this tool
+    /// (e.g. `wait_subagent` is promoted only for callers that can also `collab.spawn`).
+    pub gate: Option<(&'static str, &'static str)>,
+    pub description: &'static str,
+    pub input_schema: fn() -> Value,
+}
+
 pub struct MultiDomainSpec {
     pub server: &'static str,
     pub guide_tool: &'static str,
@@ -105,6 +117,7 @@ pub struct MultiDomainSpec {
     pub guide_desc: &'static str,
     pub call_desc: &'static str,
     pub domains: &'static [DomainEntry],
+    pub promoted: &'static [PromotedToolEntry],
 }
 
 impl DomainSpec {
@@ -429,8 +442,64 @@ impl MultiDomainSpec {
         ]
     }
 
+    /// Returns all known MCP tool names exposed by this spec (`guide_tool`, `call_tool`, and any
+    /// declaratively promoted top-level shortcuts). Single source of truth for allowlists & gateway matching.
+    pub fn all_tool_names(&self) -> impl Iterator<Item = &'static str> {
+        std::iter::once(self.guide_tool)
+            .chain(std::iter::once(self.call_tool))
+            .chain(self.promoted.iter().map(|p| p.name))
+    }
+
+    /// Look up a declaratively promoted top-level tool by its MCP tool name.
+    pub fn find_promoted_tool(&self, tool: &str) -> Option<&'static PromotedToolEntry> {
+        self.promoted.iter().find(|p| p.name == tool)
+    }
+
+    /// Returns the caller-scoped two-tool MCP surface plus eligible promoted top-level tools.
+    pub fn tool_schemas_with_promoted(
+        &self,
+        guide_desc: &str,
+        call_desc: &str,
+        domain_examples: &[&str],
+        action_examples: &[&str],
+        allow_promoted: impl Fn(&str, &ActionDef) -> bool,
+    ) -> Vec<Value> {
+        let mut out = self.tool_schemas_with_descs(guide_desc, call_desc, domain_examples, action_examples);
+        for p in self.promoted {
+            let Some((dom, act)) = self.find_action(Some(p.domain), p.action) else {
+                continue;
+            };
+            if !allow_promoted(dom.name, act) {
+                continue;
+            }
+            if let Some((gd, ga)) = p.gate {
+                let Some((gdom, gact)) = self.find_action(Some(gd), ga) else {
+                    continue;
+                };
+                if !allow_promoted(gdom.name, gact) {
+                    continue;
+                }
+            }
+            let ro = act.access == ActionAccess::ReadOnly;
+            let destructive = act.access == ActionAccess::Confirm
+                && matches!(act.name, "remove" | "prune" | "delete");
+            out.push(json!({
+                "name": p.name,
+                "description": p.description,
+                "annotations": {
+                    "readOnlyHint": ro,
+                    "destructiveHint": destructive,
+                    "idempotentHint": ro,
+                    "openWorldHint": false
+                },
+                "inputSchema": (p.input_schema)(),
+            }));
+        }
+        out
+    }
+
     /// Returns the caller-scoped two-tool MCP surface plus optional flat tools (`<domain>__<action>`)
-    /// for external clients configured with `--flat-tools`.
+    /// for external clients configured with `--flat-tools` (omits promoted shortcuts to avoid duplicates).
     pub fn flat_tool_schemas_with_descs(
         &self,
         guide_desc: &str,
@@ -882,6 +951,7 @@ mod tests {
         guide_desc: "Guide",
         call_desc: "Call",
         domains: MULTI_DOMAINS,
+        promoted: &[],
     };
 
     #[test]

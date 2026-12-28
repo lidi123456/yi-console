@@ -700,7 +700,17 @@ impl Hub {
         Ok(CommandLookup::Ready(base))
     }
 
-    /// Slash commands: those the agent reported on this start, otherwise cached / default commands.
+    /// Merge dynamically authorized Yi Console internal slash commands onto a session's command
+    /// list at return time only (never persisted into `proc.commands`, `hub.tool_commands`, or SQLite).
+    fn append_console_slash_commands(&self, id: &str, cmds: Vec<SlashCommand>) -> Vec<SlashCommand> {
+        let Ok(info) = self.info(id) else {
+            return cmds;
+        };
+        let console_cmds = crate::console_mcp::commands::available_commands_for_session(self, &info);
+        crate::console_mcp::commands::merge_console_commands(cmds, console_cmds)
+    }
+
+    /// Slash commands: raw tool/skill commands reported on this start or from cache (test helper).
     #[allow(dead_code)]
     pub fn session_commands(&self, id: &str) -> Result<Vec<SlashCommand>> {
         match self.resolve_session_commands(id)? {
@@ -720,7 +730,7 @@ impl Hub {
     /// for stopped/cold sessions without a cache.
     pub async fn session_commands_async(self: &Arc<Self>, id: &str) -> Result<Vec<SlashCommand>> {
         let (agent_id, cwd, account_id) = match self.resolve_session_commands(id)? {
-            CommandLookup::Ready(cmds) => return Ok(cmds),
+            CommandLookup::Ready(cmds) => return Ok(self.append_console_slash_commands(id, cmds)),
             CommandLookup::NeedsProbe {
                 agent_id,
                 cwd,
@@ -731,7 +741,7 @@ impl Hub {
         let hub = Arc::clone(self);
         let cache_key = key.clone();
         let probe_agent_id = agent_id.clone();
-        match self
+        let base = match self
             .command_flights
             .run(key, move || async move {
                 if let Some(cached) = hub.cached_commands(probe_agent_id.as_str(), &cwd, account_id.as_deref()) {
@@ -761,20 +771,20 @@ impl Hub {
             })
             .await
         {
-            Ok(cmds) => Ok(cmds),
+            Ok(cmds) => cmds,
             Err(e) => {
                 crate::warn!(
                     "failed to probe {} skill list on cold session: {e}",
                     agent_id.as_str()
                 );
                 let settings = self.settings.read().unwrap().clone();
-                Ok(self
-                    .agents
+                self.agents
                     .resolve(&agent_id, &settings)
                     .map(|a| a.default_slash_commands())
-                    .unwrap_or_default())
+                    .unwrap_or_default()
             }
-        }
+        };
+        Ok(self.append_console_slash_commands(id, base))
     }
 
     pub(super) fn cached_commands(
