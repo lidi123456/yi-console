@@ -46,6 +46,7 @@ import {
 import { rpc } from '../transport';
 import {
   agentCaps,
+  isAiSession,
   resolveAgentDisplay,
   resolveSessionBadge,
   sessionAcpAgent,
@@ -62,7 +63,7 @@ import {
   type SessionInfo,
   type ToolKind,
 } from '../types';
-import { lsGet, lsSet, timeAgo } from '../util';
+import { fmtCompactUsageWithContext, fmtUsage, lsGet, lsSet, timeAgo } from '../util';
 import { ChatMarkdown } from './ChatMarkdown';
 import { AsyncAskCard, ChatView, openAsyncAsk, PermissionCard } from './ChatView';
 import { BgTasks } from './BgTasks';
@@ -79,6 +80,7 @@ import { askConfirm, askText } from './Overlay';
 import { bringSideChatToMain } from '../sideChat';
 import { StatusLine } from './StatusLine';
 import { MobileSubagentDrawer } from './SubagentTab';
+import { UsageDialog } from './UsageDialog';
 
 export type { ReviewIssue };
 export { parseReviewIssues };
@@ -102,6 +104,7 @@ function pickModelConfig(options: ModelConfigOption[] | null | undefined, config
 const tx = getT('filePanel');
 const tn = getT('newSession');
 const tap = getT('agentPicker');
+const tsv = getT('sessionView');
 const GIT_HEAD_REF = 'HEAD';
 
 export const REVIEW_PREFIX = 'review:';
@@ -1801,6 +1804,20 @@ export function ReviewSidePane({
   const [sevFilter, setSevFilter] = useState<'all' | ReviewSeverity>(() => initialUiRef.current?.sevFilter ?? 'all');
   const [showDismissed, setShowDismissed] = useState(() => initialUiRef.current?.showDismissed ?? false);
   const [focusedFinding, setFocusedFinding] = useState<ReviewIssue | null>(null);
+  const [usageOpen, setUsageOpen] = useState(false);
+  const [mobileViewport, setMobileViewport] = useState(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(max-width: 760px)').matches
+      : false,
+  );
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(max-width: 760px)');
+    const sync = () => setMobileViewport(mq.matches);
+    sync();
+    mq.addEventListener('change', sync);
+    return () => mq.removeEventListener('change', sync);
+  }, []);
   const issuesBodyRef = useRef<HTMLDivElement>(null);
   const pendingIssuesScrollRef = useRef<number | null>(
     initialUiRef.current && initialUiRef.current.issuesScrollTop > 0 ? initialUiRef.current.issuesScrollTop : null,
@@ -1816,6 +1833,7 @@ export function ReviewSidePane({
     setSevFilter(nextUi?.sevFilter ?? 'all');
     setShowDismissed(nextUi?.showDismissed ?? false);
     setFocusedFinding(null);
+    setUsageOpen(false);
     pendingIssuesScrollRef.current = nextUi && nextUi.issuesScrollTop > 0 ? nextUi.issuesScrollTop : null;
   }, [key]);
 
@@ -2120,17 +2138,40 @@ export function ReviewSidePane({
               </span>
             )}
         </div>
-        {onDeleted && (
+        {((info && isAiSession(info)) || onDeleted) && (
           <div className="wp-side-head-acts">
-            <button
-              type="button"
-              className="icon-btn"
-              title={tx('sideChatDelete')}
-              aria-label={tx('sideChatDelete')}
-              onClick={remove}
-            >
-              <Icon name="trash" size={14} />
-            </button>
+            {info && isAiSession(info) && (() => {
+              const fullUsage = fmtUsage(info.usage);
+              const shortUsage = fmtCompactUsageWithContext(info.usage, info.contextPercent);
+              const ctxTip =
+                info.contextPercent != null && Number.isFinite(info.contextPercent)
+                  ? `${tsv('context')} ${Math.round(info.contextPercent)}%`
+                  : '';
+              const usageTitle = [tsv('viewSessionUsageAndAccount'), fullUsage, ctxTip].filter(Boolean).join(' · ');
+              return (
+                <button
+                  type="button"
+                  className="wp-side-meta-btn wp-side-usage-btn"
+                  title={usageTitle}
+                  aria-label={tsv('usage')}
+                  onClick={() => setUsageOpen(true)}
+                >
+                  <Icon name="chart" size={12} />
+                  {shortUsage && <span className="hide-mobile">{shortUsage}</span>}
+                </button>
+              );
+            })()}
+            {onDeleted && (
+              <button
+                type="button"
+                className="icon-btn"
+                title={tx('sideChatDelete')}
+                aria-label={tx('sideChatDelete')}
+                onClick={remove}
+              >
+                <Icon name="trash" size={14} />
+              </button>
+            )}
           </div>
         )}
       </div>
@@ -2527,10 +2568,11 @@ export function ReviewSidePane({
             }
             onAfterSend={() => setFocusedFinding(null)}
           />
-          <StatusLine hostId={hostId} info={info} events={data.events} compact />
+          {mobileViewport && <StatusLine hostId={hostId} info={info} events={data.events} compact />}
         </div>
       )}
       {visible && info && <MobileSubagentDrawer hostId={hostId} info={info} />}
+      {visible && info && usageOpen && <UsageDialog hostId={hostId} info={info} onClose={() => setUsageOpen(false)} />}
     </div>
   );
 }

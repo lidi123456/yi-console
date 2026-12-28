@@ -53,7 +53,7 @@ import {
   type SessionInfo,
   type ToolAccountsSummary,
 } from '../../types';
-import { fmtCompactUsage, fmtUsage, lsGet, lsSet } from '../../util';
+import { fmtCompactUsageWithContext, fmtUsage, lsGet, lsSet } from '../../util';
 import { cancelAgentAuthMenu, openAgentAuthMenu } from '../AgentAuthMenu';
 import { AgentPicker, openAgentPicker } from '../AgentPicker';
 import { BgTasks } from '../BgTasks';
@@ -69,7 +69,6 @@ import {
   SideChatsMenu,
   type SideChatMenuEntry,
 } from '../SideChatTab';
-import { StatusLine } from '../StatusLine';
 import { MobileSubagentDrawer } from '../SubagentTab';
 import { UsageDialog } from '../UsageDialog';
 import { useSessionPrewarm } from '../useSessionPrewarm';
@@ -1024,8 +1023,17 @@ export function NoteAiSidePane({
         defaultLabel: txNs('defaultAccount'),
       })
     : '';
-  const usageLabel = activeInfo ? fmtCompactUsage(activeInfo.usage) : '';
-  const fullUsageLabel = activeInfo ? fmtUsage(activeInfo.usage) : '';
+  const usageLabel = activeInfo ? fmtCompactUsageWithContext(activeInfo.usage, activeInfo.contextPercent) : '';
+  const fullUsageLabel = activeInfo
+    ? [
+        fmtUsage(activeInfo.usage),
+        activeInfo.contextPercent != null && Number.isFinite(activeInfo.contextPercent)
+          ? `${txSv('context')} ${Math.round(activeInfo.contextPercent)}%`
+          : '',
+      ]
+        .filter(Boolean)
+        .join(' · ')
+    : '';
 
   const innerContent = (
     <>
@@ -1508,15 +1516,6 @@ export function NoteAiSidePane({
               transformSend={(txt) => formatPromptWithSelection(txt)}
               onAfterSend={() => onClearSelection()}
             />
-            {!mobile && (
-              <StatusLine
-                hostId={activeRef.hostId}
-                info={activeInfo}
-                events={data.events}
-                compact
-                onClick={isAiSession(activeInfo) ? () => setUsageOpen(true) : undefined}
-              />
-            )}
             <MobileSubagentDrawer hostId={activeRef.hostId} info={activeInfo} />
           </div>
         )}

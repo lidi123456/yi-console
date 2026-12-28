@@ -24,6 +24,7 @@ import { fuzzyScore } from './fuzzy';
 import { getT } from './i18n';
 import { createMathMarkdownExtensions, isClosedMathFence, type MathItem } from './mathMarkdown';
 import { fmtTokens } from './statsCore';
+import { formatSideHeaderUsage } from './components/globalStatusBarHelpers';
 import type { HubEvent, SessionInfo, SessionStatus, Usage } from './types';
 
 export { fmtTokens, fuzzyScore, isUnsafeCssStyle, normalizeCssForFilter };
@@ -604,6 +605,11 @@ export function fmtCompactUsage(u?: Usage): string {
   if (u.costUsd) return `$${u.costUsd.toFixed(u.costUsd < 1 ? 3 : 2)}`;
   if (u.credits) return `${u.credits.toFixed(1)}c`;
   return '';
+}
+
+/** Compact usage + context% badge for side-chat, review, and note AI side-pane headers (e.g. "12.3k · 18%", "18%", or ""). */
+export function fmtCompactUsageWithContext(u?: Usage, contextPercent?: number | null): string {
+  return formatSideHeaderUsage(u, contextPercent);
 }
 
 const STATUS_LABEL_KEYS: Record<SessionStatus, 'statusStarting' | 'statusIdle' | 'statusRunning' | 'statusWaitingPermission' | 'statusExited' | 'statusError'> = {

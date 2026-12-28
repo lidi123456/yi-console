@@ -3,7 +3,7 @@
 import type { GlobalStatusBarPinnedFlags, NotesStatusBarBridge, SessionStatusBarBridge } from '../globalStatusBarState.ts';
 import { fmtTokens } from '../statsCore.ts';
 import type { View } from '../store/state.ts';
-import type { SessionInfo } from '../types.ts';
+import type { SessionInfo, Usage } from '../types.ts';
 
 export type WorkspaceLabelSpec =
   | { ns: 'statusLine'; key: 'newSessionWorkspace' | 'filesWorkspace' | 'settingsWorkspace' }
@@ -51,6 +51,21 @@ export function formatUsageSummary(
     parts.push(`${u.credits.toFixed(2)} cr`);
   }
   return parts.length > 0 ? parts.join(' · ') : fallbackLabel;
+}
+
+/** Compact single-metric usage + context% badge for side-chat, review, and note AI side-pane headers (e.g. "12.3k · 18%", "18%", or ""). */
+export function formatSideHeaderUsage(u?: Usage, contextPercent?: number | null): string {
+  const parts: string[] = [];
+  if (u) {
+    const tokens = u.inputTokens + u.outputTokens + u.cacheReadTokens + u.cacheWriteTokens;
+    if (tokens > 0) parts.push(fmtTokens(tokens));
+    else if (u.costUsd > 0 && Number.isFinite(u.costUsd)) parts.push(`$${u.costUsd.toFixed(u.costUsd < 1 ? 3 : 2)}`);
+    else if (u.credits > 0 && Number.isFinite(u.credits)) parts.push(`${u.credits.toFixed(1)}c`);
+  }
+  if (contextPercent != null && Number.isFinite(contextPercent)) {
+    parts.push(`${Math.round(contextPercent)}%`);
+  }
+  return parts.join(' · ');
 }
 
 export function formatClientVersion(version: string): string {

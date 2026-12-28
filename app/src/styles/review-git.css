@@ -2624,6 +2624,7 @@
   cursor: default;
 }
 .wp-side-usage-btn {
+  max-width: 148px;
   border-color: transparent;
   background: transparent;
   font-variant-numeric: tabular-nums;

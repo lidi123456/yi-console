@@ -19,6 +19,7 @@ import {
   derivePinnedFlags,
   formatClientVersion,
   formatNotesPath,
+  formatSideHeaderUsage,
   formatUsageSummary,
   resolveAuthMenuAnchor,
   resolveWorkspaceLabelSpec,
@@ -513,5 +514,44 @@ describe('global-status-bar.css contracts', () => {
     assert.doesNotMatch(css, /data-theme='dark'|data-theme="dark"/, 'Use semantic tokens from tokens.css instead of custom dark blocks');
     assert.equal(CJK_RE.test(css), false, 'global-status-bar.css must contain zero Chinese characters');
     assert.equal(CONCRETE_AGENT_RE.test(css), false, 'global-status-bar.css must contain zero concrete AI agent names');
+  });
+});
+
+describe('side-pane header usage/context consolidation and desktop composer alignment', () => {
+  test('formatSideHeaderUsage combines compact usage metric with rounded context% cleanly', () => {
+    const zero = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: 0, credits: 0 };
+    assert.equal(formatSideHeaderUsage(undefined, null), '');
+    assert.equal(formatSideHeaderUsage(zero, null), '');
+    assert.equal(formatSideHeaderUsage(zero, 0), '0%');
+    assert.equal(formatSideHeaderUsage(zero, 18.4), '18%');
+    assert.equal(formatSideHeaderUsage({ ...zero, inputTokens: 10_000, outputTokens: 2_300 }, 18), '12.3k · 18%');
+    assert.equal(formatSideHeaderUsage({ ...zero, costUsd: 0.084 }, 25), '$0.084 · 25%');
+    assert.equal(formatSideHeaderUsage({ ...zero, credits: 1.5 }, 12), '1.5c · 12%');
+    assert.equal(formatSideHeaderUsage({ ...zero, inputTokens: 640 }, null), '640');
+    assert.equal(formatSideHeaderUsage(zero, Number.NaN), '');
+  });
+
+  test('SideChatTab, ReviewTab, and NoteAiSidePane move desktop status into header usage triggers without bottom double status bar', () => {
+    const sideSrc = readSrc('components/SideChatTab.tsx');
+    const revSrc = readSrc('components/ReviewTab.tsx');
+    const noteSideSrc = readSrc('components/notes/NoteAiSidePane.tsx');
+    const reviewCss = readSrc('styles/review-git.css');
+
+    // SideChatTab gates bottom StatusLine strictly to mobileViewport and formats header usage with context%
+    assert.match(sideSrc, /fmtCompactUsageWithContext\(info\.usage,\s*info\.contextPercent\)/);
+    assert.match(sideSrc, /\{mobileViewport\s*&&\s*\(\s*<StatusLine\b[\s\S]*?compact/);
+
+    // ReviewTab exposes header usage+context button opening UsageDialog and gates bottom StatusLine to mobileViewport
+    assert.match(revSrc, /fmtCompactUsageWithContext\(info\.usage,\s*info\.contextPercent\)/);
+    assert.match(revSrc, /className="wp-side-meta-btn wp-side-usage-btn"/);
+    assert.match(revSrc, /<UsageDialog\s+hostId=\{hostId\}\s+info=\{info\}\s+onClose=\{\(\)\s*=>\s*setUsageOpen\(false\)\}\s*\/>/);
+    assert.match(revSrc, /\{mobileViewport\s*&&\s*<StatusLine\s+hostId=\{hostId\}\s+info=\{info\}\s+events=\{data\.events\}\s+compact\s*\/>\}/);
+
+    // NoteAiSidePane folds context% into header usage button and mounts zero inline StatusLine below its composer
+    assert.match(noteSideSrc, /fmtCompactUsageWithContext\(activeInfo\.usage,\s*activeInfo\.contextPercent\)/);
+    assert.equal(noteSideSrc.includes('<StatusLine'), false, 'NoteAiSidePane must not mount duplicate desktop StatusLine below composer');
+
+    // Wider max-width on .wp-side-usage-btn prevents truncating combined usage + context% labels
+    assert.match(reviewCss, /\.wp-side-usage-btn\s*\{[\s\S]*?max-width:\s*148px;/);
   });
 });

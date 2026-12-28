@@ -17,10 +17,10 @@ describe('Notes AI multi-sidecar & unified side-chat account/usage controls', ()
     assert.match(src, /lastActiveSideByNote/, 'Should remember last selected side chat per note');
     assert.match(src, /policyBySideKey/, 'Should keep per-side-chat write policy across switches');
 
-    // Exposes account switcher and UsageDialog quota entry
+    // Exposes account switcher and header UsageDialog quota entry
     assert.match(src, /openAgentAuthMenu/);
     assert.match(src, /<UsageDialog\b/);
-    assert.match(src, /onClick=\{isAiSession\(activeInfo\) \? \(\) => setUsageOpen\(true\) : undefined\}/);
+    assert.match(src, /className="nai-usage-btn"[\s\S]*?onClick=\{\(\) => setUsageOpen\(true\)\}/);
 
     // Keeps ChatView keyed by active side chat (FS-22) and wires prewarm
     assert.match(src, /<ChatView\s+key=\{skey\(activeRef\.hostId,\s*activeRef\.sessionId\)\}/);

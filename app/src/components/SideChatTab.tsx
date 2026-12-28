@@ -18,7 +18,7 @@ import { resolveChatSyncState } from '../sessionStream';
 import { errorToast, hydrateSessionFromCache, loadOlder, loadSession, registerVisibleChildSession, retrySessionSync, skey, useSessionData, useStore } from '../store';
 import { rpc } from '../transport';
 import { agentCaps, isAiSession, resolveAgentDisplay, resolveSessionBadge, sessionAgentId, sessionToolLabel, type QuestionAnswer, type SessionInfo } from '../types';
-import { fmtCompactUsage, fmtUsage } from '../util';
+import { fmtCompactUsageWithContext, fmtUsage } from '../util';
 import { cancelAgentAuthMenu, openAgentAuthMenu } from './AgentAuthMenu';
 import { openAgentPicker } from './AgentPicker';
 import { AsyncAskCard, ChatView, openAsyncAsk, PermissionCard } from './ChatView';
@@ -607,6 +607,19 @@ function RegularSideChatPane({
     void ensureSessionNotesMcp(hostId, info);
   }, [connected, hostId, info?.id, info?.mode, info?.tool, info?.agent, info?.acpAgentId, info?.clientMcp, notesMcpSpec]);
   const [usageOpen, setUsageOpen] = useState(false);
+  const [mobileViewport, setMobileViewport] = useState(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(max-width: 760px)').matches
+      : false,
+  );
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(max-width: 760px)');
+    const sync = () => setMobileViewport(mq.matches);
+    sync();
+    mq.addEventListener('change', sync);
+    return () => mq.removeEventListener('change', sync);
+  }, []);
   const infoCaps = useMemo(() => agentCaps(info ?? null, hostHello?.agents), [info, hostHello?.agents]);
   const canSwitchAuth = !!info && hasAgentAuth(infoCaps);
   const authCtxRef = useRef({ mounted: true, hostId, sessionId: sideSessionId, visible });
@@ -802,12 +815,17 @@ function RegularSideChatPane({
           )}
           {isAiSession(info) && (() => {
             const fullUsage = fmtUsage(info.usage);
-            const shortUsage = fmtCompactUsage(info.usage);
+            const shortUsage = fmtCompactUsageWithContext(info.usage, info.contextPercent);
+            const ctxTip =
+              info.contextPercent != null && Number.isFinite(info.contextPercent)
+                ? `${tsv('context')} ${Math.round(info.contextPercent)}%`
+                : '';
+            const usageTitle = [tsv('viewSessionUsageAndAccount'), fullUsage, ctxTip].filter(Boolean).join(' · ');
             return (
               <button
                 type="button"
                 className="wp-side-meta-btn wp-side-usage-btn"
-                title={fullUsage ? `${tsv('viewSessionUsageAndAccount')} · ${fullUsage}` : tsv('viewSessionUsageAndAccount')}
+                title={usageTitle}
                 aria-label={tsv('usage')}
                 onClick={() => setUsageOpen(true)}
               >
@@ -895,13 +913,15 @@ function RegularSideChatPane({
           placeholder={tx('sideChatPlaceholder')}
           compact
         />
-        <StatusLine
-          hostId={hostId}
-          info={info}
-          events={data.events}
-          compact
-          onClick={isAiSession(info) ? () => setUsageOpen(true) : undefined}
-        />
+        {mobileViewport && (
+          <StatusLine
+            hostId={hostId}
+            info={info}
+            events={data.events}
+            compact
+            onClick={isAiSession(info) ? () => setUsageOpen(true) : undefined}
+          />
+        )}
       </div>
       {visible && <MobileSubagentDrawer hostId={hostId} info={info} />}
       {visible && usageOpen && <UsageDialog hostId={hostId} info={info} onClose={() => setUsageOpen(false)} />}
