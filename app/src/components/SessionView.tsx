@@ -1691,21 +1691,20 @@ export function SessionView({
       {!filesOnly && !browserOnly && <MobileSubagentDrawer hostId={hostId} info={info} />}
       {memoryOpen && connected && <SessionMemoryDrawer hostId={hostId} cwd={info.cwd} onClose={() => setMemoryOpen(false)} />}
       {notesOpen && (
-        <div className="modal-bg" onClick={() => setNotesOpen(false)}>
-          <div className="modal ui-modal notes-session-modal" onClick={(e) => e.stopPropagation()}>
-            <div className="ui-modal-hd">
-              <h3>{getT('notes')('notes')}</h3>
-              <button type="button" className="icon-btn" onClick={() => setNotesOpen(false)} aria-label={getT('notes')('close')}>
-                <Icon name="x" size={15} />
-              </button>
-            </div>
-            <div className="ui-modal-body" style={{ padding: 0 }}>
-              <SessionNotesTab
-                hostId={hostId}
-                sessionId={sessionId}
-                projectName={shortPath(info.worktree?.repoRoot ?? info.cwd, home).split(/[\\/]/).filter(Boolean).pop()}
-              />
-            </div>
+        <div className="modal-bg sn-modal-bg" onClick={() => setNotesOpen(false)}>
+          <div
+            className="modal ui-modal notes-session-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label={getT('notes')('sessionNotesTitle')}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <SessionNotesTab
+              hostId={hostId}
+              sessionId={sessionId}
+              projectName={shortPath(info.worktree?.repoRoot ?? info.cwd, home).split(/[\\/]/).filter(Boolean).pop()}
+              onClose={() => setNotesOpen(false)}
+            />
           </div>
         </div>
       )}
