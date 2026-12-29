@@ -15,32 +15,6 @@
   color: var(--text);
 }
 
-.file-panel,
-.files-code-wrap {
-  --hl-keyword: #cf222e;
-  --hl-string: #0a3069;
-  --hl-number: #0550ae;
-  --hl-comment: #6e7781;
-  --hl-func: #8250df;
-  --hl-type: #953800;
-  --hl-prop: #0550ae;
-  --hl-var: #24292f;
-  --cm-active: rgba(31, 35, 40, 0.045);
-  --cm-sel: rgba(84, 145, 255, 0.22);
-  --cm-match: rgba(84, 145, 255, 0.12);
-  --cm-find: rgba(255, 200, 0, 0.3);
-  --cm-find-cur: rgba(255, 150, 0, 0.45);
-  --cm-find-ring: rgba(217, 119, 6, 0.55);
-  --link-soft: rgba(9, 105, 218, 0.1);
-  --ed-find-bg: rgba(255, 255, 255, 0.96);
-  --ed-find-field: #f6f8fa;
-  --ed-find-field-focus: #ffffff;
-  --ed-find-opt-bg: #e5eefb;
-  --ed-find-opt-fg: #0969da;
-  --ed-find-opt-ring: rgba(9, 105, 218, 0.32);
-  --ed-find-shadow: 0 8px 24px rgba(31, 35, 40, 0.13), 0 1px 3px rgba(31, 35, 40, 0.06);
-}
-
 .file-panel {
   width: var(--panel-w, 640px);
   max-width: calc(100% - 360px);
@@ -55,62 +29,6 @@
 
 .file-panel.wp-hidden {
   display: none !important;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme='light']) .file-panel,
-  :root:not([data-theme='light']) .files-code-wrap {
-    /* VS Code Dark+ token colors */
-    --hl-keyword: #569cd6;
-    --hl-string: #ce9178;
-    --hl-number: #b5cea8;
-    --hl-comment: #6a9955;
-    --hl-func: #dcdcaa;
-    --hl-type: #4ec9b0;
-    --hl-prop: #9cdcfe;
-    --hl-var: #cccccc;
-    --cm-active: rgba(255, 255, 255, 0.04);
-    --cm-sel: #264f78;
-    --cm-match: rgba(173, 214, 255, 0.15);
-    --cm-find: rgba(234, 92, 0, 0.33);
-    --cm-find-cur: #9e6a03;
-    --cm-find-ring: rgba(245, 158, 11, 0.65);
-    --link-soft: rgba(68, 147, 248, 0.14);
-    --ed-find-bg: rgba(34, 34, 36, 0.95);
-    --ed-find-field: #161618;
-    --ed-find-field-focus: #141416;
-    --ed-find-opt-bg: rgba(68, 147, 248, 0.18);
-    --ed-find-opt-fg: #79c0ff;
-    --ed-find-opt-ring: rgba(68, 147, 248, 0.4);
-    --ed-find-shadow: 0 10px 28px rgba(0, 0, 0, 0.52), 0 0 0 1px rgba(255, 255, 255, 0.05);
-  }
-}
-
-:root[data-theme='dark'] .file-panel,
-:root[data-theme='dark'] .files-code-wrap {
-  /* VS Code Dark+ token colors */
-  --hl-keyword: #569cd6;
-  --hl-string: #ce9178;
-  --hl-number: #b5cea8;
-  --hl-comment: #6a9955;
-  --hl-func: #dcdcaa;
-  --hl-type: #4ec9b0;
-  --hl-prop: #9cdcfe;
-  --hl-var: #cccccc;
-  --cm-active: rgba(255, 255, 255, 0.04);
-  --cm-sel: #264f78;
-  --cm-match: rgba(173, 214, 255, 0.15);
-  --cm-find: rgba(234, 92, 0, 0.33);
-  --cm-find-cur: #9e6a03;
-  --cm-find-ring: rgba(245, 158, 11, 0.65);
-  --link-soft: rgba(68, 147, 248, 0.14);
-  --ed-find-bg: rgba(34, 34, 36, 0.95);
-  --ed-find-field: #161618;
-  --ed-find-field-focus: #141416;
-  --ed-find-opt-bg: rgba(68, 147, 248, 0.18);
-  --ed-find-opt-fg: #79c0ff;
-  --ed-find-opt-ring: rgba(68, 147, 248, 0.4);
-  --ed-find-shadow: 0 10px 28px rgba(0, 0, 0, 0.52), 0 0 0 1px rgba(255, 255, 255, 0.05);
 }
 
 /* Full screen: covers the chat area */

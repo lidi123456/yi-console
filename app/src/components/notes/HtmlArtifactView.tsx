@@ -1,18 +1,17 @@
 // Reusable interactive HTML Artifact (`.html`) Pro IDE Studio viewer & editor shared across
 // Notes (`NoteDocumentPane`) and Session Right Panel (`NoteTabPane`).
 // Layout (Option C — Pro Studio / IDE-Grade):
-// - High-contrast dark CodeMirror 6 source pane (`#161b26`) with live Ln/Col cursor tracking
+// - Theme-aware CodeMirror 6 source pane (shared `--hl-*` / `--cm-*` tokens) with live Ln/Col cursor tracking
 // - Full-bleed edge-to-edge sandboxed live preview (`sandbox="allow-scripts"`) via `preview.inline`
 // - Interactive viewport breakpoint presets (`Auto` / `768` / `375`) + live ResizeObserver pixel ruler
-// - Dark IDE bottom status bar (`HTML · UTF-8 · Ln/Col · lines · size | Sandbox OK`)
+// - Theme-aware IDE bottom status bar (`HTML · UTF-8 · Ln/Col · lines · size | Sandbox OK`)
 // - Supports controlled mode hoisting (into NotesView TabBar / NoteTabPane header) so zero extra toolbar rows stack.
 
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
-import { bracketMatching, HighlightStyle, indentOnInput, LanguageDescription, syntaxHighlighting } from '@codemirror/language';
+import { bracketMatching, indentOnInput, LanguageDescription, syntaxHighlighting } from '@codemirror/language';
 import { languages } from '@codemirror/language-data';
 import { Compartment, EditorState, Transaction } from '@codemirror/state';
 import { EditorView, highlightActiveLine, highlightActiveLineGutter, keymap, lineNumbers } from '@codemirror/view';
-import { tags as lezerTags } from '@lezer/highlight';
 import { diffLines } from 'diff';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useBack } from '../../back';
@@ -27,6 +26,7 @@ import {
 } from '../../previewUrls';
 import { toast } from '../../store';
 import { basename, downloadText, fmtSize } from '../../util';
+import { highlight } from '../CodeEditor';
 import { Icon } from '../Icon';
 
 const t = getT('notes');
@@ -57,55 +57,38 @@ export interface HtmlArtifactViewProps {
   onQuoteHtml?: (snippet: string, range?: { fromLine: number; toLine: number }) => void;
 }
 
-// Dedicated Cursor / One Dark Pro palette for high-contrast code editing beside bright live previews
-const htmlDarkHighlight = HighlightStyle.define([
-  { tag: [lezerTags.tagName, lezerTags.standard(lezerTags.tagName), lezerTags.angleBracket], color: '#7dd3fc' },
-  { tag: [lezerTags.attributeName, lezerTags.labelName], color: '#c4b5fd' },
-  { tag: [lezerTags.string, lezerTags.special(lezerTags.string), lezerTags.attributeValue], color: '#86efac' },
-  { tag: [lezerTags.keyword, lezerTags.controlKeyword, lezerTags.definitionKeyword, lezerTags.moduleKeyword], color: '#c084fc' },
-  { tag: [lezerTags.propertyName, lezerTags.className, lezerTags.typeName], color: '#93c5fd' },
-  { tag: [lezerTags.number, lezerTags.bool, lezerTags.atom, lezerTags.unit, lezerTags.color], color: '#fcd34d' },
-  { tag: [lezerTags.function(lezerTags.variableName), lezerTags.function(lezerTags.propertyName)], color: '#60a5fa' },
-  { tag: [lezerTags.comment, lezerTags.lineComment, lezerTags.blockComment, lezerTags.meta], color: '#64748b', fontStyle: 'italic' },
-  { tag: [lezerTags.variableName, lezerTags.definition(lezerTags.variableName)], color: '#e2e8f0' },
-  { tag: [lezerTags.operator, lezerTags.punctuation], color: '#94a3b8' },
-  { tag: [lezerTags.invalid], color: '#f87171' },
-]);
-
-const htmlDarkCmTheme = EditorView.theme(
-  {
-    '&': {
-      height: '100%',
-      fontSize: 'var(--fs-editor, 12.5px)',
-      backgroundColor: '#161b26',
-      color: '#e2e8f0',
-    },
-    '&.cm-focused': { outline: 'none' },
-    '.cm-scroller': {
-      fontFamily: 'var(--font-editor, var(--mono))',
-      lineHeight: 'var(--lh-editor, 21px)',
-    },
-    '.cm-content': { padding: '8px 12px', caretColor: '#60a5fa' },
-    '.cm-cursor, .cm-dropCursor': { borderLeftColor: '#60a5fa' },
-    '.cm-gutters': {
-      backgroundColor: '#161b26',
-      color: '#526077',
-      borderRight: '1px solid rgba(148, 163, 184, 0.12)',
-      userSelect: 'none',
-    },
-    '.cm-lineNumbers .cm-gutterElement': { padding: '0 10px 0 8px', minWidth: '38px' },
-    '.cm-activeLine': { backgroundColor: 'rgba(59, 130, 246, 0.14)' },
-    '.cm-activeLineGutter': { backgroundColor: 'rgba(59, 130, 246, 0.12)', color: '#93c5fd' },
-    '&.cm-focused .cm-selectionBackground, .cm-selectionBackground, ::selection': {
-      backgroundColor: 'rgba(59, 130, 246, 0.30) !important',
-    },
-    '.cm-matchingBracket': {
-      backgroundColor: 'rgba(125, 211, 252, 0.18)',
-      outline: '1px solid rgba(125, 211, 252, 0.45)',
-    },
+// Theme-aware CodeMirror 6 editor styling driven by root semantic CSS tokens
+const htmlSourceCmTheme = EditorView.theme({
+  '&': {
+    height: '100%',
+    fontSize: 'var(--fs-editor, 12.5px)',
+    backgroundColor: 'var(--bg)',
+    color: 'var(--text)',
   },
-  { dark: true },
-);
+  '&.cm-focused': { outline: 'none' },
+  '.cm-scroller': {
+    fontFamily: 'var(--font-editor, var(--mono))',
+    lineHeight: 'var(--lh-editor, 21px)',
+  },
+  '.cm-content': { padding: '8px 12px', caretColor: 'var(--text)' },
+  '.cm-cursor, .cm-dropCursor': { borderLeftColor: 'var(--text)' },
+  '.cm-gutters': {
+    backgroundColor: 'var(--bg)',
+    color: 'var(--text-3)',
+    borderRight: '1px solid var(--hairline)',
+    userSelect: 'none',
+  },
+  '.cm-lineNumbers .cm-gutterElement': { padding: '0 10px 0 8px', minWidth: '38px' },
+  '.cm-activeLine': { backgroundColor: 'var(--cm-active)' },
+  '.cm-activeLineGutter': { backgroundColor: 'var(--cm-active)', color: 'var(--text)' },
+  '&.cm-focused .cm-selectionBackground, .cm-selectionBackground, ::selection': {
+    backgroundColor: 'var(--cm-sel) !important',
+  },
+  '&.cm-focused .cm-matchingBracket': {
+    backgroundColor: 'var(--cm-match)',
+    outline: '1px solid var(--border-2)',
+  },
+});
 
 function HtmlSourceEditor({
   value,
@@ -152,8 +135,8 @@ function HtmlSourceEditor({
         bracketMatching(),
         indentOnInput(),
         EditorView.lineWrapping,
-        syntaxHighlighting(htmlDarkHighlight),
-        htmlDarkCmTheme,
+        syntaxHighlighting(highlight),
+        htmlSourceCmTheme,
         roComp.of([EditorState.readOnly.of(readOnly), EditorView.editable.of(!readOnly)]),
         langComp.of([]),
         keymap.of([
@@ -642,7 +625,7 @@ export function HtmlArtifactView({
           <div className="html-art-hd-acts">
             <button
               type="button"
-              className="html-art-ic-btn is-dark"
+              className="html-art-ic-btn"
               title={copied ? tEmb('copied') : tEmb('copySource')}
               aria-label={copied ? tEmb('copied') : tEmb('copySource')}
               onClick={() => void handleCopy()}
@@ -651,7 +634,7 @@ export function HtmlArtifactView({
             </button>
             <button
               type="button"
-              className="html-art-ic-btn is-dark"
+              className="html-art-ic-btn"
               title={tEmb('download')}
               aria-label={tEmb('download')}
               onClick={handleDownload}
@@ -661,7 +644,7 @@ export function HtmlArtifactView({
             {onQuoteHtml && (
               <button
                 type="button"
-                className="html-art-ic-btn is-dark"
+                className="html-art-ic-btn"
                 title={t('insertIntoChat')}
                 aria-label={t('insertIntoChat')}
                 onClick={handleQuote}
@@ -671,7 +654,7 @@ export function HtmlArtifactView({
             )}
             <button
               type="button"
-              className="html-art-ic-btn is-dark"
+              className="html-art-ic-btn"
               title={fullscreen ? t('htmlExitFullscreen') : t('htmlFullscreen')}
               aria-label={fullscreen ? t('htmlExitFullscreen') : t('htmlFullscreen')}
               onClick={() => setFullscreen((v) => !v)}
@@ -773,7 +756,7 @@ export function HtmlArtifactView({
             })}
           </div>
         ) : !hasPending && effectiveMode === 'source' ? (
-          <div className="html-art-editor-pane is-dark">
+          <div className="html-art-editor-pane">
             {sourcePaneHeader(true)}
             <div className="html-art-cm-wrap">
               <HtmlSourceEditor
@@ -790,7 +773,7 @@ export function HtmlArtifactView({
           </div>
         ) : !hasPending && effectiveMode === 'split' ? (
           <div className="html-art-split">
-            <div className="html-art-split-editor is-dark">
+            <div className="html-art-split-editor">
               {sourcePaneHeader(false)}
               <div className="html-art-cm-wrap">
                 <HtmlSourceEditor

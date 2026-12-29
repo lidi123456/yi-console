@@ -195,8 +195,8 @@ export function applyGoto(v: EditorView, goto: GotoTarget) {
 /** Colors use CSS variables; dark mode swaps them in styles.css */
 export const highlight = HighlightStyle.define([
   { tag: [t.keyword, t.controlKeyword, t.moduleKeyword, t.operatorKeyword, t.modifier], color: 'var(--hl-keyword)' },
-  { tag: [t.string, t.special(t.string), t.regexp, t.character], color: 'var(--hl-string)' },
-  { tag: [t.number, t.bool, t.null, t.atom, t.unit], color: 'var(--hl-number)' },
+  { tag: [t.string, t.special(t.string), t.regexp, t.character, t.attributeValue], color: 'var(--hl-string)' },
+  { tag: [t.number, t.bool, t.null, t.atom, t.unit, t.color], color: 'var(--hl-number)' },
   { tag: [t.comment, t.lineComment, t.blockComment, t.docComment], color: 'var(--hl-comment)', fontStyle: 'italic' },
   { tag: [t.function(t.variableName), t.function(t.propertyName), t.macroName], color: 'var(--hl-func)' },
   { tag: [t.typeName, t.className, t.namespace, t.tagName, t.standard(t.tagName)], color: 'var(--hl-type)' },

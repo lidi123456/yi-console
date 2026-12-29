@@ -2068,8 +2068,9 @@ mark.nb-find-hit {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  background: #1e293b;
-  color: #cbd5e1;
+  background: var(--bg);
+  border-top: 1px solid var(--hairline);
+  color: var(--text-3);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
   user-select: none;
@@ -2094,7 +2095,7 @@ mark.nb-find-hit {
 }
 
 .nb-ide-status-err {
-  color: #f87171;
+  color: var(--err);
   font-weight: 600;
 }
 
@@ -2104,11 +2105,11 @@ mark.nb-find-hit {
 }
 
 .nb-ide-status-btn {
-  color: #cbd5e1;
+  color: var(--text-3);
 }
 
 .nb-ide-status-btn:hover {
-  color: #ffffff;
+  color: var(--text);
 }
 
 /* ---- Responsive / Mobile ---- */
@@ -2129,16 +2130,4 @@ mark.nb-find-hit {
   .nb-toolbar {
     padding: 4px 8px;
   }
-}
-
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme='light']) .nb-ide-status {
-    background: #111827;
-    border-top: 1px solid rgba(148, 163, 184, 0.14);
-  }
-}
-
-:root[data-theme='dark'] .nb-ide-status {
-  background: #111827;
-  border-top: 1px solid rgba(148, 163, 184, 0.14);
 }

@@ -321,15 +321,27 @@ describe('Phase 3 integration: Notes .ipynb, AI Artifacts, and right-side note: 
 
   it('implements Option C Pro IDE Studio across HTML Artifacts, Notebooks, NotesView, NoteTabPane, and FilePanel', () => {
     const htmlView = readApp('src/components/notes/HtmlArtifactView.tsx');
-    assert.ok(htmlView.includes('htmlDarkHighlight'), 'HtmlArtifactView must provide dark high-contrast source palette');
+    assert.ok(htmlView.includes('syntaxHighlighting(highlight)'), 'HtmlArtifactView must reuse shared theme-aware syntax highlighting');
+    assert.ok(htmlView.includes('htmlSourceCmTheme'), 'HtmlArtifactView must use theme-aware CodeMirror CSS token theme');
+    assert.ok(!htmlView.includes('htmlDarkHighlight') && !htmlView.includes('#161b26'), 'HtmlArtifactView must not hardcode a dark-only source theme');
     assert.ok(htmlView.includes('html-art-bp-group'), 'HtmlArtifactView must provide responsive breakpoint toggles (Auto/768/375)');
     assert.ok(htmlView.includes('ResizeObserver'), 'HtmlArtifactView must measure live preview viewport dimensions');
-    assert.ok(htmlView.includes('html-art-ide-status'), 'HtmlArtifactView must render dark Pro IDE bottom status bar');
+    assert.ok(htmlView.includes('html-art-ide-status'), 'HtmlArtifactView must render theme-aware IDE bottom status bar');
+
+    const tokensCss = readApp('src/styles/tokens.css');
+    assert.ok(tokensCss.includes('--hl-keyword:'), 'tokens.css must expose shared --hl-* editor syntax tokens at :root');
+    assert.ok(tokensCss.includes('--cm-active:'), 'tokens.css must expose shared --cm-* editor tokens at :root');
+
+    const notesCss = readApp('src/styles/notes.css');
+    assert.ok(!notesCss.includes('#161b26') && !notesCss.includes('#1e2433'), 'notes.css HTML source styles must follow app theme tokens');
 
     const nbView = readApp('src/components/notebook/NotebookView.tsx');
     assert.ok(nbView.includes('nb-outline'), 'NotebookView must render collapsible left Outline / Cell Navigator rail');
-    assert.ok(nbView.includes('nb-ide-status'), 'NotebookView must render dark Pro IDE bottom status bar');
+    assert.ok(nbView.includes('nb-ide-status'), 'NotebookView must render theme-aware IDE bottom status bar');
     assert.ok(nbView.includes('hideModeToggle'), 'NotebookView must allow host bars to hoist Notebook | Raw JSON switcher');
+
+    const nbCss = readApp('src/styles/notebook.css');
+    assert.ok(!nbCss.includes('#1e293b'), 'notebook.css .nb-ide-status must follow app theme tokens instead of hardcoded dark slate');
 
     const nbCell = readApp('src/components/notebook/NotebookCell.tsx');
     assert.ok(nbCell.includes('nb-inline-lang'), 'NotebookCell must show subtle inline language label instead of loud pills');
