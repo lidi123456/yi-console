@@ -521,7 +521,10 @@ describe('Phase 3 integration: Notes .ipynb, AI Artifacts, and right-side note: 
     // ri-6 + ri-7 + ri-8 + ri-28 + ri-29 + ri-31 + ri-37
     const noteTabPane = readApp('src/components/notes/NoteTabPane.tsx');
     assert.ok(!noteTabPane.includes('{!isNotebook && !pendingCreate && saveState === \'conflict\'}'), 'NoteTabPane must show conflict banner for Notebook too');
-    assert.ok(noteTabPane.includes("docKind: isNb ? 'notebook' : isHtmlDoc ? 'html' : 'markdown'"), 'NoteTabPane conflict copy must support HTML docKind');
+    assert.ok(
+      /docKind: isNb \? 'notebook' : isHtmlDoc \? 'html' : (?:isCanvasDoc \? 'canvas' : )?'markdown'/.test(noteTabPane),
+      'NoteTabPane conflict copy must support HTML docKind',
+    );
 
     const noteDocPane = readApp('src/components/notes/NoteDocumentPane.tsx');
     assert.ok(noteDocPane.includes('await flushPendingSaveAsync();\n                      const res = await notesCall'), 'NoteDocumentPane exportMarkdown must flush pending save first');

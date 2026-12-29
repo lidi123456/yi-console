@@ -37,7 +37,8 @@ describe('v4 desktop workbench cross-module integration', () => {
     assert.match(notesSrc, /import\s+\{[^}]*\bclearNotesStatusBar\b[^}]*\bsetNotesStatusBar\b[^}]*\}\s+from\s+['"]\.\.\/\.\.\/globalStatusBarState['"]/);
     assert.match(notesSrc, /const\s+notesBarOwnerKey\s*=\s*`\$\{src \|\| 'local'\}:\$\{vaultId\}`/);
     assert.match(notesSrc, /if\s*\(!notesBootstrapped\)\s*\{\s*clearNotesStatusBar\(notesBarOwnerKey\);\s*return;\s*\}/);
-    assert.match(notesSrc, /const\s+relPath\s*=\s*rawPath\s*&&\s*!isDraftNotePath\(rawPath\)\s*\?\s*rawPath\s*:\s*''/);
+    // Draft sentinels never reach the status bar (PDF tabs map to their file path, virtual tabs to '')
+    assert.match(notesSrc, /const\s+relPath\s*=\s*(?:pdfRelPath\s*\?\?\s*\()?rawPath\s*&&\s*!isDraftNotePath\(rawPath\)(?:\s*&&\s*!isVirtual)?\s*\?\s*rawPath\s*:\s*''\)?/);
     assert.match(notesSrc, /setNotesStatusBar\(\{\s*ownerKey:\s*notesBarOwnerKey,\s*vaultName:\s*activeVaultName,\s*relPath,\s*metaText\s*\}\)/);
     assert.match(notesSrc, /useEffect\(\(\)\s*=>\s*\(\)\s*=>\s*clearNotesStatusBar\(notesBarOwnerKey\),\s*\[notesBarOwnerKey\]\)/);
     // Publish effect must depend on primitives only (never unstable Map draftById)
