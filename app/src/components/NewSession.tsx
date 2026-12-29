@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useBack } from '../back';
 import { canUseNativeBrowser, isLocalBrowserHost } from '../browserEngine';
-import { getT, useLang } from '../i18n';
+import { getT, trErr, useLang } from '../i18n';
 import { isImeComposing } from '../keyboard';
-import { permModes } from '../perm';
-import { errorToast, getState, hostStatus, navigate, onAccountsUpdated, onModelsUpdated, redetectTools, replaceView, useStore, type NewSessionParams } from '../store';
+import { permLabel, permModes } from '../perm';
+import { isUnknownMethod } from '../rpcError';
+import { errorToast, getState, hostSnippets, hostStatus, navigate, onAccountsUpdated, onModelsUpdated, redetectTools, replaceView, toast, useStore, type NewSessionParams } from '../store';
 import { setComposerText } from '../composerState';
 import { isTauri, rpc } from '../transport';
 import { nextContextRefId, serializeContextMessage, type ContextRef } from '../contextRefs';
@@ -13,7 +14,18 @@ import { recordAgentUse, resolveHostAgentCatalog } from '../agentCatalog';
 import { hasAgentAuth, resolveAgentActiveAuthLabel } from '../agentAuthMenu';
 import { cancelAgentAuthMenu, openAgentAuthMenu } from './AgentAuthMenu';
 import { AgentPicker } from './AgentPicker';
-import { agentCaps, isHostSession, resolveAgentDisplay, sessionAgentId, sessionProjectDir, TOOL_LABEL, type AcpAgentInfo, type BrowserProfileView, type DirEntry, type ModelConfigOption, type ModelOption, type SessionInfo, type SessionMode, type ToolAccountsSummary, type ToolKind } from '../types';
+import { agentCaps, isHostSession, resolveAgentDisplay, sessionAgentId, sessionProjectDir, TOOL_LABEL, type AcpAgentInfo, type BrowserProfileView, type DirEntry, type ModelConfigOption, type ModelOption, type SessionInfo, type SessionMode, type SlashCommand, type Snippet, type ToolAccountsSummary, type ToolKind } from '../types';
+import {
+  applySlashReplacement,
+  buildSlashMenuItems,
+  computeSlashButtonText,
+  consoleSlashDesc,
+  matchSlashTrigger,
+  MAX_SLASH_POPUP_ITEMS,
+  PRE_SESSION_EXCLUDED_TOOL_COMMANDS,
+  resolveEffectiveNewSessionCwd,
+  type SlashPopItem,
+} from '../slashMenu';
 import { isAiTool, reconcileSelectedTool, resolveInitialTool, selectableTools, type NewSessionToolContext } from '../newSessionTools';
 import { pickDefaultHostId } from '../sessionNav';
 import { isMobile, lsGet, lsSet, shortPath } from '../util';
@@ -39,17 +51,37 @@ import { type Attached, FILE_MAX, IMAGE_TYPES, localPaths, readImage, readLocalI
 import { useDrives } from './FilesView';
 import { Icon, ToolBadge } from './Icon';
 import { openImage } from './Lightbox';
-import { ModelMenu } from './ModelPicker';
+import { ModelMenu, OPEN_MODEL } from './ModelPicker';
 import { NATIVE_WEB, nativeProfileClone, nativeProfileStorageId } from './NativeWeb';
 import { NewSessionStats } from './NewSessionStats';
 import { askText, openMenu, type MenuItem } from './Overlay';
 import { nextPerm, PermPicker } from './PermPicker';
+import { SlashCommandPopup } from './SlashCommandPopup';
 import { useWorktreeChoice } from './WorktreePicker';
 import { WorktreePopover } from './WorktreePopover';
 
 const tx = getT('newSession');
 const tc = getT('composer');
+const tUtil = getT('util');
+const NEW_SESSION_MODEL_TARGET = '__new-session__';
 const EMPTY_SESSIONS: SessionInfo[] = [];
+const EMPTY_COMMANDS: SlashCommand[] = [];
+const EMPTY_SNIPPETS: Snippet[] = [];
+
+type AccountLoadState = {
+  scopeKey: string;
+  status: 'idle' | 'loading' | 'ready' | 'failed';
+  summary: ToolAccountsSummary | null;
+  accountId: string;
+};
+
+type ScopedCommandsState = {
+  scopeKey: string;
+  commands: SlashCommand[];
+  loading: boolean;
+  error: 'unsupported' | 'failed' | null;
+  errorMsg?: string;
+};
 
 export function DirPicker({
   hostId,
@@ -347,8 +379,14 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
   };
   const [tool, setTool] = useState<ToolKind>(() => initialTool(ns));
   const [acpAgentId, setAcpAgentId] = useState<string>(() => initialAcpAgentId(ns));
-  const [accountSummary, setAccountSummary] = useState<ToolAccountsSummary | null>(null);
-  const [accountId, setAccountId] = useState<string>('');
+  const [accountState, setAccountState] = useState<AccountLoadState>({
+    scopeKey: '',
+    status: 'idle',
+    summary: null,
+    accountId: '',
+  });
+  const accountReqSeqRef = useRef(0);
+  const latestAccountScopeRef = useRef('');
   const [modelsReloadTick, setModelsReloadTick] = useState(0);
   const [mode, setMode] = useState<'structured' | 'terminal'>('structured');
   const [perm, setPerm] = useState('default');
@@ -358,6 +396,20 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
   const [cfgOptions, setCfgOptions] = useState<ModelConfigOption[] | null>(null);
   const [config, setConfig] = useState<Record<string, string>>({});
   const [text, setText] = useState(ns.handoff?.prompt ?? '');
+  const [caret, setCaret] = useState(() => (ns.handoff?.prompt ?? '').length);
+  const [sel, setSel] = useState(0);
+  const [dismissedSlash, setDismissedSlash] = useState('');
+  const [cmdState, setCmdState] = useState<ScopedCommandsState>({
+    scopeKey: '',
+    commands: EMPTY_COMMANDS,
+    loading: false,
+    error: null,
+  });
+  const [snippetsState, setSnippetsState] = useState<{ hostId: string; connGen: number; list: Snippet[] }>({
+    hostId: '',
+    connGen: 0,
+    list: EMPTY_SNIPPETS,
+  });
   const [attachedNote, setAttachedNote] = useState(() => ns.noteRef ?? null);
   const [items, setItems] = useState<Pending[]>([]);
   const [picking, setPicking] = useState(false);
@@ -382,8 +434,25 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
   const [browserColor, setBrowserColor] = useState<BrowserColor>('blue');
   const [browserPersist, setBrowserPersist] = useState(true);
   const ta = useRef<HTMLTextAreaElement>(null);
+  const composerRef = useRef<HTMLDivElement>(null);
+  const slashBtnRef = useRef<HTMLButtonElement>(null);
   const textRef = useRef(text);
   textRef.current = text;
+  const caretRef = useRef(caret);
+  caretRef.current = caret;
+  const popNavMode = useRef<'key' | 'mouse'>('key');
+  const selKeyRef = useRef<string | null>(null);
+  const blurTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const popupInteractingRef = useRef(false);
+  const cmdReqSeqRef = useRef(0);
+  const latestCmdScopeRef = useRef('');
+  const unsupportedCmdConnRef = useRef<Map<string, number>>(new Map());
+  const connMetaRef = useRef<{ hostId: string; connected: boolean; ver: string; gen: number }>({
+    hostId: '',
+    connected: false,
+    ver: '',
+    gen: 0,
+  });
   const focusGuard = useComposerFocusGuard(ta, `${hostId}/${tool}`);
   const imeQueue = useImeInsertQueue(undefined, `${hostId}/${tool}`);
   const cmdInput = useRef<HTMLInputElement>(null);
@@ -398,6 +467,10 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
   useEffect(() => {
     return () => {
       mountedRef.current = false;
+      if (blurTimerRef.current) {
+        clearTimeout(blurTimerRef.current);
+        blurTimerRef.current = null;
+      }
       cancelAgentAuthMenu();
     };
   }, []);
@@ -407,6 +480,18 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
   busyRef.current = busy;
   const st = host?.status ?? {};
   const connected = st.status === 'connected';
+  const daemonVersion = st.hello?.daemonVersion ?? '';
+  const prevConn = connMetaRef.current;
+  if (prevConn.hostId !== hostId) {
+    connMetaRef.current = { hostId, connected, ver: daemonVersion, gen: prevConn.gen + 1 };
+  } else if (connected && (!prevConn.connected || prevConn.ver !== daemonVersion)) {
+    unsupportedCmdConnRef.current.delete(hostId);
+    connMetaRef.current = { hostId, connected: true, ver: daemonVersion, gen: prevConn.gen + 1 };
+  } else if (!connected && prevConn.connected) {
+    unsupportedCmdConnRef.current.delete(hostId);
+    connMetaRef.current = { hostId, connected: false, ver: '', gen: prevConn.gen + 1 };
+  }
+  const connGen = connMetaRef.current.gen;
   const tools = st.hello?.tools ?? [];
   const acpAgents = st.hello?.acpAgents ?? [];
   const home = st.hello?.home;
@@ -491,37 +576,81 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
     return () => ro.disconnect();
   }, [text, hasInput, ns.handoff]);
 
+  const accountScopeKey = useMemo(
+    () => JSON.stringify([hostId, connGen, selectedAgentId]),
+    [hostId, connGen, selectedAgentId],
+  );
+  latestAccountScopeRef.current = accountScopeKey;
+  const accountSummary = accountState.scopeKey === accountScopeKey ? accountState.summary : null;
+  const accountId = accountState.scopeKey === accountScopeKey ? accountState.accountId : '';
+  const accountReady =
+    selectedCaps.authMode !== 'accounts' ||
+    (accountState.scopeKey === accountScopeKey &&
+      (accountState.status === 'ready' || accountState.status === 'failed'));
+  const pickAccountId = useCallback(
+    (nextId: string) => {
+      setAccountState((prev) => ({
+        scopeKey: accountScopeKey,
+        status: prev.scopeKey === accountScopeKey && prev.status === 'failed' ? 'failed' : 'ready',
+        summary: prev.scopeKey === accountScopeKey ? prev.summary : null,
+        accountId: nextId,
+      }));
+    },
+    [accountScopeKey],
+  );
+
   useEffect(() => {
-    setAccountSummary(null);
-    setAccountId('');
-    if (!hostId || !connected || !toolReady || selectedCaps.authMode !== 'accounts') return;
+    const reqScope = accountScopeKey;
+    if (!hostId || !connected || !toolReady || selectedCaps.authMode !== 'accounts') {
+      accountReqSeqRef.current += 1;
+      setAccountState({ scopeKey: reqScope, status: 'idle', summary: null, accountId: '' });
+      return;
+    }
     let alive = true;
-    const loadAccs = () => {
+    const loadAccs = (isInitial: boolean) => {
+      const reqId = ++accountReqSeqRef.current;
+      if (isInitial) {
+        setAccountState((prev) =>
+          prev.scopeKey === reqScope
+            ? { ...prev, status: 'loading' }
+            : { scopeKey: reqScope, status: 'loading', summary: null, accountId: '' },
+        );
+      }
       rpc<{ agents?: ToolAccountsSummary[]; tools: ToolAccountsSummary[] }>(hostId, 'agents.accounts.list', {
         agent: selectedAgentId,
         tool,
         checkNative: false,
       })
         .then((r) => {
-          if (!alive) return;
+          if (!alive || accountReqSeqRef.current !== reqId || latestAccountScopeRef.current !== reqScope) return;
           const sum = (r.agents ?? r.tools)?.[0] ?? null;
-          setAccountSummary(sum);
-          setAccountId((cur) => {
-            if (cur && sum?.accounts.some((a) => a.id === cur)) return cur;
-            return sum?.activeAccountId ?? '';
+          setAccountState((prev) => {
+            const cur = prev.scopeKey === reqScope ? prev.accountId : '';
+            const nextId = cur && sum?.accounts.some((a) => a.id === cur) ? cur : (sum?.activeAccountId ?? '');
+            return { scopeKey: reqScope, status: 'ready', summary: sum, accountId: nextId };
           });
         })
-        .catch(() => alive && setAccountSummary(null));
+        .catch(() => {
+          if (!alive || accountReqSeqRef.current !== reqId || latestAccountScopeRef.current !== reqScope) return;
+          // Preserve an already-chosen explicit account on refresh failure instead of silently resetting to default.
+          setAccountState((prev) =>
+            prev.scopeKey === reqScope
+              ? { ...prev, status: 'failed' }
+              : { scopeKey: reqScope, status: 'failed', summary: null, accountId: '' },
+          );
+        });
     };
-    loadAccs();
+    loadAccs(true);
     const off = onAccountsUpdated((h, updatedTool) => {
-      if (h === hostId && (!updatedTool || updatedTool === tool || updatedTool === selectedAgentId)) loadAccs();
+      if (h === hostId && (!updatedTool || updatedTool === tool || updatedTool === selectedAgentId)) {
+        loadAccs(false);
+      }
     });
     return () => {
       alive = false;
       off();
     };
-  }, [hostId, tool, selectedAgentId, selectedCaps.authMode, connected, toolReady]);
+  }, [accountScopeKey, hostId, tool, selectedAgentId, selectedCaps.authMode, connected, toolReady]);
 
   // Refresh available models after background model refreshes complete (provider auth changes)
   // or when single-account profiles update.
@@ -833,28 +962,347 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
     });
   };
 
+  const applyDraftText = (next: string, nextCaret: number, opts?: { focus?: boolean }) => {
+    textRef.current = next;
+    caretRef.current = nextCaret;
+    setText(next);
+    setCaret(nextCaret);
+    if (opts?.focus === false) return;
+    requestAnimationFrame(() => {
+      const curEl = ta.current;
+      if (!curEl || !curEl.isConnected || curEl.disabled) return;
+      curEl.focus();
+      curEl.setSelectionRange(nextCaret, nextCaret);
+    });
+  };
+
   const applyInsertNow = (fragment: string, focus: boolean, padSpace = true) => {
     if (!mountedRef.current || busyRef.current) return;
     const cur = textRef.current;
     const el = ta.current;
     const useSel = !!el && el.value === cur;
-    const { nextText, caret } = computeCaretInsertion(
+    const { nextText, caret: nextCaret } = computeCaretInsertion(
       cur,
       fragment,
       useSel ? el.selectionStart : null,
       useSel ? el.selectionEnd : null,
       { padSpace },
     );
-    textRef.current = nextText;
-    setText(nextText);
-    if (!focus) return;
-    requestAnimationFrame(() => {
-      const curEl = ta.current;
-      if (!curEl || !curEl.isConnected || curEl.disabled) return;
-      curEl.focus();
-      curEl.setSelectionRange(caret, caret);
-    });
+    applyDraftText(nextText, nextCaret, { focus });
   };
+
+  // ---------- / slash commands popup (reuses daemon cold cache via `agents.commands`) ----------
+  const effectiveCommandCwd = useMemo(
+    () =>
+      resolveEffectiveNewSessionCwd({
+        cwd,
+        wtEnabled,
+        isGitRepo: wt.isGitRepo,
+        choice: wt.choice,
+        mainDir: wt.mainDir,
+        curLinkedWt: wt.curLinkedWt,
+      }),
+    [cwd, wtEnabled, wt.isGitRepo, wt.choice, wt.mainDir, wt.curLinkedWt],
+  );
+  const slashEnabled = hasInput && aiTool && !handoffBlocked;
+  const slashQuery = slashEnabled ? matchSlashTrigger(text, caret) : null;
+  const slashTrigger = slashQuery !== null ? `/${slashQuery}` : '';
+  const slashTriggerRef = useRef(slashTrigger);
+  slashTriggerRef.current = slashTrigger;
+  const popOpen = slashEnabled && !!slashTrigger && slashTrigger !== dismissedSlash && connected && !busy;
+
+  const cancelBlurTimer = useCallback(() => {
+    if (blurTimerRef.current) {
+      clearTimeout(blurTimerRef.current);
+      blurTimerRef.current = null;
+    }
+  }, []);
+
+  const closeSlashMenu = useCallback(() => {
+    cancelBlurTimer();
+    popupInteractingRef.current = false;
+    if (slashTriggerRef.current) {
+      setDismissedSlash(slashTriggerRef.current);
+    }
+  }, [cancelBlurTimer]);
+
+  // Clear dismissal suppression once the user deletes or leaves the leading `/` token.
+  useEffect(() => {
+    if (!slashTrigger) setDismissedSlash('');
+  }, [slashTrigger]);
+
+  useBack(popOpen, closeSlashMenu);
+
+  useEffect(() => {
+    if (picking || permOpen || wtOpen || busy) {
+      closeSlashMenu();
+    }
+  }, [picking, permOpen, wtOpen, busy, closeSlashMenu]);
+
+  const cmdScopeKey = useMemo(
+    () =>
+      JSON.stringify([
+        hostId,
+        connGen,
+        selectedAgentId,
+        modelAcpAgent ?? '',
+        effectiveCommandCwd,
+        accountId,
+        effectiveMode,
+        perm,
+        modelsReloadTick,
+      ]),
+    [hostId, connGen, selectedAgentId, modelAcpAgent, effectiveCommandCwd, accountId, effectiveMode, perm, modelsReloadTick],
+  );
+  latestCmdScopeRef.current = cmdScopeKey;
+
+  // Fetch cached/probed agent commands on demand when `/` opens (0ms on open; 150ms debounce on rapid cwd/worktree changes while open).
+  const prevSlashOpenRef = useRef(false);
+  const prevFetchCwdRef = useRef(effectiveCommandCwd);
+  useEffect(() => {
+    const isOpen = popOpen;
+    const justOpened = isOpen && !prevSlashOpenRef.current;
+    const cwdChanged = prevFetchCwdRef.current !== effectiveCommandCwd;
+    prevSlashOpenRef.current = isOpen;
+    prevFetchCwdRef.current = effectiveCommandCwd;
+
+    if (!isOpen || !hostId || !connected) return;
+
+    // Host snippets (cached per host in `snippetCache`).
+    let alive = true;
+    const reqHost = hostId;
+    const reqConnGen = connGen;
+    hostSnippets(reqHost)
+      .then((list) => {
+        if (!alive || !mountedRef.current) return;
+        setSnippetsState({ hostId: reqHost, connGen: reqConnGen, list });
+      })
+      .catch(() => {
+        if (!alive || !mountedRef.current) return;
+        setSnippetsState((prev) =>
+          prev.hostId === reqHost && prev.connGen === reqConnGen
+            ? prev
+            : { hostId: reqHost, connGen: reqConnGen, list: EMPTY_SNIPPETS },
+        );
+      });
+
+    if (effectiveMode !== 'structured' || !toolReady || (isAcpTool && !modelAcpAgent)) {
+      return () => {
+        alive = false;
+      };
+    }
+    if (!accountReady) {
+      setCmdState((prev) =>
+        prev.scopeKey === cmdScopeKey
+          ? { ...prev, loading: true }
+          : { scopeKey: cmdScopeKey, commands: EMPTY_COMMANDS, loading: true, error: null },
+      );
+      return () => {
+        alive = false;
+      };
+    }
+    if (unsupportedCmdConnRef.current.get(reqHost) === reqConnGen) {
+      setCmdState({ scopeKey: cmdScopeKey, commands: EMPTY_COMMANDS, loading: false, error: 'unsupported' });
+      return () => {
+        alive = false;
+      };
+    }
+
+    const reqScope = cmdScopeKey;
+    const runFetch = () => {
+      if (!alive || !mountedRef.current || latestCmdScopeRef.current !== reqScope) return;
+      const reqId = ++cmdReqSeqRef.current;
+      setCmdState((prev) =>
+        prev.scopeKey === reqScope
+          ? { ...prev, loading: true, error: null, errorMsg: undefined }
+          : { scopeKey: reqScope, commands: EMPTY_COMMANDS, loading: true, error: null },
+      );
+      rpc<SlashCommand[]>(reqHost, 'agents.commands', {
+        agent: selectedAgentId,
+        tool,
+        acpAgentId: modelAcpAgent,
+        cwd: effectiveCommandCwd,
+        accountId: accountId || undefined,
+        mode: effectiveMode,
+        permissionMode: perm,
+      })
+        .then((list) => {
+          if (!alive || !mountedRef.current || cmdReqSeqRef.current !== reqId || latestCmdScopeRef.current !== reqScope) {
+            return;
+          }
+          setCmdState({ scopeKey: reqScope, commands: Array.isArray(list) ? list : EMPTY_COMMANDS, loading: false, error: null });
+        })
+        .catch((err) => {
+          if (!alive || !mountedRef.current || cmdReqSeqRef.current !== reqId || latestCmdScopeRef.current !== reqScope) {
+            return;
+          }
+          if (isUnknownMethod(err)) {
+            unsupportedCmdConnRef.current.set(reqHost, reqConnGen);
+            setCmdState({ scopeKey: reqScope, commands: EMPTY_COMMANDS, loading: false, error: 'unsupported' });
+            return;
+          }
+          setCmdState({
+            scopeKey: reqScope,
+            commands: EMPTY_COMMANDS,
+            loading: false,
+            error: 'failed',
+            errorMsg: tc('commandsLoadFailed', { error: trErr(err) }),
+          });
+        });
+    };
+
+    const delayMs = !justOpened && cwdChanged ? 150 : 0;
+    const timer = delayMs > 0 ? setTimeout(runFetch, delayMs) : null;
+    if (delayMs === 0) runFetch();
+    return () => {
+      alive = false;
+      if (timer) clearTimeout(timer);
+    };
+  }, [
+    popOpen,
+    cmdScopeKey,
+    hostId,
+    connGen,
+    connected,
+    toolReady,
+    tool,
+    selectedAgentId,
+    isAcpTool,
+    modelAcpAgent,
+    effectiveCommandCwd,
+    accountId,
+    accountReady,
+    effectiveMode,
+    perm,
+  ]);
+
+  const activeCommands =
+    effectiveMode === 'structured' && cmdState.scopeKey === cmdScopeKey ? cmdState.commands : EMPTY_COMMANDS;
+  const activeCommandsLoading =
+    effectiveMode === 'structured' &&
+    toolReady &&
+    !(isAcpTool && !modelAcpAgent) &&
+    (!accountReady || (cmdState.scopeKey === cmdScopeKey && cmdState.loading));
+  const activeCommandsError =
+    effectiveMode === 'structured' && cmdState.scopeKey === cmdScopeKey && cmdState.error === 'failed'
+      ? cmdState.errorMsg ?? null
+      : null;
+  const activeSnippets =
+    snippetsState.hostId === hostId && snippetsState.connGen === connGen ? snippetsState.list : EMPTY_SNIPPETS;
+
+  const replaceSlashTrigger = useCallback(
+    (rep: string, opts?: { focus?: boolean }) => {
+      const curText = textRef.current;
+      const curCaret = caretRef.current;
+      const trig = slashTriggerRef.current;
+      const replaced = applySlashReplacement(curText, curCaret, trig, rep);
+      if (!replaced) {
+        closeSlashMenu();
+        return;
+      }
+      setDismissedSlash('');
+      applyDraftText(replaced.nextText, replaced.nextCaret, opts);
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [closeSlashMenu],
+  );
+
+  const clearSlash = useCallback(
+    (opts?: { focus?: boolean }) => replaceSlashTrigger('', opts),
+    [replaceSlashTrigger],
+  );
+
+  const slashItems: SlashPopItem[] = useMemo(() => {
+    if (!popOpen) return [];
+    const q = slashQuery ?? '';
+    const permModeList = permModes(selectedAgentId, effectiveMode === 'terminal' ? 'terminal' : 'structured', hostAgentsList);
+    const builtin: SlashPopItem[] = [
+      {
+        key: 'b-model',
+        label: 'model',
+        desc: tc('switchModel'),
+        group: 'Yi Console',
+        icon: 'chat',
+        apply: () => {
+          closeSlashMenu();
+          clearSlash({ focus: false });
+          window.dispatchEvent(new CustomEvent(OPEN_MODEL, { detail: { sessionId: NEW_SESSION_MODEL_TARGET } }));
+        },
+      },
+      {
+        key: 'b-mode',
+        label: 'mode',
+        desc: tc('permissionModeCurrent', { v: permLabel(perm) }),
+        group: 'Yi Console',
+        icon: 'shield',
+        apply: () => {
+          closeSlashMenu();
+          clearSlash({ focus: false });
+          setPermOpen(true);
+        },
+      },
+      ...permModeList.map(([id, label, desc]) => ({
+        key: `b-mode-${id}`,
+        label: `mode ${id}`,
+        desc: `${label}${tUtil('colonSep')}${desc}`,
+        group: 'Yi Console',
+        icon: 'shield' as const,
+        apply: () => {
+          closeSlashMenu();
+          clearSlash();
+          setPerm(id);
+          toast(tc('permissionMode', { v: permLabel(id) }));
+        },
+      })),
+    ];
+    return buildSlashMenuItems({
+      snippets: activeSnippets,
+      builtin,
+      commands: activeCommands,
+      query: q,
+      labels: {
+        snippets: tc('snippets'),
+        toolCommands: tc('toolCommands'),
+        skills: tc('skillsGroup'),
+      },
+      consoleDesc: (c) => consoleSlashDesc(c, tc('subagentSlashDesc')),
+      onApplySnippet: (s) => replaceSlashTrigger(s.text),
+      onApplyCommand: (c) => replaceSlashTrigger(`/${c.name} `),
+      excludeToolNames: PRE_SESSION_EXCLUDED_TOOL_COMMANDS,
+    }).slice(0, MAX_SLASH_POPUP_ITEMS);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [popOpen, slashQuery, activeSnippets, activeCommands, selectedAgentId, effectiveMode, hostAgentsList, perm, lang, closeSlashMenu, clearSlash, replaceSlashTrigger]);
+
+  // Reset selection on trigger change; preserve selected item by key when async commands arrive.
+  useEffect(() => {
+    popNavMode.current = 'key';
+    selKeyRef.current = null;
+    setSel(0);
+  }, [slashTrigger]);
+
+  useEffect(() => {
+    if (!popOpen || slashItems.length === 0) return;
+    if (selKeyRef.current) {
+      const idx = slashItems.findIndex((it) => it.key === selKeyRef.current);
+      if (idx >= 0) {
+        setSel(idx);
+        return;
+      }
+    }
+    setSel((cur) => {
+      const next = cur >= slashItems.length ? 0 : cur;
+      selKeyRef.current = slashItems[next]?.key ?? null;
+      return next;
+    });
+  }, [popOpen, slashItems]);
+
+  const selectSlashIndex = useCallback(
+    (idx: number) => {
+      setSel(idx);
+      selKeyRef.current = slashItems[idx]?.key ?? null;
+    },
+    [slashItems],
+  );
 
   const insertPlainVerbatim = (plain: string) => {
     if (!plain) return;
@@ -1110,6 +1558,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
       return;
     }
     if (busy || resolvingFilesRef.current > 0 || !cwd.trim() || handoffBlocked || !toolReady || !connected) return;
+    closeSlashMenu();
     setBusy(true);
     const chat = aiTool && effectiveMode === 'structured';
     const latestText = hasInput && aiTool ? flushPendingIme() : text;
@@ -1138,14 +1587,14 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
     let message = prompt;
     try {
       const resolved = wtEnabled ? await wt.resolveForSubmit() : null;
-      const targetCwd =
-        resolved && resolved.choice.kind === 'existing'
-          ? resolved.choice.path
-          : resolved && resolved.choice.kind === 'new' && resolved.isGitRepo
-            ? resolved.mainDir
-            : resolved && resolved.choice.kind === 'main' && resolved.isGitRepo && resolved.curLinkedWt
-              ? resolved.mainDir
-              : cwd.trim();
+      const targetCwd = resolveEffectiveNewSessionCwd({
+        cwd,
+        wtEnabled: wtEnabled && !!resolved,
+        isGitRepo: !!resolved?.isGitRepo,
+        choice: resolved?.choice ?? { kind: 'main' },
+        mainDir: resolved?.mainDir ?? cwd.trim(),
+        curLinkedWt: resolved?.curLinkedWt ?? null,
+      });
       info = await rpc<SessionInfo>(hostId, 'session.create', {
         agent: selectedAgentId,
         tool,
@@ -1154,6 +1603,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
         mode: effectiveMode,
         accountId: aiTool && !isAcpTool && accountId ? accountId : undefined,
         prompt: later ? undefined : prompt || undefined,
+        pendingPrompt: later ? prompt || undefined : undefined,
         images: later || !images.length ? undefined : images,
         permissionMode: aiTool && permModes(selectedAgentId, effectiveMode === 'terminal' ? 'terminal' : 'structured', hostAgentsList).some((m) => m[0] === perm) ? perm : 'default',
         model: aiTool ? model || undefined : undefined,
@@ -1235,7 +1685,31 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
   };
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+    if (isImeComposing(e)) return;
+    if (popOpen && slashItems.length > 0) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        popNavMode.current = 'key';
+        selectSlashIndex((sel + 1) % slashItems.length);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        popNavMode.current = 'key';
+        selectSlashIndex((sel - 1 + slashItems.length) % slashItems.length);
+        return;
+      }
+      if (e.key === 'Enter' || (e.key === 'Tab' && !e.shiftKey)) {
+        e.preventDefault();
+        slashItems[sel]?.apply();
+        return;
+      }
+    }
+    if (popOpen && e.key === 'Escape') {
+      e.preventDefault();
+      closeSlashMenu();
+      return;
+    }
     if (e.key === 'Tab' && e.shiftKey && aiTool) {
       e.preventDefault();
       setPerm(nextPerm(selectedAgentId, effectiveMode, perm, hostAgentsList));
@@ -1328,7 +1802,8 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
             className="ns-chip"
             disabled={hostLocked}
             title={tx('host')}
-            onClick={(e) =>
+            onClick={(e) => {
+              closeSlashMenu();
               menuUnder(
                 e,
                 connectedHosts.map((h) => ({
@@ -1337,8 +1812,8 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
                   active: h.config.id === hostId,
                   run: () => switchHost(h.config.id),
                 })),
-              )
-            }
+              );
+            }}
           >
             {waitingForHost ? (
               <span className="spinner mini" />
@@ -1356,7 +1831,8 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
             className="ns-chip"
             disabled={!hostId || !connected}
             title={cwd}
-            onClick={(e) =>
+            onClick={(e) => {
+              closeSlashMenu();
               menuUnder(e, [
                 ...dirs.map((d) => ({ label: shortPath(d, home), icon: 'folder', active: d === cwd, run: () => pickCwd(d) })),
                 '-',
@@ -1369,8 +1845,8 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
                     if (v) pickCwd(v);
                   },
                 },
-              ])
-            }
+              ]);
+            }}
           >
             <Icon name="folder" size={14} />
             <span className="truncate">{baseName(shortPath(cwd, home))}</span>
@@ -1465,7 +1941,10 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
                         ? curAcp?.version ?? curAcp?.path ?? curAcp?.name ?? tx('tool')
                         : (curTool?.version ?? curTool?.path ?? tx('tool')))
                   }
-                  onClick={toggle}
+                  onClick={() => {
+                    closeSlashMenu();
+                    toggle();
+                  }}
                 >
                   {noUsableTool ? (
                     <Icon name="alert" size={14} />
@@ -1496,12 +1975,13 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
               type="button"
               className="ns-chip"
               title={tx('interface')}
-              onClick={(e) =>
+              onClick={(e) => {
+                closeSlashMenu();
                 menuUnder(e, [
                   { label: tx('chat'), icon: 'chat', active: mode === 'structured', run: () => switchMode('structured') },
                   { label: tx('terminal'), icon: 'terminal', active: mode === 'terminal', run: () => switchMode('terminal') },
-                ])
-              }
+                ]);
+              }}
             >
               <Icon name={mode === 'terminal' ? 'terminal' : 'chat'} size={14} />
               <span>{mode === 'terminal' ? tx('terminal') : tx('chat')}</span>
@@ -1515,6 +1995,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
               disabled={!hostId || !connected}
               title={tx('account')}
               onClick={(e) => {
+                closeSlashMenu();
                 const r = e.currentTarget.getBoundingClientRect();
                 const snapHost = hostId;
                 const snapAgent = selectedAgentId;
@@ -1527,7 +2008,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
                   preloadedAccounts: selectedCaps.authMode === 'accounts' ? accountSummary?.accounts : undefined,
                   selectedAccountId: accountId,
                   activeModel: model || undefined,
-                  onPickAccountId: setAccountId,
+                  onPickAccountId: pickAccountId,
                   isValid: () =>
                     mountedRef.current &&
                     authCtxRef.current.hostId === snapHost &&
@@ -1706,6 +2187,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
           </div>
         ) : (
           <div
+            ref={composerRef}
             className={`composer ns-composer ${drag ? 'drag' : ''}`}
             onDragOver={(e) => {
               if (canAttach && connected && !busy && hasExternalFiles(e.dataTransfer)) {
@@ -1789,13 +2271,49 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
                   placeholder={placeholder}
                   disabled={!connected || busy}
                   onChange={(e) => {
-                    textRef.current = e.target.value;
-                    setText(e.target.value);
+                    const nextVal = e.target.value;
+                    const nextCaret = e.target.selectionStart ?? nextVal.length;
+                    textRef.current = nextVal;
+                    caretRef.current = nextCaret;
+                    setText(nextVal);
+                    setCaret(nextCaret);
+                  }}
+                  onSelect={(e) => {
+                    const pos = e.currentTarget.selectionStart ?? 0;
+                    caretRef.current = pos;
+                    setCaret(pos);
+                  }}
+                  onClick={(e) => {
+                    const pos = e.currentTarget.selectionStart ?? 0;
+                    caretRef.current = pos;
+                    setCaret(pos);
+                  }}
+                  onKeyUp={(e) => {
+                    const pos = e.currentTarget.selectionStart ?? 0;
+                    caretRef.current = pos;
+                    setCaret(pos);
                   }}
                   onCompositionStart={() => imeQueue.onCompositionStart()}
                   onCompositionEnd={() => imeQueue.onCompositionEnd((combined, focus) => applyInsertNow(combined, focus))}
-                  onFocus={() => imeQueue.onFocus?.()}
-                  onBlur={() => imeQueue.onBlur((combined, focus) => applyInsertNow(combined, focus))}
+                  onFocus={() => {
+                    cancelBlurTimer();
+                    imeQueue.onFocus?.();
+                    setDismissedSlash('');
+                  }}
+                  onBlur={() => {
+                    imeQueue.onBlur((combined, focus) => applyInsertNow(combined, focus));
+                    cancelBlurTimer();
+                    if (popupInteractingRef.current) return;
+                    const snapTrigger = slashTriggerRef.current;
+                    if (!snapTrigger) return;
+                    blurTimerRef.current = setTimeout(() => {
+                      blurTimerRef.current = null;
+                      if (popupInteractingRef.current) return;
+                      if (document.activeElement !== ta.current && slashTriggerRef.current === snapTrigger) {
+                        setDismissedSlash(snapTrigger);
+                      }
+                    }, 150);
+                  }}
                   onKeyDown={onKeyDown}
                   onPaste={(e) => {
                     const fs = Array.from(e.clipboardData.files);
@@ -1887,6 +2405,27 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
                   setOpen={setPermOpen}
                 />
               )}
+              {slashEnabled && (
+                <button
+                  ref={slashBtnRef}
+                  type="button"
+                  className="tool-chip"
+                  title={tc('slashCommandsSnippets')}
+                  disabled={!connected || busy}
+                  onPointerDown={(e) => {
+                    cancelBlurTimer();
+                    if (e.pointerType === 'mouse') e.preventDefault();
+                  }}
+                  onClick={() => {
+                    cancelBlurTimer();
+                    const { nextText, nextCaret } = computeSlashButtonText(textRef.current);
+                    setDismissedSlash('');
+                    applyDraftText(nextText, nextCaret, { focus: true });
+                  }}
+                >
+                  /
+                </button>
+              )}
               <span className="composer-spacer" />
               {aiTool && (
                 <ModelMenu
@@ -1895,6 +2434,10 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
                   model={model}
                   effort={sendEffort}
                   models={modelList}
+                  openEvent
+                  openEventSessionId={NEW_SESSION_MODEL_TARGET}
+                  openEventIgnoreGeneric
+                  onOpen={closeSlashMenu}
                   resetKey={`${hostId}/${prefKey}`}
                   onModel={(id) => {
                     setModel(id);
@@ -1923,6 +2466,29 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
                 {busy ? <span className="spinner send-spin" /> : <Icon name="arrowUp" size={18} />}
               </button>
             </div>
+            <SlashCommandPopup
+              open={popOpen}
+              anchorRef={composerRef}
+              triggerBtnRef={slashBtnRef}
+              items={slashItems}
+              selectedIndex={sel}
+              onSelectIndex={selectSlashIndex}
+              navModeRef={popNavMode}
+              loading={activeCommandsLoading}
+              loadingLabel={tc('loadingCommands')}
+              errorText={activeCommandsError}
+              onInteractStart={cancelBlurTimer}
+              onInteractingChange={(active) => {
+                popupInteractingRef.current = active;
+              }}
+              onMouseInteractEnd={() => {
+                const el = ta.current;
+                if (el && el.isConnected && !el.disabled && document.activeElement === document.body) {
+                  el.focus({ preventScroll: true });
+                }
+              }}
+              onDismiss={closeSlashMenu}
+            />
           </div>
         )}
         {!!ns.handoff && noUsableTool && <p className="muted small ns-note">{tx('noOtherToolIsInstalled')}</p>}

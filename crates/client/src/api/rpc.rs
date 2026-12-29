@@ -561,6 +561,10 @@ impl ClientHub {
             }
             return Ok(agents);
         }
+        // Pre-session slash command queries do not exist on v1 daemons; degrade gracefully to an empty list.
+        if method == yi_proto::methods::AGENTS_COMMANDS && peer_proto < 2 {
+            return Ok(json!([]));
+        }
         let agents_ver_before = c.agents_ver.load(Ordering::SeqCst);
         let (wire_method, wire_params) = if peer_proto < 2 {
             crate::compat::validate_v1_downgrade(method, &params)?;

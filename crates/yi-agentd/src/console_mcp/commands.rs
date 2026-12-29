@@ -100,20 +100,28 @@ pub fn available_commands_for_session(hub: &Hub, info: &SessionInfo) -> Vec<Slas
         .collect()
 }
 
-/// Merge dynamically authorized `console_cmds` into a session's slash command list without polluting
-/// shared caches, deduplicating case-insensitively so tool commands never collide with console commands.
+/// Returns true when `name` collides (case-insensitively) with any registered Yi Console internal slash command.
+pub fn is_reserved_command_name(name: &str) -> bool {
+    COMMANDS.iter().any(|c| c.name.eq_ignore_ascii_case(name))
+}
+
+/// Merge dynamically authorized `console_cmds` into a Structured chat slash command list without
+/// polluting shared caches. Always removes base entries colliding with reserved internal console
+/// command names (even when currently unauthorized, e.g. in `plan` mode or non-MCP agents) so
+/// menus never surface entries that delivery will unconditionally intercept and reject.
 pub fn merge_console_commands(
     mut base: Vec<SlashCommand>,
     console_cmds: Vec<SlashCommand>,
 ) -> Vec<SlashCommand> {
+    base.retain(|existing| {
+        !is_reserved_command_name(&existing.name)
+            && !console_cmds
+                .iter()
+                .any(|c| c.name.eq_ignore_ascii_case(&existing.name))
+    });
     if console_cmds.is_empty() {
         return base;
     }
-    base.retain(|existing| {
-        !console_cmds
-            .iter()
-            .any(|c| c.name.eq_ignore_ascii_case(&existing.name))
-    });
     let mut out = console_cmds;
     out.extend(base);
     out

@@ -332,6 +332,17 @@ pub trait AgentHistory: Send + Sync {
     }
 }
 
+/// Frozen account identity resolved once at command-query entry before any cold probe.
+/// Prevents queued `System` probes from drifting to newly activated accounts and prevents
+/// `Account(id)` probes from silently falling back to another active account on deletion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommandProbeIdentity {
+    /// Host default process environment (never calls `accounts.resolve(..., None)`).
+    System,
+    /// Specific stored account ID (strictly validated; never falls back to another active account).
+    Account(String),
+}
+
 /// Sub-trait 3: Short-lived non-session probes (models, dynamic model config, quota, cold skills, API key test).
 pub trait AgentProbe: Send + Sync {
     fn probe_models<'a>(
@@ -391,7 +402,7 @@ pub trait AgentProbe: Send + Sync {
         &'a self,
         _hub: &'a Arc<Hub>,
         _cwd: &'a str,
-        _account_id: Option<&'a str>,
+        _identity: CommandProbeIdentity,
     ) -> Option<BoxFuture<'a, Result<Vec<SlashCommand>>>> {
         None
     }

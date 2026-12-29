@@ -149,5 +149,7 @@
   "viewWorkspaceChangesSameAs": "查看工作区改动（同 /changes）",
   "waitingForReeditImages": "正在加载历史图片，请稍候",
   "willSendAfterTheUpload": "文件传完后自动发送",
-  "cancelQueuedScheduled": "取消该排队定时任务"
+  "cancelQueuedScheduled": "取消该排队定时任务",
+  "loadingCommands": "正在加载命令…",
+  "commandsLoadFailed": "加载工具命令失败：{{error}}"
 }

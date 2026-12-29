@@ -510,6 +510,7 @@ export function useWorktreeChoice({
     detachedHead,
     detachedSha,
     mainDir,
+    curLinkedWt,
     currentBranch,
     defaultBranch,
     busyInMain,

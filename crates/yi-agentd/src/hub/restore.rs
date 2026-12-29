@@ -259,6 +259,54 @@ impl Hub {
         self.collab.hydrate_from_store(self);
     }
 
+    /// Derive worktree branch naming seed for `Hub::create`:
+    /// explicit title wins; otherwise inspect raw `initial_prompt` for console/control slash
+    /// semantics first, then strip `<yi-context>` blocks from the extracted naming seed only.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn derive_create_auto_rename_seed(
+        &self,
+        title: Option<&str>,
+        initial_prompt: Option<&str>,
+        mode: SessionMode,
+        agent: Option<&dyn crate::agents::AiAgent>,
+        cwd: &str,
+        resolved_account_id: Option<&str>,
+        cache_scope: Option<&str>,
+    ) -> Option<String> {
+        let clean_seed = |raw: &str| -> Option<String> {
+            let stripped = crate::store::strip_all_yi_context_blocks(raw);
+            let t = stripped.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        };
+        title
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                let prompt = initial_prompt?;
+                // Parse slash commands on the raw unstripped prompt first so a `<yi-context>` block
+                // followed by `/subagent` is never misidentified as a leading slash command.
+                if mode == SessionMode::Structured {
+                    if let Some((_, body)) = crate::console_mcp::commands::match_command(prompt) {
+                        return clean_seed(body);
+                    }
+                }
+                if let (Some(ag), Some(tok)) = (agent, leading_slash_token(prompt)) {
+                    let is_skill = self.is_skill_name_for_draft(
+                        ag,
+                        cwd,
+                        resolved_account_id,
+                        cache_scope,
+                        tok,
+                    );
+                    if ag.classify_slash_input(prompt, is_skill).is_control_slash {
+                        return None;
+                    }
+                }
+                clean_seed(prompt)
+            })
+    }
+
     pub fn create(self: &Arc<Self>, p: CreateParams) -> Result<SessionInfo> {
         let raw_target = p
             .agent
@@ -388,6 +436,24 @@ impl Hub {
             .param("tool", session_kind.as_str())
             .into());
         }
+        let prompt_text = p.prompt.as_deref().filter(|s| !s.trim().is_empty());
+        let pending_text = p.pending_prompt.as_deref().filter(|s| !s.trim().is_empty());
+        if prompt_text.is_some() && pending_text.is_some() {
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "session.conflictingPrompts",
+                "Cannot specify both prompt and pendingPrompt",
+            )
+            .into());
+        }
+        if pending_text.is_some() && !p.images.is_empty() {
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "session.pendingPromptWithImages",
+                "Cannot attach images with deferred pendingPrompt",
+            )
+            .into());
+        }
         let is_top_resume = !p.side_chat
             && p.review.is_none()
             && p.parent_id.as_deref().is_none_or(|s| s.trim().is_empty())
@@ -413,6 +479,116 @@ impl Hub {
                 }
             }
         }
+        // --- Zero-side-effect read-only pre-validation phase ---
+        // Validate explicit account existence via `resolve_id` (without touching profile files or
+        // activating host accounts), resolve side-chat / worktree eligibility, and authorize any
+        // initial internal console slash command BEFORE any account activation, history copy,
+        // worktree creation, SQLite write, or process launch.
+        let readonly_acc = match agent.as_deref() {
+            Some(ag) => Some(self.resolve_command_account_readonly(ag, p.account_id.as_deref())?),
+            None => None,
+        };
+        let side_chat = p.side_chat || (p.review.is_some() && p.parent_id.as_deref().is_some_and(|s| !s.trim().is_empty()));
+        let mut side_parent: Option<SessionInfo> = None;
+        if side_chat {
+            if mode != SessionMode::Structured || agent.is_none() {
+                return Err(AppError::unsupported("session.sideChatAiOnly", "Side chat is only supported in AI chat mode").into());
+            }
+            if let Some(pid) = p.parent_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                let parent = self
+                    .info(pid)
+                    .map_err(|_| AppError::coded(error_codes::NOT_FOUND, "session.parentNotFound", "Parent session not found"))?;
+                if parent.side_chat {
+                    return Err(AppError::unsupported("session.sideChatNoNesting", "Cannot create a nested side chat inside another side chat").into());
+                }
+                side_parent = Some(parent);
+            }
+        }
+        if p.worktree {
+            let allow_collab_wt = p.collab.is_some() && side_chat && p.review.is_none();
+            if mode != SessionMode::Structured
+                || agent.is_none()
+                || p.review.is_some()
+                || (!allow_collab_wt && (side_chat || p.parent_id.is_some()))
+            {
+                return Err(AppError::unsupported(
+                    "worktree.topLevelChatOnly",
+                    "Only top-level AI chat sessions can use an isolated worktree",
+                )
+                .into());
+            }
+        }
+        let effective_permission_mode = p.permission_mode.clone().filter(|m| {
+            agent
+                .as_ref()
+                .map(|a| a.permission_modes(mode))
+                .unwrap_or(&[])
+                .contains(&m.as_str())
+        });
+        let initial_prompt = prompt_text.or(pending_text);
+        if mode == SessionMode::Structured {
+            if let Some(prompt) = initial_prompt {
+                let candidate_info = SessionInfo {
+                    id: String::new(),
+                    agent: session_kind.agent_id().cloned(),
+                    tool,
+                    mode,
+                    cwd: cwd.display().to_string(),
+                    title: String::new(),
+                    title_auto: false,
+                    status: SessionStatus::Idle,
+                    external_id: None,
+                    created_at: 0,
+                    updated_at: 0,
+                    last_process_error_at: None,
+                    last_seq: 0,
+                    pending_permissions: 0,
+                    usage: Usage::default(),
+                    model_config_pending: false,
+                    model_config_options: vec![],
+                    model: None,
+                    command: None,
+                    context_percent: None,
+                    permission_mode: effective_permission_mode.clone(),
+                    effort: None,
+                    pinned: false,
+                    queued: vec![],
+                    queue_paused: None,
+                    restart_interrupted: false,
+                    background_tasks: vec![],
+                    parent_id: p.parent_id.clone(),
+                    workspace_dir: p.workspace_dir.clone().filter(|s| !s.trim().is_empty()),
+                    side_chat,
+                    synced_users: None,
+                    auto_resume: None,
+                    auto_resume_paused: None,
+                    limit_hits: 0,
+                    computer_use: p.computer_use,
+                    browser_use: p.browser_use,
+                    browser_profile_id: None,
+                    pending: None,
+                    turn: None,
+                    bot: p.bot.clone(),
+                    client_mcp: vec![],
+                    append_system_prompt: None,
+                    account_id: readonly_acc.as_ref().and_then(|a| a.resolved_account_id.clone()),
+                    account_label: None,
+                    checkpoints: vec![],
+                    review: p.review.clone(),
+                    collab: p.collab.clone(),
+                    worktree: None,
+                    browser: None,
+                    acp_agent_id: acp_agent_id.clone(),
+                    acp_agent_name: acp_agent_name.clone(),
+                    ai_dispatched: p.ai_dispatched,
+                    user_taken_over: false,
+                    active_schedule_count: 0,
+                    schedule_count: None,
+                };
+                self.check_console_slash_command(&candidate_info, prompt)?;
+            }
+        }
+        // --- Side-effect execution phase ---
         let (account_id, account_label, target_dir) = if let Some(ref ag) = agent.as_ref().filter(|a| a.accounts().is_some()) {
             let aid_id = ag.id();
             match p.account_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -472,44 +648,16 @@ impl Hub {
                 }
             }
         }
-        let side_chat = p.side_chat || (p.review.is_some() && p.parent_id.as_deref().is_some_and(|s| !s.trim().is_empty()));
-        let mut side_parent: Option<SessionInfo> = None;
-        if side_chat {
-            if mode != SessionMode::Structured || agent.is_none() {
-                return Err(AppError::unsupported("session.sideChatAiOnly", "Side chat is only supported in AI chat mode").into());
-            }
-            if let Some(pid) = p.parent_id.as_deref().filter(|s| !s.trim().is_empty()) {
-                let parent = self
-                    .info(pid)
-                    .map_err(|_| AppError::coded(error_codes::NOT_FOUND, "session.parentNotFound", "Parent session not found"))?;
-                if parent.side_chat {
-                    return Err(AppError::unsupported("session.sideChatNoNesting", "Cannot create a nested side chat inside another side chat").into());
-                }
-                side_parent = Some(parent);
-            }
-        }
-        if p.worktree {
-            let allow_collab_wt = p.collab.is_some() && side_chat && p.review.is_none();
-            if mode != SessionMode::Structured
-                || agent.is_none()
-                || p.review.is_some()
-                || (!allow_collab_wt && (side_chat || p.parent_id.is_some()))
-            {
-                return Err(AppError::unsupported(
-                    "worktree.topLevelChatOnly",
-                    "Only top-level AI chat sessions can use an isolated worktree",
-                )
-                .into());
-            }
-        }
         let id = uuid::Uuid::new_v4().to_string();
-        let auto_rename_seed: Option<String> = p
-            .title
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| p.prompt.as_deref().map(str::trim).filter(|s| !s.is_empty()))
-            .map(str::to_string);
+        let auto_rename_seed = self.derive_create_auto_rename_seed(
+            p.title.as_deref(),
+            initial_prompt,
+            mode,
+            agent.as_deref(),
+            &cwd.to_string_lossy(),
+            readonly_acc.as_ref().and_then(|a| a.resolved_account_id.as_deref()),
+            readonly_acc.as_ref().and_then(|a| a.cache_scope.as_deref()),
+        );
         let created_worktree = p.worktree;
         let (cwd, session_worktree) = if p.worktree {
             let settings = self.settings.read().unwrap().clone();
@@ -753,16 +901,7 @@ impl Hub {
             model,
             command: p.command.clone(),
             context_percent: None,
-            permission_mode: p
-                .permission_mode
-                .clone()
-                .filter(|m| {
-                    agent
-                        .as_ref()
-                        .map(|a| a.permission_modes(mode))
-                        .unwrap_or(&[])
-                        .contains(&m.as_str())
-                }),
+            permission_mode: effective_permission_mode,
             effort,
             pinned: false,
             queued: vec![],

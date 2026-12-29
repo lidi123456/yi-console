@@ -8256,6 +8256,7 @@ async fn generic_acp_rejects_terminal_and_missing_or_disabled_agent() {
         cwd: dir.path().display().to_string(),
         mode: Some(mode),
         prompt: None,
+        pending_prompt: None,
         images: vec![],
         permission_mode: None,
         model: None,
@@ -13151,4 +13152,810 @@ async fn console_slash_subagent_expands_validates_before_queue_and_isolates_comm
     assert_eq!(merged[0].name, "subagent");
     assert_eq!(merged[0].kind.as_deref(), Some("console"));
     assert_eq!(merged[1].name, "review");
+
+    // Unauthorized console commands (empty `console_cmds`) still strip colliding base entries
+    // while leaving unrelated names (`subagents`, `subagent/foo`) untouched.
+    let trimmed = crate::console_mcp::commands::merge_console_commands(
+        vec![
+            SlashCommand {
+                name: "SubAgent".into(),
+                description: "local colliding skill".into(),
+                hint: String::new(),
+                kind: Some("skill".into()),
+                display_name: None,
+                scope: Some("repo".into()),
+            },
+            SlashCommand {
+                name: "subagents".into(),
+                description: "plural skill".into(),
+                hint: String::new(),
+                kind: Some("skill".into()),
+                display_name: None,
+                scope: Some("repo".into()),
+            },
+            SlashCommand {
+                name: "subagent/foo".into(),
+                description: "nested".into(),
+                hint: String::new(),
+                kind: Some("skill".into()),
+                display_name: None,
+                scope: Some("repo".into()),
+            },
+        ],
+        vec![],
+    );
+    assert_eq!(
+        trimmed.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+        vec!["subagents", "subagent/foo"]
+    );
+}
+
+#[tokio::test]
+async fn agent_commands_strict_readonly_account_isolation_terminal_guard_and_missing_cwd() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (base, home, repo_a, repo_b) = (
+        tmp.path().join("yi-base"),
+        tmp.path().join("home"),
+        tmp.path().join("repo-a"),
+        tmp.path().join("repo-b"),
+    );
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&repo_a).unwrap();
+    std::fs::create_dir_all(&repo_b).unwrap();
+    let accounts = Arc::new(crate::accounts::test_manager(base.clone(), home.clone()));
+    let hub = Hub::with_accounts(
+        Store::open_memory().unwrap(),
+        DaemonSettings::default(),
+        accounts.clone(),
+    );
+
+    let acc_a = accounts
+        .save(crate::accounts::SaveAccountRequest {
+            agent: AgentId::builtin("claude"),
+            id: None,
+            label: Some("AccA".into()),
+            auth_kind: Some(AccountAuthKind::ApiKey),
+            allow_auto_failover: None,
+            priority: None,
+            api_config: Some(ApiKeyConfig {
+                api_key: "sk-acc-a".into(),
+                ..Default::default()
+            }),
+            verified_identity: None,
+            activate: true,
+        })
+        .unwrap()
+        .id;
+    let acc_b = accounts
+        .save(crate::accounts::SaveAccountRequest {
+            agent: AgentId::builtin("claude"),
+            id: None,
+            label: Some("AccB".into()),
+            auth_kind: Some(AccountAuthKind::ApiKey),
+            allow_auto_failover: None,
+            priority: None,
+            api_config: Some(ApiKeyConfig {
+                api_key: "sk-acc-b".into(),
+                ..Default::default()
+            }),
+            verified_identity: None,
+            activate: false,
+        })
+        .unwrap()
+        .id;
+
+    // Distinct account-scoped skills + repo skill + colliding `subagent` skill
+    let skill_a_dir = accounts.profile_home(&AgentId::builtin("claude"), &acc_a).join("skills/only-a");
+    let skill_b_dir = accounts.profile_home(&AgentId::builtin("claude"), &acc_b).join("skills/only-b");
+    std::fs::create_dir_all(&skill_a_dir).unwrap();
+    std::fs::create_dir_all(&skill_b_dir).unwrap();
+    std::fs::write(skill_a_dir.join("SKILL.md"), "---\nname: only-a\ndescription: A\n---\n").unwrap();
+    std::fs::write(skill_b_dir.join("SKILL.md"), "---\nname: only-b\ndescription: B\n---\n").unwrap();
+    std::fs::create_dir_all(repo_a.join(".claude/skills/subagent")).unwrap();
+    std::fs::write(
+        repo_a.join(".claude/skills/subagent/SKILL.md"),
+        "---\nname: subagent\ndescription: Colliding local skill\n---\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(repo_b.join(".claude/skills/repo-b-only")).unwrap();
+    std::fs::write(
+        repo_b.join(".claude/skills/repo-b-only/SKILL.md"),
+        "---\nname: repo-b-only\ndescription: Repo B\n---\n",
+    )
+    .unwrap();
+
+    // 1. Account A & B and Repo A & B are strictly isolated; colliding local `subagent` skill is
+    //    suppressed in `plan` mode and replaced by console `/subagent` in `default` mode.
+    let cmds_a_plan = hub
+        .agent_commands_async(AgentCommandsQuery {
+            agent_id: AgentId::builtin("claude"),
+            cwd: repo_a.clone(),
+            account_id: Some(acc_a.clone()),
+            mode: SessionMode::Structured,
+            permission_mode: Some("plan".into()),
+        })
+        .await
+        .unwrap();
+    assert!(cmds_a_plan.iter().any(|c| c.name == "only-a"));
+    assert!(!cmds_a_plan.iter().any(|c| c.name == "only-b"));
+    assert!(!cmds_a_plan.iter().any(|c| c.name.eq_ignore_ascii_case("subagent")));
+
+    let cmds_b_default = hub
+        .agent_commands_async(AgentCommandsQuery {
+            agent_id: AgentId::builtin("claude"),
+            cwd: repo_b.clone(),
+            account_id: Some(acc_b.clone()),
+            mode: SessionMode::Structured,
+            permission_mode: Some("default".into()),
+        })
+        .await
+        .unwrap();
+    assert!(cmds_b_default.iter().any(|c| c.name == "only-b"));
+    assert!(cmds_b_default.iter().any(|c| c.name == "repo-b-only"));
+    assert!(!cmds_b_default.iter().any(|c| c.name == "only-a"));
+    assert!(cmds_b_default
+        .iter()
+        .any(|c| c.name == "subagent" && c.kind.as_deref() == Some("console")));
+
+    // 2. Explicit missing account fails with structured `NOT_FOUND` (`account.selectedNotFound`),
+    //    never falling back to active account A or polluting caches.
+    let missing_err = hub
+        .agent_commands_async(AgentCommandsQuery {
+            agent_id: AgentId::builtin("claude"),
+            cwd: repo_a.clone(),
+            account_id: Some("missing-account-id".into()),
+            mode: SessionMode::Structured,
+            permission_mode: Some("default".into()),
+        })
+        .await
+        .unwrap_err();
+    let app = missing_err.downcast_ref::<AppError>().expect("expected structured AppError");
+    assert_eq!(app.code, error_codes::NOT_FOUND);
+    assert_eq!(app.detail.as_ref().map(|d| d.key.as_str()), Some("account.selectedNotFound"));
+
+    // 3. Memory cache hit on API Key account (Codex) must NEVER call `resolve_launch` / create profile files!
+    let cx_acc = accounts
+        .save(crate::accounts::SaveAccountRequest {
+            agent: AgentId::builtin("codex"),
+            id: None,
+            label: Some("CodexKey".into()),
+            auth_kind: Some(AccountAuthKind::ApiKey),
+            allow_auto_failover: None,
+            priority: None,
+            api_config: Some(ApiKeyConfig {
+                api_key: "sk-codex-readonly".into(),
+                ..Default::default()
+            }),
+            verified_identity: None,
+            activate: true,
+        })
+        .unwrap()
+        .id;
+    let cx_profile_dir = accounts.profile_home(&AgentId::builtin("codex"), &cx_acc);
+    let _ = std::fs::remove_dir_all(&cx_profile_dir);
+    assert!(!cx_profile_dir.exists(), "precondition: profile dir removed before readonly cache hit");
+
+    let cx_key = super::command_cache_key("codex", &repo_a.to_string_lossy(), Some(&cx_acc));
+    hub.tool_commands.lock().unwrap().insert(
+        cx_key,
+        vec![SlashCommand {
+            name: "cached-cx".into(),
+            description: "Cached".into(),
+            hint: String::new(),
+            kind: Some("skill".into()),
+            display_name: None,
+            scope: Some("repo".into()),
+        }],
+    );
+
+    let cx_hit = hub
+        .agent_commands_async(AgentCommandsQuery {
+            agent_id: AgentId::builtin("codex"),
+            cwd: repo_a.clone(),
+            account_id: Some(cx_acc.clone()),
+            mode: SessionMode::Structured,
+            permission_mode: Some("default".into()),
+        })
+        .await
+        .unwrap();
+    assert!(cx_hit.iter().any(|c| c.name == "cached-cx"));
+    assert!(
+        !cx_profile_dir.exists(),
+        "cache-hit agents.commands must stay strictly read-only and never write profile files"
+    );
+
+    // 4. Terminal mode MUST NOT leak Structured cached commands (both `agents.commands` and `session.commands`).
+    let cx_term = hub
+        .agent_commands_async(AgentCommandsQuery {
+            agent_id: AgentId::builtin("codex"),
+            cwd: repo_a.clone(),
+            account_id: Some(cx_acc.clone()),
+            mode: SessionMode::Terminal,
+            permission_mode: Some("default".into()),
+        })
+        .await
+        .unwrap();
+    assert!(cx_term.is_empty(), "terminal agents.commands must not leak structured cache");
+
+    let _rx = live(&hub, "cx-term-sess", SessionMode::Terminal, SessionStatus::Idle, 10);
+    {
+        let rt = hub.get("cx-term-sess").unwrap();
+        let mut info = rt.info.lock().unwrap();
+        info.tool = ToolKind::Codex;
+        info.agent = Some(AgentId::builtin("codex"));
+        info.cwd = repo_a.to_string_lossy().into_owned();
+        info.account_id = Some(cx_acc.clone());
+    }
+    assert!(
+        hub.session_commands_async("cx-term-sess").await.unwrap().is_empty(),
+        "terminal session.commands must not leak structured cache"
+    );
+
+    // 5. Non-existent `cwd` degrades cleanly to persisted/default commands without spawning a probe.
+    let missing_dir = tmp.path().join("does-not-exist");
+    let cx_missing_dir = hub
+        .agent_commands_async(AgentCommandsQuery {
+            agent_id: AgentId::builtin("codex"),
+            cwd: missing_dir,
+            account_id: Some(cx_acc),
+            mode: SessionMode::Structured,
+            permission_mode: Some("plan".into()),
+        })
+        .await
+        .unwrap();
+    assert!(cx_missing_dir.iter().any(|c| c.name == "compact"));
+    assert!(!cx_profile_dir.exists(), "missing-cwd fallback must stay read-only");
+}
+
+#[test]
+fn create_prevalidation_rejects_unauthorized_console_slash_with_zero_side_effects() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (base, home, repo) = (
+        tmp.path().join("yi-base"),
+        tmp.path().join("home"),
+        tmp.path().join("repo"),
+    );
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+    // Initialize a real git repo so worktree creation would succeed if pre-validation didn't stop it
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .current_dir(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test"]);
+    std::fs::write(repo.join("README.md"), "hi\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "init"]);
+
+    let accounts = Arc::new(crate::accounts::test_manager(base.clone(), home.clone()));
+    let mut settings = DaemonSettings::default();
+    settings.worktree_root = Some(tmp.path().join("wt-root").to_string_lossy().into_owned());
+    let hub = Hub::with_accounts(Store::open_memory().unwrap(), settings, accounts.clone());
+
+    let cx_acc = accounts
+        .save(crate::accounts::SaveAccountRequest {
+            agent: AgentId::builtin("codex"),
+            id: None,
+            label: Some("CodexApi".into()),
+            auth_kind: Some(AccountAuthKind::ApiKey),
+            allow_auto_failover: None,
+            priority: None,
+            api_config: Some(ApiKeyConfig {
+                api_key: "sk-zero-side-effects".into(),
+                ..Default::default()
+            }),
+            verified_identity: None,
+            activate: false,
+        })
+        .unwrap()
+        .id;
+    let cx_profile_dir = accounts.profile_home(&AgentId::builtin("codex"), &cx_acc);
+    let _ = std::fs::remove_dir_all(&cx_profile_dir);
+    assert!(!cx_profile_dir.exists());
+
+    // 1. Direct `prompt` + `plan` + `worktree: true`: rejected with FORBIDDEN before profile write / worktree / DB save.
+    let err1 = hub
+        .create(CreateParams {
+            agent: Some("codex".into()),
+            tool: "codex".into(),
+            cwd: repo.to_string_lossy().into_owned(),
+            mode: Some(SessionMode::Structured),
+            account_id: Some(cx_acc.clone()),
+            permission_mode: Some("plan".into()),
+            prompt: Some("/subagent audit code".into()),
+            worktree: true,
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert_eq!(err1.downcast_ref::<AppError>().map(|e| e.code), Some(error_codes::FORBIDDEN));
+    assert!(!cx_profile_dir.exists(), "rejected create must NOT write account profile files");
+    assert!(!tmp.path().join("wt-root").exists(), "rejected create must NOT create a worktree");
+    assert!(hub.store.load_sessions().unwrap().is_empty(), "rejected create must NOT save a session");
+
+    // 2. Deferred `pending_prompt` (file upload path) + `plan` + `worktree: true`: also rejected with ZERO side effects.
+    let err2 = hub
+        .create(CreateParams {
+            agent: Some("codex".into()),
+            tool: "codex".into(),
+            cwd: repo.to_string_lossy().into_owned(),
+            mode: Some(SessionMode::Structured),
+            account_id: Some(cx_acc.clone()),
+            permission_mode: Some("plan".into()),
+            pending_prompt: Some("/subagent audit with attachment".into()),
+            worktree: true,
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert_eq!(err2.downcast_ref::<AppError>().map(|e| e.code), Some(error_codes::FORBIDDEN));
+    assert!(!cx_profile_dir.exists());
+    assert!(!tmp.path().join("wt-root").exists());
+    assert!(hub.store.load_sessions().unwrap().is_empty());
+
+    // 3. Conflicting `prompt` + `pending_prompt` and `pending_prompt` + `images` return INVALID_PARAMS.
+    let err_both = hub
+        .create(CreateParams {
+            agent: Some("codex".into()),
+            tool: "codex".into(),
+            cwd: repo.to_string_lossy().into_owned(),
+            prompt: Some("a".into()),
+            pending_prompt: Some("b".into()),
+            ..Default::default()
+        })
+        .unwrap_err();
+    let app_both = err_both.downcast_ref::<AppError>().unwrap();
+    assert_eq!(app_both.code, error_codes::INVALID_PARAMS);
+    assert_eq!(app_both.detail.as_ref().map(|d| d.key.as_str()), Some("session.conflictingPrompts"));
+
+    let err_imgs = hub
+        .create(CreateParams {
+            agent: Some("codex".into()),
+            tool: "codex".into(),
+            cwd: repo.to_string_lossy().into_owned(),
+            pending_prompt: Some("b".into()),
+            images: vec![IncomingImage {
+                mime_type: "image/png".into(),
+                data: "AA==".into(),
+            }],
+            ..Default::default()
+        })
+        .unwrap_err();
+    let app_imgs = err_imgs.downcast_ref::<AppError>().unwrap();
+    assert_eq!(app_imgs.code, error_codes::INVALID_PARAMS);
+    assert_eq!(
+        app_imgs.detail.as_ref().map(|d| d.key.as_str()),
+        Some("session.pendingPromptWithImages")
+    );
+
+    // 4. Bot/review/collab/side-chat caller roles are checked against real CallerContext before side effects.
+    let err_bot = hub
+        .create(CreateParams {
+            agent: Some("codex".into()),
+            tool: "codex".into(),
+            cwd: repo.to_string_lossy().into_owned(),
+            mode: Some(SessionMode::Structured),
+            permission_mode: Some("bypass".into()),
+            prompt: Some("/subagent bot must not spawn".into()),
+            bot: Some(yi_proto::BotLink {
+                bot_id: "b1".into(),
+                bot_name: "Bot".into(),
+                role: "bot".into(),
+                task_id: None,
+                client_id: String::new(),
+            }),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert_eq!(err_bot.downcast_ref::<AppError>().map(|e| e.code), Some(error_codes::FORBIDDEN));
+    assert!(hub.store.load_sessions().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn command_flights_bounds_concurrency_coalesces_when_full_preserves_app_error_and_prevents_aba() {
+    use std::sync::atomic::AtomicUsize;
+
+    let sample = SlashCommand {
+        name: "lint".into(),
+        description: "Lint".into(),
+        hint: String::new(),
+        kind: Some("skill".into()),
+        display_name: None,
+        scope: Some("repo".into()),
+    };
+
+    // 1. Structured AppError + anyhow::Context survives watch::channel intact for all waiters.
+    let flights_err = Arc::new(super::CommandFlights::default());
+    let res_err = flights_err
+        .run("codex|/repo|deleted-acc".into(), || async {
+            let base: anyhow::Error = AppError::coded(
+                error_codes::NOT_FOUND,
+                "account.selectedNotFound",
+                "Selected account not found: deleted-acc",
+            )
+            .param("id", "deleted-acc")
+            .into();
+            Err(base.context("while probing skills"))
+        })
+        .await
+        .unwrap_err();
+    let app = res_err.downcast_ref::<AppError>().expect("AppError must survive CommandFlights");
+    assert_eq!(app.code, error_codes::NOT_FOUND);
+    assert_eq!(app.detail.as_ref().map(|d| d.key.as_str()), Some("account.selectedNotFound"));
+    assert!(app.message.contains("while probing skills"));
+
+    // 2. Capacity check allows existing key coalescing even when full, rejects new distinct key,
+    //    and enforces permit wait timeout cleanly.
+    let flights_cap = Arc::new(super::CommandFlights::with_limits(
+        1,
+        2,
+        std::time::Duration::from_millis(80),
+    ));
+    let entered1 = Arc::new(tokio::sync::Notify::new());
+    let release1 = Arc::new(tokio::sync::Notify::new());
+    let e1 = Arc::clone(&entered1);
+    let r1 = Arc::clone(&release1);
+    let f_a = Arc::clone(&flights_cap);
+    let s_a = sample.clone();
+    let t_a = tokio::spawn(async move {
+        f_a.run("k1".into(), move || async move {
+            e1.notify_one();
+            r1.notified().await;
+            Ok(vec![s_a])
+        })
+        .await
+    });
+    entered1.notified().await;
+
+    // 2nd distinct key enters wait queue (map.len() == 2 == max_inflight)
+    let f_b = Arc::clone(&flights_cap);
+    let t_b = tokio::spawn(async move {
+        f_b.run("k2".into(), || async { Ok(vec![]) }).await
+    });
+    tokio::task::yield_now().await;
+
+    // 3rd distinct key while full -> rejected immediately with BusyTimeout (`session.commandsProbeBusy`)
+    let err_full = flights_cap
+        .run("k3".into(), || async { Ok(vec![]) })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err_full
+            .downcast_ref::<AppError>()
+            .and_then(|a| a.detail.as_ref())
+            .map(|d| d.key.as_str()),
+        Some("session.commandsProbeBusy")
+    );
+
+    // Coalescing onto already-present `k1` MUST STILL SUCCEED even while `map.len() == max_inflight`!
+    let f_a_dup = Arc::clone(&flights_cap);
+    let t_a_dup = tokio::spawn(async move {
+        f_a_dup
+            .run("k1".into(), || async { panic!("must coalesce with existing k1") })
+            .await
+    });
+
+    // Wait for `k2` to hit its 80ms semaphore wait timeout, then release `k1`.
+    let res_b = t_b.await.unwrap().unwrap_err();
+    assert_eq!(
+        res_b
+            .downcast_ref::<AppError>()
+            .and_then(|a| a.detail.as_ref())
+            .map(|d| d.key.as_str()),
+        Some("session.commandsProbeBusy")
+    );
+    release1.notify_one();
+    assert_eq!(t_a.await.unwrap().unwrap(), vec![sample.clone()]);
+    assert_eq!(t_a_dup.await.unwrap().unwrap(), vec![sample.clone()]);
+    assert!(flights_cap.map.lock().unwrap().is_empty());
+
+    // 3. ABA + zero-waiter early-abandonment test:
+    //    Hold the single permit with `blocker`, queue F1 for `aba-key`, drop F1's waiter future
+    //    before `blocker` releases so F1 sees `receiver_count <= 1`, early-exits, disarms its guard,
+    //    and immediately register F2 for `aba-key` and verify F2 stays coalesced and intact.
+    let flights_aba = Arc::new(super::CommandFlights::with_limits(
+        1,
+        4,
+        std::time::Duration::from_secs(5),
+    ));
+    let blk_in = Arc::new(tokio::sync::Notify::new());
+    let blk_rel = Arc::new(tokio::sync::Notify::new());
+    let bi = Arc::clone(&blk_in);
+    let br = Arc::clone(&blk_rel);
+    let f_blk = Arc::clone(&flights_aba);
+    let t_blk = tokio::spawn(async move {
+        f_blk
+            .run("blocker".into(), move || async move {
+                bi.notify_one();
+                br.notified().await;
+                Ok(vec![])
+            })
+            .await
+    });
+    blk_in.notified().await;
+
+    let f1_started = Arc::new(AtomicUsize::new(0));
+    let f1_cnt = Arc::clone(&f1_started);
+    let f_ab1 = Arc::clone(&flights_aba);
+    let f1_handle = tokio::spawn(async move {
+        f_ab1
+            .run("aba-key".into(), move || async move {
+                f1_cnt.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![])
+            })
+            .await
+    });
+    // Wait until F1 is registered in map, then abort its caller future while it is still waiting on permit
+    for _ in 0..50 {
+        if flights_aba.map.lock().unwrap().contains_key("aba-key") {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(flights_aba.map.lock().unwrap().contains_key("aba-key"));
+    f1_handle.abort();
+    let _ = f1_handle.await;
+
+    // Release blocker -> F1 acquires permit, sees receiver_count <= 1, skips work(), removes key & disarms!
+    blk_rel.notify_one();
+    t_blk.await.unwrap().unwrap();
+    for _ in 0..100 {
+        if flights_aba.map.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(f1_started.load(Ordering::SeqCst), 0, "abandoned F1 must not invoke work()");
+    assert!(flights_aba.map.lock().unwrap().is_empty());
+
+    // Immediately register F2 on `aba-key` and verify a 3rd caller shares F2 cleanly
+    let f2_in = Arc::new(tokio::sync::Notify::new());
+    let f2_rel = Arc::new(tokio::sync::Notify::new());
+    let f2i = Arc::clone(&f2_in);
+    let f2r = Arc::clone(&f2_rel);
+    let f2_calls = Arc::new(AtomicUsize::new(0));
+    let f2c = Arc::clone(&f2_calls);
+    let f_ab2 = Arc::clone(&flights_aba);
+    let s2 = sample.clone();
+    let t_f2 = tokio::spawn(async move {
+        f_ab2
+            .run("aba-key".into(), move || async move {
+                f2c.fetch_add(1, Ordering::SeqCst);
+                f2i.notify_one();
+                f2r.notified().await;
+                Ok(vec![s2])
+            })
+            .await
+    });
+    f2_in.notified().await;
+    let f_ab3 = Arc::clone(&flights_aba);
+    let t_f3 = tokio::spawn(async move {
+        f_ab3
+            .run("aba-key".into(), || async { panic!("caller 3 must coalesce into F2") })
+            .await
+    });
+    tokio::task::yield_now().await;
+    f2_rel.notify_one();
+    assert_eq!(t_f2.await.unwrap().unwrap(), vec![sample.clone()]);
+    assert_eq!(t_f3.await.unwrap().unwrap(), vec![sample]);
+    assert_eq!(f2_calls.load(Ordering::SeqCst), 1);
+    assert!(flights_aba.map.lock().unwrap().is_empty());
+}
+
+#[test]
+fn normalize_command_cwd_separates_unix_and_windows_rules_and_keeps_invalidation_prefix() {
+    // Unix preserves backslashes, case, and significant whitespace; trims trailing `/` only on non-root.
+    assert_eq!(
+        super::search_stats::normalize_command_cwd(r"C:\Project", false),
+        r"C:\Project"
+    );
+    assert_ne!(
+        super::search_stats::normalize_command_cwd(r"C:\Project", false),
+        super::search_stats::normalize_command_cwd(r"C:\project", false)
+    );
+    assert_eq!(
+        super::search_stats::normalize_command_cwd("/tmp/dir ", false),
+        "/tmp/dir "
+    );
+    assert_eq!(super::search_stats::normalize_command_cwd("/repo///", false), "/repo");
+    assert_eq!(super::search_stats::normalize_command_cwd("/", false), "/");
+
+    // Windows strips \\?\, converts \ -> /, lowercases ASCII, preserves drive roots (c:/) and UNC shares.
+    assert_eq!(
+        super::search_stats::normalize_command_cwd(r"\\?\D:\Repo\Sub\", true),
+        "d:/repo/sub"
+    );
+    assert_eq!(super::search_stats::normalize_command_cwd(r"C:\", true), "c:/");
+    assert_eq!(
+        super::search_stats::normalize_command_cwd(r"\\Server\Share\Dir\", true),
+        "//server/share/dir"
+    );
+
+    // Prefix compatibility with `invalidate_tool_commands` (`format!("{agent_key}|")`).
+    let key = super::command_cache_key("claude", "/repo/demo", Some("acc-1"));
+    assert!(key.starts_with("claude|"));
+}
+
+#[test]
+fn create_auto_rename_seed_aligns_agent_slash_classification_and_strips_context() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (base, home, repo) = (
+        tmp.path().join("yi-base"),
+        tmp.path().join("home"),
+        tmp.path().join("repo"),
+    );
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(repo.join(".claude/skills/clear")).unwrap();
+    std::fs::write(
+        repo.join(".claude/skills/clear/SKILL.md"),
+        "---\nname: clear\ndescription: Colliding clear skill\n---\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(repo.join(".claude/skills/review-pr")).unwrap();
+    std::fs::write(
+        repo.join(".claude/skills/review-pr/SKILL.md"),
+        "---\nname: review-pr\ndescription: Review PR\n---\n",
+    )
+    .unwrap();
+
+    let accounts = Arc::new(crate::accounts::test_manager(base, home));
+    let settings = DaemonSettings::default();
+    let hub = Hub::with_accounts(Store::open_memory().unwrap(), settings.clone(), accounts);
+    let claude = hub.agents.resolve(&AgentId::builtin("claude"), &settings).unwrap();
+    let codex = hub.agents.resolve(&AgentId::builtin("codex"), &settings).unwrap();
+    let cwd = repo.to_string_lossy().into_owned();
+
+    // 1. Explicit title (including attachedNote title) always wins over prompt.
+    assert_eq!(
+        hub.derive_create_auto_rename_seed(
+            Some("My Note Title"),
+            Some("/subagent ignored"),
+            SessionMode::Structured,
+            Some(claude.as_ref()),
+            &cwd,
+            None,
+            None,
+        ),
+        Some("My Note Title".into())
+    );
+
+    // 2. `/subagent <task>` strips prefix and strips `<yi-context>` blocks; bare `/subagent` returns None.
+    assert_eq!(
+        hub.derive_create_auto_rename_seed(
+            None,
+            Some("/subagent Fix login timeout\n\n<yi-context kind=\"note\" path=\"spec.md\" lines=\"1-3\">\nsecret context\n</yi-context>"),
+            SessionMode::Structured,
+            Some(claude.as_ref()),
+            &cwd,
+            None,
+            None,
+        ),
+        Some("Fix login timeout".into())
+    );
+    assert_eq!(
+        hub.derive_create_auto_rename_seed(
+            None,
+            Some("/subagent   "),
+            SessionMode::Structured,
+            Some(claude.as_ref()),
+            &cwd,
+            None,
+            None,
+        ),
+        None
+    );
+
+    // 3. Codex-specific control slashes (`/review`, `/init`) are skipped; permanent `/clear` stays control even with a local `clear` skill!
+    assert_eq!(
+        hub.derive_create_auto_rename_seed(
+            None,
+            Some("/review"),
+            SessionMode::Structured,
+            Some(codex.as_ref()),
+            &cwd,
+            None,
+            None,
+        ),
+        None
+    );
+    assert_eq!(
+        hub.derive_create_auto_rename_seed(
+            None,
+            Some("/init"),
+            SessionMode::Structured,
+            Some(codex.as_ref()),
+            &cwd,
+            None,
+            None,
+        ),
+        None
+    );
+    assert_eq!(
+        hub.derive_create_auto_rename_seed(
+            None,
+            Some("/clear"),
+            SessionMode::Structured,
+            Some(claude.as_ref()),
+            &cwd,
+            None,
+            None,
+        ),
+        None
+    );
+
+    // 4. Local skill `/review-pr` is NOT a control slash and keeps its seed.
+    assert_eq!(
+        hub.derive_create_auto_rename_seed(
+            None,
+            Some("/review-pr #42"),
+            SessionMode::Structured,
+            Some(claude.as_ref()),
+            &cwd,
+            None,
+            None,
+        ),
+        Some("/review-pr #42".into())
+    );
+
+    // 4b. Local SKILL.md sharing a name with a persisted built-in meta command (`kind: None`, e.g.
+    // `status`) must still be classified as a skill when memory cache is cold (matching
+    // `skills::merge_cold_commands` and `Hub::is_skill_invocation`).
+    std::fs::create_dir_all(repo.join(".claude/skills/status")).unwrap();
+    std::fs::write(
+        repo.join(".claude/skills/status/SKILL.md"),
+        "---\nname: status\ndescription: Custom status skill\n---\nSummarize status.\n",
+    )
+    .unwrap();
+    hub.store
+        .save_tool_commands(
+            "claude",
+            &[SlashCommand {
+                name: "status".into(),
+                description: "Built-in status".into(),
+                hint: String::new(),
+                kind: None,
+                display_name: None,
+                scope: None,
+            }],
+            crate::store::CommandCacheSource::Probe,
+        )
+        .unwrap();
+    assert!(
+        hub.is_skill_name_for_draft(claude.as_ref(), &cwd, None, None, "status"),
+        "local SKILL.md must override persisted built-in command of the same name"
+    );
+    assert_eq!(
+        hub.derive_create_auto_rename_seed(
+            None,
+            Some("/status check billing"),
+            SessionMode::Structured,
+            Some(claude.as_ref()),
+            &cwd,
+            None,
+            None,
+        ),
+        Some("/status check billing".into())
+    );
+
+    // 5. `<yi-context>` followed by `/subagent` must NOT be misidentified as a leading console command.
+    assert_eq!(
+        hub.derive_create_auto_rename_seed(
+            None,
+            Some("<yi-context kind=\"code\" path=\"a.rs\" lines=\"1-1\">\nfn a(){}\n</yi-context>\n\n/subagent literal text"),
+            SessionMode::Structured,
+            Some(claude.as_ref()),
+            &cwd,
+            None,
+            None,
+        ),
+        Some("/subagent literal text".into())
+    );
 }

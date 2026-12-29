@@ -122,20 +122,33 @@ fn parse_codex_skills_rpc(v: &Value, cwd_str: &str) -> Result<Vec<adapters::code
     Ok(adapters::codex::parse_skills(&v["result"], cwd_str))
 }
 
-/// Probe Codex skills for a specific cwd and account when a session has not launched yet.
+/// Probe Codex skills for a specific cwd and frozen account identity when a session has not launched yet.
 pub(crate) async fn codex_skills(
     hub: &Hub,
     cwd: &Path,
-    account_id: Option<&str>,
+    identity: &crate::agents::CommandProbeIdentity,
 ) -> Result<Vec<adapters::codex::CodexSkill>> {
     let settings = hub.settings.read().unwrap().clone();
     let program = crate::tools::resolve_agent_binary(crate::agents::codex::ID, crate::agents::codex::BINARY_NAMES, &settings)
         .ok_or_else(|| tool_not_found_err(crate::agents::codex::ID))?;
     let codex_id = AgentId::builtin(crate::agents::codex::ID);
-    let resolved = account_id
-        .and_then(|aid| hub.accounts.resolve_exact(&codex_id, aid))
-        .or_else(|| hub.accounts.resolve(&codex_id, None));
-    let penv = resolved.as_ref().map(ProbeEnv::from_resolved).unwrap_or_default();
+    let penv = match identity {
+        crate::agents::CommandProbeIdentity::System => ProbeEnv::default(),
+        crate::agents::CommandProbeIdentity::Account(aid) => {
+            let resolved = hub
+                .accounts
+                .resolve_exact(&codex_id, aid)
+                .ok_or_else(|| {
+                    AppError::coded(
+                        error_codes::NOT_FOUND,
+                        "account.selectedNotFound",
+                        format!("Selected account not found: {aid}"),
+                    )
+                    .param("id", aid.as_str())
+                })?;
+            ProbeEnv::from_resolved(&resolved)
+        }
+    };
     let cwd_str = cwd.display().to_string();
     let extra_roots = adapters::codex::extra_skill_roots_for_env(&penv.env);
     let init = json!({

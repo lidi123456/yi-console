@@ -2741,6 +2741,19 @@ async fn v2_client_compat_with_v1_daemon_covers_downgrade_bulk_backlog_notificat
     assert_eq!(accounts["agents"][0]["agent"], "codex");
     assert_eq!(accounts["agents"][0]["authSchema"]["supportsConvert"], true);
 
+    // 5b. `agents.commands` -> v1 daemons have no pre-session commands RPC; returns `[]` locally without wire roundtrip.
+    let pre_cmds_count = seen_main.lock().unwrap().len();
+    let pre_cmds = hub
+        .rpc(
+            "v1",
+            yi_proto::methods::AGENTS_COMMANDS,
+            serde_json::json!({"agent": "claude", "cwd": "/tmp", "mode": "structured"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pre_cmds, serde_json::json!([]));
+    assert_eq!(seen_main.lock().unwrap().len(), pre_cmds_count);
+
     // 6. Bulk RPC channels (`session.history`, `session.taskEvents`) normalize v1 payloads too!
     let hist = hub
         .rpc("v1", "session.history", serde_json::json!({"sessionId": "s1", "beforeSeq": 10, "limit": 20}))

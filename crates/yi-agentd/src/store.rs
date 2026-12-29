@@ -85,7 +85,7 @@ fn strip_trailing_session_naming(mut s: &str) -> &str {
 
 /// Strip all `<yi-context ...>\n...\n</yi-context>` and `<yi-context-N ...>\n...\n</yi-context-N>`
 /// blocks with exact tag-name pairing (mirroring `app/src/contextRefs.ts` without regex backreferences).
-fn strip_all_yi_context_blocks(s: &str) -> String {
+pub(crate) fn strip_all_yi_context_blocks(s: &str) -> String {
     if !s.contains("<yi-context") {
         return s.to_string();
     }

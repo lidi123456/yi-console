@@ -112,7 +112,7 @@ impl Hub {
     /// Validate and match a Yi Console internal slash command (Structured chat mode only).
     /// Returns `Ok(None)` for regular prompts and terminal mode, `Ok(Some((cmd, body)))` when
     /// authorized, or `Err(AppError)` when the user invoked a registered command without permission.
-    fn check_console_slash_command(
+    pub(super) fn check_console_slash_command(
         &self,
         info: &SessionInfo,
         text: &str,

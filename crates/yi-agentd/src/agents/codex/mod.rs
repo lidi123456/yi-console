@@ -479,13 +479,12 @@ impl AgentProbe for CodexAgent {
         &'a self,
         hub: &'a Arc<Hub>,
         cwd: &'a str,
-        account_id: Option<&'a str>,
+        identity: crate::agents::CommandProbeIdentity,
     ) -> Option<BoxFuture<'a, Result<Vec<SlashCommand>>>> {
         let hub = hub.clone();
         let cwd = PathBuf::from(cwd);
-        let account_id = account_id.map(str::to_string);
         Some(Box::pin(async move {
-            let skills = probe::codex_skills(&hub, &cwd, account_id.as_deref()).await?;
+            let skills = probe::codex_skills(&hub, &cwd, &identity).await?;
             Ok(crate::adapters::codex::merge_commands(&skills))
         }))
     }

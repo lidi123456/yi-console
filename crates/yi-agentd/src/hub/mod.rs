@@ -17,6 +17,7 @@ mod tests;
 mod chaos_tests;
 
 pub use emit::Emitter;
+pub use search_stats::AgentCommandsQuery;
 pub use worktree::{EnterWorktreeOutcome, RenameSessionMetaOpts, RenameWorktreeOpts};
 pub(crate) use deliver::{leading_slash_token, strip_handoff_prefix};
 pub(crate) use terminal::RunRef;
@@ -930,6 +931,11 @@ pub struct CreateParams {
     pub command: Option<String>,
     #[serde(default)]
     pub prompt: Option<String>,
+    /// Deferred first message sent after file uploads (`later = true` in NewSession):
+    /// used only for pre-create console slash authorization and worktree branch seed derivation;
+    /// never delivered automatically by `Hub::create`.
+    #[serde(default)]
+    pub pending_prompt: Option<String>,
     /// Images sent with the first message (chat mode only)
     #[serde(default)]
     pub images: Vec<IncomingImage>,

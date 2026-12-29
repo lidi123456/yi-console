@@ -176,6 +176,24 @@
   padding: 10px 12px;
 }
 
+/* Portaled slash command popup (NewSession.tsx): escapes .page.ns-page overflow-y clipping while
+   staying strictly below .modal-bg (50), .model-sheet-bg (60), ModelMenu / PermPicker (70),
+   WorktreePopover (450), and AgentPicker (1010). */
+.pop.pop-portal {
+  position: fixed;
+  left: auto;
+  right: auto;
+  bottom: auto;
+  z-index: 40;
+}
+
+.pop-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+}
+
 .pop-group {
   font-size: 11px;
   color: var(--text-3);

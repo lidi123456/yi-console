@@ -1990,3 +1990,158 @@ async fn history_backlog_line_supports_bounded_since_seq_and_preserves_tail_form
     assert_eq!(parsed_tail["result"]["maxSeq"], 5);
     assert!(line_tail.ends_with(",\"hasMore\":true,\"maxSeq\":5}}"));
 }
+
+#[tokio::test]
+async fn agents_commands_rpc_dispatch_and_tool_process_guard() {
+    // 1. Daemon-spawned AI tool subprocesses must NEVER be allowed to invoke `agents.commands`.
+    assert!(
+        !is_tool_allowed_method(methods::AGENTS_COMMANDS),
+        "agents.commands must never be in the tool subprocess allowlist"
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(repo.join(".claude/skills/deploy")).unwrap();
+    std::fs::write(
+        repo.join(".claude/skills/deploy/SKILL.md"),
+        "---\nname: deploy\ndescription: Deploy service\n---\nRun deploy.\n",
+    )
+    .unwrap();
+
+    let mut settings = DaemonSettings::default();
+    settings.acp_agents.push(AcpAgentConfig {
+        id: "my-acp".into(),
+        name: "My ACP".into(),
+        command: "my-acp-bin".into(),
+        args: vec![],
+        env: Default::default(),
+        color: None,
+        enabled: true,
+        login_hint: None,
+        pass_mcp_servers: true,
+        auth_method: None,
+        bypass_args: vec![],
+        bypass_env: Default::default(),
+    });
+    let hub = Hub::new(crate::store::Store::open_memory().unwrap(), settings);
+    hub.store
+        .save_tool_commands(
+            "claude",
+            &[SlashCommand {
+                name: "init".into(),
+                description: "Init project".into(),
+                hint: String::new(),
+                kind: None,
+                display_name: None,
+                scope: None,
+            }],
+            crate::store::CommandCacheSource::Probe,
+        )
+        .unwrap();
+    hub.store
+        .save_tool_commands(
+            "acp:my-acp",
+            &[SlashCommand {
+                name: "acp-plan".into(),
+                description: "ACP plan".into(),
+                hint: String::new(),
+                kind: None,
+                display_name: None,
+                scope: None,
+            }],
+            crate::store::CommandCacheSource::Probe,
+        )
+        .unwrap();
+
+    let subs = std::sync::Mutex::new(std::collections::HashSet::new());
+
+    // 2. Non-AI workspace tools and bare `tool: "acp"` without `acpAgentId` return `[]`.
+    for raw in ["shell", "files", "browser"] {
+        let res = dispatch(
+            &hub,
+            &subs,
+            methods::AGENTS_COMMANDS,
+            json!({ "agent": raw, "tool": raw, "cwd": repo }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res, json!([]), "workspace tool {raw} must return empty commands");
+    }
+    let bare_acp = dispatch(
+        &hub,
+        &subs,
+        methods::AGENTS_COMMANDS,
+        json!({ "tool": "acp", "cwd": repo }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bare_acp, json!([]));
+
+    // 3. v2 `agent: "acp:my-acp"` with legacy `tool: "acp"` and omitted `acpAgentId` still resolves cleanly.
+    let acp_cmds: Vec<SlashCommand> = serde_json::from_value(
+        dispatch(
+            &hub,
+            &subs,
+            methods::AGENTS_COMMANDS,
+            json!({ "agent": "acp:my-acp", "tool": "acp", "cwd": repo }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(acp_cmds.iter().any(|c| c.name == "acp-plan"));
+
+    // 4. Built-in AI agent merges persisted commands + local SKILL.md + dynamic `/subagent` (hidden in `plan`).
+    let default_cmds: Vec<SlashCommand> = serde_json::from_value(
+        dispatch(
+            &hub,
+            &subs,
+            methods::AGENTS_COMMANDS,
+            json!({
+                "agent": "claude",
+                "cwd": repo,
+                "mode": "structured",
+                "permissionMode": "default"
+            }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(default_cmds.iter().any(|c| c.name == "subagent" && c.kind.as_deref() == Some("console")));
+    assert!(default_cmds.iter().any(|c| c.name == "init"));
+    assert!(default_cmds.iter().any(|c| c.name == "deploy" && c.kind.as_deref() == Some("skill")));
+
+    let plan_cmds: Vec<SlashCommand> = serde_json::from_value(
+        dispatch(
+            &hub,
+            &subs,
+            methods::AGENTS_COMMANDS,
+            json!({
+                "agent": "claude",
+                "cwd": repo,
+                "mode": "structured",
+                "permissionMode": "plan"
+            }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(!plan_cmds.iter().any(|c| c.name == "subagent"));
+    assert!(plan_cmds.iter().any(|c| c.name == "deploy"));
+
+    // 5. Invalid `mode` returns INVALID_PARAMS.
+    let err = dispatch(
+        &hub,
+        &subs,
+        methods::AGENTS_COMMANDS,
+        json!({ "agent": "claude", "cwd": repo, "mode": "bogus" }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<AppError>().map(|e| e.code),
+        Some(error_codes::INVALID_PARAMS)
+    );
+}

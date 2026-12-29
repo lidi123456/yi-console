@@ -3516,6 +3516,9 @@ pub mod methods {
     pub const SESSION_DIGEST: &str = "session.digest";
     /// Models an AI agent offers (for new sessions) {agent, accountId?, refresh?} -> [ModelOption] | {models, added, changed}
     pub const AGENTS_MODELS: &str = "agents.models";
+    /// Cached/probed slash commands & skills an AI agent offers before a session exists
+    /// {agent, tool?, acpAgentId?, cwd?, accountId?, mode?, permissionMode?} -> [SlashCommand]
+    pub const AGENTS_COMMANDS: &str = "agents.commands";
     /// Dynamic model parameters for the new session page {agent?, model, cwd?} -> [ModelConfigOption]
     pub const AGENTS_MODEL_CONFIG: &str = "agents.modelConfig";
     /// AI agent account quota {agent, accountId?, refresh?}
@@ -4326,6 +4329,9 @@ mod tests {
 
         assert_eq!(methods::canonical_agent_method(methods::TOOLS_MODELS), methods::AGENTS_MODELS);
         assert_eq!(methods::canonical_agent_method(methods::ACP_TEST), methods::AGENTS_CUSTOM_TEST);
+        assert_eq!(methods::AGENTS_COMMANDS, "agents.commands");
+        assert!(!methods::is_bot_rpc(methods::AGENTS_COMMANDS));
+        assert!(!methods::is_agent_account_rpc(methods::AGENTS_COMMANDS));
         assert!(methods::is_agent_account_rpc(methods::AGENTS_ACCOUNTS_REVEAL));
         assert!(methods::is_agent_account_rpc(methods::TOOLS_ACCOUNTS_REVEAL));
         assert_eq!(methods::notification_for_protocol(methods::EV_AGENTS_UPDATING, 2), methods::EV_AGENTS_UPDATING);

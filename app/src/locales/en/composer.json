@@ -150,5 +150,7 @@
   "viewWorkspaceChangesSameAs": "View workspace changes (same as /changes)",
   "waitingForReeditImages": "Loading previous images…",
   "willSendAfterTheUpload": "Will send after the upload finishes",
-  "cancelQueuedScheduled": "Cancel queued scheduled trigger"
+  "cancelQueuedScheduled": "Cancel queued scheduled trigger",
+  "loadingCommands": "Loading commands…",
+  "commandsLoadFailed": "Failed to load tool commands: {{error}}"
 }

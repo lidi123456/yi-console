@@ -134,6 +134,57 @@ pub(super) async fn dispatch(
             }
             serde_json::to_value(res)?
         }
+        AGENTS_COMMANDS => {
+            let raw = raw_agent_or_tool(&p);
+            if matches!(raw, Some("shell" | "files" | "browser")) {
+                return Ok(json!([]));
+            }
+            if raw == Some("acp")
+                && p["acpAgentId"]
+                    .as_str()
+                    .map(str::trim)
+                    .is_none_or(str::is_empty)
+            {
+                return Ok(json!([]));
+            }
+            let agent_id = parse_agent_param(&p)?;
+            let mode = match p.get("mode") {
+                None | Some(Value::Null) => SessionMode::Structured,
+                Some(v) => serde_json::from_value(v.clone()).map_err(|_| {
+                    AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "session.unknownMode",
+                        "Unknown session mode",
+                    )
+                })?,
+            };
+            let raw_cwd = p["cwd"].as_str().unwrap_or("");
+            let cwd = if raw_cwd.trim().is_empty() {
+                crate::paths::home()
+            } else {
+                crate::paths::expand(raw_cwd)
+            };
+            let account_id = p["accountId"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let permission_mode = p["permissionMode"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let cmds = hub
+                .agent_commands_async(crate::hub::AgentCommandsQuery {
+                    agent_id,
+                    cwd,
+                    account_id,
+                    mode,
+                    permission_mode,
+                })
+                .await?;
+            serde_json::to_value(cmds)?
+        }
         AGENTS_MODELS | TOOLS_MODELS => {
             let refresh = p["refresh"].as_bool() == Some(true);
             let agent_id = match parse_agent_param(&p) {

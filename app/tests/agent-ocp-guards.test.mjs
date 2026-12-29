@@ -36,6 +36,8 @@ describe('frontend AI Agent OCP guards', () => {
       'components/SubagentTab.tsx',
       'components/StatsView.tsx',
       'perm.ts',
+      'slashMenu.ts',
+      'components/SlashCommandPopup.tsx',
       'historyModel.ts',
       'historyCache.ts',
       'statsCore.ts',

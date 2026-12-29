@@ -36,7 +36,8 @@ import { clearSession, openFilesInPanel, showChanges } from './SessionActions';
 import { SCHEDULE_ORIGIN } from '../scheduleMessage';
 import { isTauri, rpc } from '../transport';
 import { agentCaps, isAiSession, sessionAgentId, sessionToolLabel, type ImageRef, type SendDelivery, type SessionInfo, type SlashCommand, type Snippet } from '../types';
-import { fuzzyScore, isMobile, toB64 as toB64Str } from '../util';
+import { isMobile, toB64 as toB64Str } from '../util';
+import { buildSlashMenuItems, consoleSlashDesc, matchSlashTrigger, type SlashPopItem } from '../slashMenu';
 import {
   DRAG_REF,
   extractDroppedEntries,
@@ -82,7 +83,7 @@ import { loadSessionImageData } from './ChatView';
 
 import { openImage } from './Lightbox';
 import { imageMenu } from './ImageMenu';
-import { Icon, sideSessionIcon, type IconName } from './Icon';
+import { Icon, sideSessionIcon } from './Icon';
 import { askText, openMenu } from './Overlay';
 import { getCopiedRef, INSERT_COMPOSER, toB64 } from '../composerBridge';
 import { consumeBotComposerPrefill, PREFILL_BOT_COMPOSER_EVENT } from '../bots';
@@ -171,24 +172,6 @@ export function startReeditToComposer(
       );
     }
   });
-}
-
-/** Matching for / commands: name prefix > word start in name > name contains > displayName > description contains > name subsequence; descriptions aren't fuzzy-matched, or everything would match */
-function cmdScore(label: string, desc: string, q: string, extra?: string) {
-  const name = label.toLowerCase();
-  const query = q.toLowerCase();
-  if (name.startsWith(query)) return 5000 - name.length;
-  if (new RegExp(`[\\s:_-]${query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`).test(name)) return 4000 - name.length;
-  const i = name.indexOf(query);
-  if (i >= 0) return 3000 - i;
-  if (extra) {
-    const alt = extra.toLowerCase();
-    if (alt.startsWith(query)) return 2500 - alt.length;
-    const j = alt.indexOf(query);
-    if (j >= 0) return 2000 - j;
-  }
-  if (desc.toLowerCase().includes(query)) return 1000;
-  return query.length >= 2 && fuzzyScore(name, query) >= 0 ? 500 - name.length : -1;
 }
 
 const IMAGE_MAX = 5 * 1024 * 1024;
@@ -293,15 +276,7 @@ export function readImage(f: File): Promise<Attached> {
 }
 
 /** An item in the / and @ menus */
-interface PopItem {
-  key: string;
-  label: string;
-  desc?: string;
-  searchExtra?: string;
-  group: string;
-  icon: IconName;
-  apply: () => void;
-}
+type PopItem = SlashPopItem;
 
 
 async function setPermMode(hostId: string, info: SessionInfo, mode: string) {
@@ -522,15 +497,15 @@ export function Composer({
 
   // ---------- / and @ popup menus ----------
   const before = text.slice(0, caret);
-  const slash = /^\/(\S*)$/.exec(before);
-  const at = slash ? null : /(?:^|\s)@([^\s@]*)$/.exec(before);
-  const trigger = slash ? `/${slash[1]}` : at ? `@${at[1]}` : '';
+  const slashQuery = matchSlashTrigger(text, caret);
+  const at = slashQuery !== null ? null : /(?:^|\s)@([^\s@]*)$/.exec(before);
+  const trigger = slashQuery !== null ? `/${slashQuery}` : at ? `@${at[1]}` : '';
   const popOpen = !!trigger && trigger !== dismissed && connected;
   useBack(popOpen, () => setDismissed(trigger));
 
   // The tool's slash commands and snippets: fetched when / is typed (and refreshed if session status settles while open)
   useEffect(() => {
-    if (!slash) return;
+    if (slashQuery === null) return;
     let alive = true;
     rpc<SlashCommand[]>(hostId, 'session.commands', { sessionId: info.id })
       .then((r) => alive && setCommands(r))
@@ -542,7 +517,7 @@ export function Composer({
       alive = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [!!slash, hostId, info.id, info.status, info.cwd, info.accountId, info.permissionMode]);
+  }, [slashQuery !== null, hostId, info.id, info.status, info.cwd, info.accountId, info.permissionMode]);
 
   // @ files and notes: search the session directory and Notes vault after a debounce
   const atQuery = at?.[1];
@@ -710,7 +685,7 @@ export function Composer({
       }));
       return [...sideItems, ...sessionItems, ...noteItems, ...fileItems];
     }
-    const q = slash![1];
+    const q = slashQuery ?? '';
     const builtin: PopItem[] = [
       ...(canSideChat
         ? [
@@ -802,61 +777,20 @@ export function Composer({
         apply: () => (clearSlash(), clearSession(hostId, info)),
       });
     if (running) builtin.push({ key: 'b-stop', label: 'stop', desc: t('interruptCurrentTurnEsc'), group: 'Yi Console', icon: 'stop', apply: () => (clearSlash(), onInterrupt()) });
-    const snip: PopItem[] = snippets.map((s, i) => ({
-      key: `s-${i}`,
-      label: s.name,
-      desc: s.text.replace(/\s+/g, ' ').slice(0, 80),
-      group: t('snippets'),
-      icon: 'file',
-      apply: () => replaceTrigger(s.text),
-    }));
-    const consoleDesc = (c: SlashCommand): string | undefined => {
-      const known: Record<string, string> = {
-        subagent: t('subagentSlashDesc'),
-      };
-      return known[c.name.toLowerCase()] ?? c.description;
-    };
-    const consoleRaw = commands.filter(
-      (c) => c.kind === 'console' && !builtin.some((b) => b.label.toLowerCase() === c.name.toLowerCase()),
-    );
-    const consoleCmds: PopItem[] = consoleRaw.map((c) => ({
-      key: `c-${c.name}`,
-      label: c.name + (c.hint ? ` ${c.hint}` : ''),
-      desc: consoleDesc(c),
-      searchExtra: c.displayName,
-      group: 'Yi Console',
-      icon: 'bot' as const,
-      apply: () => replaceTrigger(`/${c.name} `),
-    }));
-    if (consoleCmds.length > 0) {
-      const modelIdx = builtin.findIndex((b) => b.key === 'b-model');
-      builtin.splice(modelIdx >= 0 ? modelIdx : 0, 0, ...consoleCmds);
-    }
-    const consoleNames = new Set(consoleRaw.map((c) => c.name.toLowerCase()));
-    const nonBuiltin = commands.filter(
-      (c) =>
-        c.kind !== 'console' &&
-        !consoleNames.has(c.name.toLowerCase()) &&
-        !builtin.some((b) => b.label.toLowerCase() === c.name.toLowerCase()),
-    );
-    const toToolItem = (c: SlashCommand, group: string): PopItem => ({
-      key: `t-${c.name}`,
-      label: c.name + (c.hint ? ` ${c.hint}` : ''),
-      desc: c.description,
-      searchExtra: c.displayName,
-      group,
-      icon: 'terminal',
-      apply: () => replaceTrigger(`/${c.name} `),
+    return buildSlashMenuItems({
+      snippets,
+      builtin,
+      commands,
+      query: q,
+      labels: {
+        snippets: t('snippets'),
+        toolCommands: t('toolCommands'),
+        skills: t('skillsGroup'),
+      },
+      consoleDesc: (c) => consoleSlashDesc(c, t('subagentSlashDesc')),
+      onApplySnippet: (s) => replaceTrigger(s.text),
+      onApplyCommand: (c) => replaceTrigger(`/${c.name} `),
     });
-    const tool: PopItem[] = nonBuiltin.filter((c) => c.kind !== 'skill').map((c) => toToolItem(c, t('toolCommands')));
-    const skills: PopItem[] = nonBuiltin.filter((c) => c.kind === 'skill').map((c) => toToolItem(c, t('skillsGroup')));
-    const all = [...snip, ...builtin, ...tool, ...skills];
-    if (!q) return all;
-    return all
-      .map((it) => ({ it, s: cmdScore(it.label, it.desc ?? '', q, it.searchExtra) }))
-      .filter((x) => x.s >= 0)
-      .sort((a, b) => b.s - a.s)
-      .map((x) => x.it);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [popOpen, trigger, files, noteHits, commands, snippets, info.permissionMode, info.mode, agentsList, running, lang, canSideChat, sideChats, refSessions]);
 

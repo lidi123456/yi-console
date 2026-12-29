@@ -338,7 +338,7 @@ export function ModelMenu({
     const show = (ev: Event) => {
       const targetSid = (ev as CustomEvent<{ sessionId?: string }>).detail?.sessionId;
       if (targetSid) {
-        if (openEventSessionId && targetSid !== openEventSessionId) return;
+        if (!openEventSessionId || targetSid !== openEventSessionId) return;
       } else if (openEventIgnoreGeneric) {
         return;
       }
